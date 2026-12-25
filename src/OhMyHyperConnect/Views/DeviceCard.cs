@@ -1,21 +1,50 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Data;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Views;
 
 internal static class DeviceCard
 {
-    internal static Border Create(TransferDevice device, Action<TransferDevice> send)
+    internal static Border Create(DeviceViewModel model, Action<TransferDevice> send)
     {
-        var name = Heading(device.Name).Tip(device.Name);
+        var name = Heading(model.DeviceName)
+            .Bind(TextBlock.TextProperty, model, nameof(model.DeviceName))
+            .Bind(ToolTipService.ToolTipProperty, model, nameof(model.DeviceName));
         name.TextTrimming = TextTrimming.CharacterEllipsis;
         name.TextWrapping = TextWrapping.NoWrap;
+        var header = Row("\uE772", Stack(2, name, Detail("在线")),
+            new Button { Content = "发送文件" }.OnClick((_, _) => send(model.Device)));
+        header.Padding = new Thickness(20, 16, 20, 16);
 
-        return Card(Columns(16, [new GridLength(28), Star, Auto],
-            Glyph("\uE772", 20),
-            Stack(2, name, Detail("在线")).Centered(),
-            new Button { Content = "发送文件" }.OnClick((_, _) => send(device))));
+        var clipboard = new ToggleSwitch { MinWidth = 0, OffContent = "", OnContent = "" }
+            .Named("剪贴板互通")
+            .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+            .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleClipboard))
+            .Bind(ToggleSwitch.IsOnProperty, model, nameof(model.ClipboardEnabled), BindingMode.TwoWay);
+
+        var card = Card(Stack(0,
+            header,
+            Feature("\uE77F", "剪贴板互通", model, nameof(model.ClipboardStatus), clipboard)));
+        card.Padding = new Thickness(0);
+        return card;
     }
+
+    private static Grid Row(string glyph, FrameworkElement label, Control action) =>
+        Columns(16, [new GridLength(28), Star, Auto],
+            Glyph(glyph, 20), label.Centered(), action.Centered());
+
+    private static Border Feature(string glyph, string title, DeviceViewModel model, string status, Control action) =>
+        new Border
+        {
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(20, 12, 20, 12),
+            Child = Row(glyph, Stack(2,
+                new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap },
+                Detail().Live().Bind(TextBlock.TextProperty, model, status)), action)
+        }.Themed(static row => row.BorderBrush = Brush("DividerStrokeColorDefaultBrush"));
 }

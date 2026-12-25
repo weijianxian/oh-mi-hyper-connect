@@ -287,6 +287,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
     void UpdatePeer(NetworkDevice device)
     {
         PeerName = device.Name.Trim();
+        UpdateClipboardCapability(device);
     }
 
     byte AllocateLocal()
@@ -368,6 +369,8 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         if (_publishReceive && sync.Service is (XiaomiLyraProtocol.PcShareTransferService
             or XiaomiLyraProtocol.ShareTransferService))
             _fileRequests.Writer.TryWrite(decoded);
+        else if (sync.Service == XiaomiLyraProtocol.PcClipboardService)
+            _clipboard?.Requests.Writer.TryWrite(decoded);
     }
 
     async Task RouteDataAsync(byte[] packet, CancellationToken cancellationToken)
@@ -386,7 +389,13 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         }
 
         var clear = logical.Auth!.Decrypt(data.Value.Payload);
-        if (clear.Length < 2 || clear[0] != 0) return;
+        if (clear.Length < 2) return;
+        if (clear[0] == 1)
+        {
+            _clipboard?.Topics.Writer.TryWrite(clear[1..]);
+            return;
+        }
+        if (clear[0] != 0) return;
         var message = NetworkingEnvelope.Parser.ParseFrom(clear.AsSpan(1));
         if (message.Kind == 1 && message.Sync is { } sync)
         {

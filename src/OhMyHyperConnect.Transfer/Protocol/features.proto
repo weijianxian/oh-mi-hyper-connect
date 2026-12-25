@@ -43,3 +43,25 @@ message FileSendCancelBody {
   optional int32 request_id = 1;
   optional uint64 reason = 3;
 }
+
+// HyperClix 37d8b46 (MIT), features.proto，仅保留 UniversalClipboard 文本消息。
+message ClipboardTextRequest {
+  optional uint32 sequence = 1;
+  optional uint64 item = 2;
+  optional uint32 code = 3;
+}
+
+message ClipboardTextResponse {
+  optional uint32 sequence = 1;
+  optional uint64 item = 2;
+  optional uint32 code = 3;
+  optional uint64 status = 4;
+  // 与原 string 字段的线格式相同，保留原始字节以严格校验 UTF-8。
+  optional bytes text = 5;
+}
+
+message ClipboardEnvelope {
+  optional uint64 kind = 1;
+  optional ClipboardTextRequest text_request = 2;
+  optional ClipboardTextResponse text_response = 4;
+}

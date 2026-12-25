@@ -1,12 +1,18 @@
 using System.Net;
 using System.Net.Sockets;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Transfer.Protocol;
 
 namespace OhMyHyperConnect.Transfer;
 
-public sealed partial class XiaomiTransferTransport(XiaomiAccountService account) : ITransferTransport
+public sealed partial class XiaomiTransferTransport(XiaomiAccountService account) : ITransferTransport, IDeviceTransport
 {
+    public Task SyncClipboardAsync(TransferDevice device, IAsyncEnumerable<string> outgoing,
+        Func<string, CancellationToken, Task> received, Action ready, CancellationToken cancellationToken) =>
+        UseDeviceAsync(device, (client, token) => client.SyncClipboardAsync(outgoing, received, ready, token),
+            cancellationToken);
+
     public async Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken)
     {
         var endpoints = await XiaomiLyraDiscovery.DiscoverAsync(TimeSpan.FromSeconds(4), cancellationToken);

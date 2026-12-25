@@ -13,7 +13,7 @@ $requiredFiles = @(
     'Microsoft.UI.Xaml.Controls.dll', 'Microsoft.Windows.SDK.NET.dll', 'WinRT.Runtime.dll'
     'Microsoft.WindowsAppRuntime.pri', 'Microsoft.UI.pri', 'Microsoft.UI.Xaml.Controls.pri'
     'Assets\AppIcon.ico', 'Assets\AppIcon.png'
-    'Protocol\LICENSE.hyperclix.txt', 'Protocol\LICENSE.nekodrop.txt'
+    'Protocol\LICENSE.hyperclix.txt', 'Protocol\LICENSE.nekodrop.txt', 'Protocol\LICENSE.mi-hyperconnect-lite.txt'
 )
 
 foreach ($relativePath in $requiredFiles) {

@@ -6,6 +6,8 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.XamlTypeInfo;
 using Microsoft.Windows.AppLifecycle;
+using OhMyHyperConnect.Core.Devices;
+using OhMyHyperConnect.Devices;
 using OhMyHyperConnect.Transfer;
 
 namespace OhMyHyperConnect;
@@ -57,10 +59,12 @@ public sealed partial class App : Application, IXamlMetadataProvider
         instance.Activated += OnActivated;
         var account = new XiaomiAccountService();
         var transport = new XiaomiTransferTransport(account);
-        _window = new MainWindow(account, transport);
+        var clipboard = new WindowsTextClipboard(dispatcher);
+        _window = new MainWindow(account, transport, device => new DeviceSession(device, transport, clipboard));
         _window.Closed += (_, _) =>
         {
             instance.Activated -= OnActivated;
+            clipboard.Dispose();
             _window = null;
         };
         _window.Activate();

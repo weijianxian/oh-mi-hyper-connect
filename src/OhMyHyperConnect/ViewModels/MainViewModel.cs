@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.ViewModels;
@@ -17,12 +18,14 @@ namespace OhMyHyperConnect.ViewModels;
 public sealed partial class MainViewModel(
     ITransferAccount account,
     ITransferTransport transport,
+    Func<TransferDevice, DeviceSession> openDevice,
     string destination,
     Func<TransferSnapshot, CancellationToken, Task<bool>> confirm,
     Action<Action> dispatch) : ObservableObject, IAsyncDisposable
 {
     private const int MaxFileCount = 1000;
     private readonly Dictionary<Guid, TransferItemViewModel> _transfersById = [];
+    private readonly List<Task> _disconnecting = [];
     private TransferSession? _session;
     private CancellationTokenSource? _profileCancellation;
     private Task _profileWork = Task.CompletedTask;
@@ -59,6 +62,9 @@ public sealed partial class MainViewModel(
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasDevices), nameof(ShowDiscoveryHint))]
     public partial IReadOnlyList<TransferDevice> Devices { get; private set; } = [];
+
+    [ObservableProperty]
+    public partial IReadOnlyList<DeviceViewModel> DeviceCards { get; private set; } = [];
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowDiscoveryHint))]
@@ -237,6 +243,7 @@ public sealed partial class MainViewModel(
             var id = SelectedDevice?.Id;
             Devices = devices;
             SelectedDevice = devices.FirstOrDefault(device => device.Id == id);
+            UpdateDeviceCards(devices);
         }
 
         // 会话按创建顺序追加任务，终态记录一直保留到退出登录。
@@ -272,6 +279,23 @@ public sealed partial class MainViewModel(
         {
             RecentTransfers = recent;
         }
+    }
+
+    private void UpdateDeviceCards(IReadOnlyList<TransferDevice> devices)
+    {
+        // 设备列表刷新或改名时保留每台设备的会话。仅完整身份匹配时才沿用开关。
+        var previous = DeviceCards.ToDictionary(card => card.Device.Id, StringComparer.Ordinal);
+        var current = new List<DeviceViewModel>(devices.Count);
+        foreach (var device in devices)
+        {
+            if (previous.Remove(device.Id, out var card)) card.Device = device;
+            else card = new DeviceViewModel(device, openDevice(device));
+            current.Add(card);
+        }
+        _disconnecting.RemoveAll(task => task.IsCompletedSuccessfully);
+        foreach (var removed in previous.Values)
+            _disconnecting.Add(removed.DisposeAsync().AsTask());
+        DeviceCards = current;
     }
 
     [RelayCommand(CanExecute = nameof(IsSignedIn))]
@@ -403,7 +427,9 @@ public sealed partial class MainViewModel(
         AccountAvatar = null;
         IsSignedIn = false;
         SendCommand.Cancel();
-        await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork);
+        UpdateDeviceCards([]);
+        await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork, Task.WhenAll(_disconnecting));
+        _disconnecting.Clear();
         _profileWork = Task.CompletedTask;
         if (SendCommand.ExecutionTask is { } sending)
         {

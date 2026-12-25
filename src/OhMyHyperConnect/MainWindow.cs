@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Dialogs;
 using OhMyHyperConnect.ViewModels;
@@ -25,11 +26,12 @@ public sealed partial class MainWindow : Window
     private bool _dropHighlighted;
     private bool _closing;
 
-    public MainWindow(ITransferAccount account, ITransferTransport transport)
+    public MainWindow(ITransferAccount account, ITransferTransport transport,
+        Func<TransferDevice, DeviceSession> openDevice)
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Downloads;
-        ViewModel = new MainViewModel(account, transport, destination, ConfirmAsync,
+        ViewModel = new MainViewModel(account, transport, openDevice, destination, ConfirmAsync,
             action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
@@ -99,7 +101,7 @@ public sealed partial class MainWindow : Window
                 var dialog = new ContentDialog
                 {
                     Title = "退出小米账号？",
-                    Content = "将停止设备发现，取消进行中的传输，并清除本机登录信息。",
+                    Content = "将停止剪贴板同步和设备发现，取消进行中的传输，并清除本机登录信息。",
                     PrimaryButtonText = "退出登录",
                     CloseButtonText = "取消",
                     DefaultButton = ContentDialogButton.Close

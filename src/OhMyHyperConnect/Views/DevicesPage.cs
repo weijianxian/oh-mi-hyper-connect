@@ -24,8 +24,8 @@ internal sealed class DevicesPage
                 TextWrapping = TextWrapping.Wrap
             }.Centered(),
             SignInButton));
-        var cards = ItemList.Cards(16, model, nameof(model.Devices), () => model.Devices,
-            device => DeviceCard.Create(device, send));
+        var cards = ItemList.Cards(16, model, nameof(model.DeviceCards), () => model.DeviceCards,
+            card => DeviceCard.Create(card, send));
         View = Page(new Grid
         {
             Children =

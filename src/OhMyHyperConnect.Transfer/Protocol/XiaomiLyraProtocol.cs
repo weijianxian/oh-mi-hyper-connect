@@ -20,6 +20,8 @@ internal static class XiaomiLyraProtocol
     internal const string NetworkingService = "00150323";
     internal const string ShareTransferService = "com.miui.mishare.connectivity:miLyraShareTransfer";
     internal const string PcShareTransferService = "pcmanager:miLyraShareTransfer";
+    internal const string PhoneClipboardService = "com.milink.service:universalClipboard";
+    internal const string PcClipboardService = "pcmanager:universalClipboard";
     internal const uint MishareTrust = 48;
     internal const uint PcDeviceType = 4;
     internal const uint OtherPcDeviceType = 21;
@@ -294,6 +296,12 @@ internal static class XiaomiLyraProtocol
         {
             device.Services.Add(DeviceService(
                 "com.miui.mishare.connectivity", "miLyraShare"));
+        }
+        else
+        {
+            // HyperClix 37d8b46 (MIT) session/device.rs：手机只向声明此服务的电脑回报剪贴板能力。
+            device.ServiceVersion = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            device.Services.Add(DeviceService("pcmanager", "universalClipboard", [1]));
         }
         return device;
     }

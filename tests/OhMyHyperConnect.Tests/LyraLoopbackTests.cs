@@ -1,8 +1,10 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using Google.Protobuf;
 using Hyperclix.Proto.Lyra;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Transfer;
 using OhMyHyperConnect.Transfer.Protocol;
@@ -131,6 +133,53 @@ public sealed class LyraLoopbackTests : IDisposable
         }
     }
 
+    [TestMethod]
+    public async Task ClipboardUsesOnlyNewCopiesOnTheAuthenticatedDeviceAndStopsWhenDisabled()
+    {
+        var token = _deadline.Token;
+        using var issuer = new AccountTests.OfflineXiaomi();
+        var account = new XiaomiAccountService(_directory.FullName, issuer.CreateHandler);
+        await account.SignInAsync(_ => Task.CompletedTask, token);
+        using var pc = await account.OpenAsync(false, token);
+        using var phone = await account.OpenAsync(true, token);
+        using var endpoint = Bind();
+        var target = new TransferDevice($"{endpoint.LocalEndPoint}/{phone.FullId}", "手机");
+        var clipboard = new FakeClipboard();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var session = new DeviceSession(target, new XiaomiTransferTransport(account), clipboard);
+        var sync = session.StartClipboardAsync(() => ready.SetResult());
+        Assert.AreSame(sync, session.StartClipboardAsync(() => Assert.Fail()));
+        clipboard.Copy("启用前的内容");
+        await using var link = await XiaomiKcpServerLink.StartAsync(endpoint, IPAddress.Loopback, token);
+        await NegotiateAsync(link, pc, phone, false, token, async (auth, slot) =>
+        {
+            await ready.Task.WaitAsync(token);
+            clipboard.Copy("电脑的新内容");
+            var (kind, packet) = XiaomiLyraProtocol.Unmesh(await link.ReceiveAsync(token));
+            Assert.AreEqual((byte)4, kind);
+            var payload = auth.Decrypt(packet.AsSpan(1));
+            Assert.AreEqual((byte)1, payload[0]);
+            Assert.AreEqual("电脑的新内容", XiaomiClipboardProtocol.DecodeTopics(payload[1..]).Single().InlineText);
+            var topic = XiaomiClipboardProtocol.EncodeTopic(17, ByteString.CopyFromUtf8("手机的新内容"));
+            await link.SendAsync(XiaomiLyraProtocol.EncodeNetworkingData(slot, true, auth.Encrypt([1, .. topic])), token);
+            Assert.AreEqual("手机的新内容", await clipboard.Changes.Reader.ReadAsync(token));
+
+            var removed = XiaomiLyraProtocol.EncodeNetworkingSync(1, new NetworkDevice());
+            await link.SendAsync(XiaomiLyraProtocol.EncodeNetworkingData(slot, true, auth.Encrypt([0, .. removed])), token);
+            StringAssert.Contains(await sync.WaitAsync(token), "互联互通");
+            Assert.IsFalse(clipboard.Listening);
+        });
+    }
+
+    private sealed class FakeClipboard : ITextClipboard
+    {
+        public event Action<string>? TextCopied;
+        public bool Listening => TextCopied != null;
+        public Channel<string> Changes { get; } = Channel.CreateUnbounded<string>();
+        public void Copy(string text) => TextCopied?.Invoke(text);
+        public Task SetTextAsync(string text, CancellationToken token) => Changes.Writer.WriteAsync(text, token).AsTask();
+    }
+
     private static Socket Bind()
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -169,7 +218,8 @@ public sealed class LyraLoopbackTests : IDisposable
     }
 
     private static async Task NegotiateAsync(XiaomiKcpServerLink link, XiaomiLyraAccount client,
-        XiaomiLyraAccount peer, bool published, CancellationToken token)
+        XiaomiLyraAccount peer, bool published, CancellationToken token,
+        Func<XiaomiLyraAuth, byte, Task>? clipboard = null)
     {
         const byte slot = 128;
         var request = XiaomiLyraProtocol.DecodePhysical(await link.ReceiveAsync(token)).SyncRequest!;
@@ -220,12 +270,19 @@ public sealed class LyraLoopbackTests : IDisposable
         var device = NetworkingEnvelope.Parser.ParseFrom(auth.Decrypt(body.AsSpan(1)).AsSpan(1)).Sync.Device;
         Assert.AreEqual(published, device.Services.Any(item => item.Name == "miLyraShare"));
         Assert.AreEqual(client.FullId, device.FullId.ToStringUtf8());
-        var networking = XiaomiLyraProtocol.EncodeNetworkingReply(0, 1, new NetworkDevice
+        var capabilities = new NetworkDevice
         {
             ShortId = peer.ShortId,
             DeviceType = (ulong)peer.DeviceType
-        });
+        };
+        if (clipboard != null)
+        {
+            Assert.IsTrue(device.Services.Any(item => item.App == "pcmanager" && item.Name == "universalClipboard"));
+            capabilities.Services.Add(new DeviceService { App = "com.milink.service", Name = "universalClipboard" });
+        }
+        var networking = XiaomiLyraProtocol.EncodeNetworkingReply(0, 1, capabilities);
         await link.SendAsync(XiaomiLyraProtocol.EncodeNetworkingData(
             sync.Local, true, auth.Encrypt([0, .. networking])), token);
+        if (clipboard != null) await clipboard(auth, sync.Local);
     }
 }
