@@ -1,0 +1,51 @@
+// 仅投影已认证 Networking 中的设备状态。字段依据 xiaomi-interconnect da220f1 的 wire/sync_frame.rs。
+syntax = "proto2";
+package ohmyhyperconnect.status;
+option csharp_namespace = "OhMyHyperConnect.Transfer.Protocol";
+
+message DeviceStatusFrame {
+  optional uint64 kind = 1;
+  optional StatusSync sync = 5;
+  optional StatusReply reply = 6;
+  optional bytes change = 7;
+}
+
+message StatusSync {
+  optional uint64 kind = 1;
+  optional StatusDevice device = 2;
+}
+
+message StatusReply {
+  optional uint64 result = 1;
+  optional uint64 kind = 2;
+  optional StatusDevice device = 3;
+}
+
+message StatusDevice {
+  optional uint64 device_type = 2;
+  optional bytes device_id = 3;
+  optional uint64 screen_state = 16;
+  optional bytes market_name = 20;
+  optional bytes short_id = 23;
+  optional bytes model_name = 24;
+}
+
+message StatusChange {
+  optional uint64 change_type = 1;
+  optional bytes device_id = 3;
+  optional StatusDevice device = 4;
+  optional StatusScreen screen = 7;
+}
+
+message StatusScreen {
+  optional uint64 state = 1;
+}
+
+// 旧格式的字段 1 是嵌套消息，显式空消息也表示息屏。
+message LegacyStatusChange {
+  optional LegacyStatusScreen screen = 1;
+}
+
+message LegacyStatusScreen {
+  optional uint64 is_screen_on = 1;
+}

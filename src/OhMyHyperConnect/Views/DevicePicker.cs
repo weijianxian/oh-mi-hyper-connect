@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Shapes;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
 
@@ -87,7 +88,26 @@ internal static class DevicePicker
         label.TextTrimming = TextTrimming.CharacterEllipsis;
         var fullText = new ToolTip().Bind(ContentControl.ContentProperty, model, nameof(model.DeviceConnectionStatus));
         label.IsTextTrimmedChanged += (text, _) => ToolTipService.SetToolTip(text, text.IsTextTrimmed ? fullText : null);
-        return Columns(8, [Auto, Star], indicator.Centered(), label.Centered());
+        var battery = ItemList.Cards<DevicePower>(0, model, nameof(model.CurrentDevicePower),
+            () => model.CurrentDevicePower is { } power ? [power] : [], PowerIndicator);
+        var row = Columns(8, [Auto, Star, Auto], indicator.Centered(), label.Centered(),
+            Inline(4, battery.Centered(), DeviceStatusView.Create(model)));
+        row.HorizontalAlignment = HorizontalAlignment.Left;
+        return row;
+    }
+
+    private static FrameworkElement PowerIndicator(DevicePower power)
+    {
+        // Segoe Fluent Icons 的满电及最后两档充电图标与前面的码位不连续。
+        const string battery = "\uE850\uE851\uE852\uE853\uE854\uE855\uE856\uE857\uE858\uE859\uE83F";
+        const string charging = "\uE85A\uE85B\uE85C\uE85D\uE85E\uE85F\uE860\uE861\uE862\uE83E\uEA93";
+        var glyph = (power.IsCharging ? charging : battery)[power.Percentage / 10];
+        var icon = Glyph(glyph.ToString(), 16).Centered()
+            .Themed(static item => item.Foreground = Brush("TextFillColorSecondaryBrush"));
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        var percent = $"{power.Percentage}%";
+        var description = power.IsCharging ? $"手机电量 {percent}，正在充电" : $"手机电量 {percent}";
+        return Inline(5, icon, Detail(percent).Centered().Named(description)).Tip(description);
     }
 
     internal static Grid Status(MainViewModel model) => new()

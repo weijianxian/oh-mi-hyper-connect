@@ -125,7 +125,8 @@ internal sealed partial class XiaomiLyraClient
             if (decoded is not { Kind: 5, Value: var frame } || frame.Slot != logical.Local ||
                 logical.Phase != 3 || logical.Auth is not { Complete: true } auth) continue;
 
-            // 仅在已认证的出站协商中读取本次请求的端口，沿用认证地址与本机生成的媒体密钥。
+            // HyperOS 在部分服务上返回明文端口应答。共享通道仅接受已通告该能力的
+            // 同账号手机或平板。端口只对应本次请求，沿用认证地址与本机生成的媒体密钥。
             MediaTrace.Log.Service(logical.Service, $"<- SDK encrypted={frame.Encrypted} bytes={frame.Payload.Length}");
             if (!frame.Encrypted && !CanUsePlainPortReply(logical)) continue;
             var clear = frame.Encrypted ? auth.Decrypt(frame.Payload) : frame.Payload;
@@ -154,6 +155,10 @@ internal sealed partial class XiaomiLyraClient
     {
         XiaomiLyraProtocol.ShareTransferService or XiaomiLyraProtocol.CastService or
             XiaomiCameraHardware.MetadataService or XiaomiCameraHardware.CommandService => true,
+        XiaomiLyraProtocol.SharedChannelService => !_publishReceive &&
+            _account.DeviceType == XiaomiLyraProtocol.PcDeviceType && _peerType is 1 or 2 &&
+            _powerAvailable && logical.Trust == XiaomiLyraProtocol.SharedChannelTrust &&
+            _networking?.Auth?.Complete == true && logical.Auth?.PeerFullId == PeerFullId,
         _ => false
     };
 

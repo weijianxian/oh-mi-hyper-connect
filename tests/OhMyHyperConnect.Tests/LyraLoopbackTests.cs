@@ -27,6 +27,36 @@ public sealed partial class LyraLoopbackTests : IDisposable
     }
 
     [TestMethod]
+    public async Task RegionUpdatePreservesServicesAndDoesNotReadvertiseCamera()
+    {
+        var token = _deadline.Token;
+        using var issuer = new TestXiaomiAuthority();
+        using var pc = issuer.CreateAccount(_directory.FullName, receive: false);
+        using var phone = issuer.CreateAccount(_directory.FullName, receive: true);
+        using var endpoint = Bind();
+        var connecting = XiaomiLyraClient.ConnectAsync(pc, (IPEndPoint)endpoint.LocalEndPoint!, "电脑", token);
+        await using var link = await XiaomiKcpServerLink.StartAsync(endpoint, IPAddress.Loopback, token);
+        await NegotiateAsync(link, pc, phone, false, token, async (network, slot, initial) =>
+        {
+            await using var client = await connecting;
+            Assert.AreEqual("cn", initial.Region);
+            var peer = new NotificationPeer(link, network, slot, pc, phone, initial, token);
+            var device = new NetworkDevice { ShortId = phone.ShortId, Region = "us" };
+            await peer.SendAsync(0, XiaomiLyraProtocol.EncodeNetworkingReply(0, 2, device));
+            var updated = await peer.ExpectServicesAsync(enabled: false);
+            Assert.AreEqual("us", updated.Region);
+            Assert.AreEqual("us", client.PeerRegion);
+
+            // 再次看到同一区域只应答本次同步，不能再额外发一份服务表。
+            await peer.SendAsync(0, XiaomiLyraProtocol.EncodeNetworkingSync(3, device));
+            var reply = NetworkingEnvelope.Parser.ParseFrom(await peer.ReceiveAsync(0));
+            Assert.AreEqual(2UL, reply.Kind);
+            Assert.AreEqual(3UL, reply.Reply.Version);
+            Assert.AreEqual(updated, reply.Reply.Device);
+        });
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task AccountRegistrationThroughTransportAndVerifiedSave(bool dropInitialPortRequest)

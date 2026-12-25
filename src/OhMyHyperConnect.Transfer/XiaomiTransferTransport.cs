@@ -59,6 +59,7 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
                 identity, endpoint, Environment.MachineName, cancellationToken, publishReceive: true);
             var name = string.IsNullOrWhiteSpace(client.PeerName) ? device.Name : client.PeerName;
             if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl)) name = "小米设备";
+            TrackDeviceStatus(client);
             authenticated(new TransferDevice($"{endpoint}/{client.PeerFullId}", name)
             {
                 StableId = client.PeerFullId

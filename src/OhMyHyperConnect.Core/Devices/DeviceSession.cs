@@ -11,6 +11,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
     private readonly Lock _gate = new();
     private readonly CancellationTokenSource _stopQueries = new();
     private Task _appQueryFinished = Task.CompletedTask;
+    private Task _powerQueryFinished = Task.CompletedTask;
     private CancellationTokenSource? _clipboardStop;
     private Task<string?> _clipboardTask = Task.FromResult<string?>(null);
     private CancellationTokenSource? _notificationStop;
@@ -30,6 +31,17 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
             cancellationToken.ThrowIfCancellationRequested();
             if (transport is not IRecentAppsTransport apps) throw new NotSupportedException();
             return QueueQuery(apps.GetRecentAppsAsync, ref _appQueryFinished, cancellationToken);
+        }
+    }
+
+    public Task<DevicePower?> GetDevicePowerAsync(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (transport is not IDevicePowerTransport power) return Task.FromResult<DevicePower?>(null);
+            return QueueQuery(power.GetDevicePowerAsync, ref _powerQueryFinished, cancellationToken);
         }
     }
 
@@ -60,7 +72,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
     private async Task StopQueriesAsync()
     {
         using (_stopQueries)
-            await Task.WhenAll(_stopQueries.CancelAsync(), _appQueryFinished).ConfigureAwait(false);
+            await Task.WhenAll(_stopQueries.CancelAsync(), _appQueryFinished, _powerQueryFinished).ConfigureAwait(false);
     }
 
     public Task<string?> StartClipboardAsync(Action ready)

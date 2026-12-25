@@ -11,6 +11,45 @@ public sealed class DeviceSessionTests
     private static readonly TransferDevice Phone = new("offline/phone", "测试手机");
 
     [TestMethod]
+    public async Task PowerQueryDrainsOnSwitchWithoutBlockingRecentAppsOrReusingAnOldReading()
+    {
+        var peer = new FakeDevice();
+        await using var session = new DeviceSession(Phone, peer, peer);
+        using var page = new CancellationTokenSource();
+        var first = session.GetDevicePowerAsync(page.Token);
+        var old = await peer.PowerQueries.Reader.ReadAsync().AsTask().WaitAsync(Limit);
+        Assert.AreSame(Phone, old.Device);
+
+        var apps = session.GetRecentAppsAsync(default);
+        var appsRequest = await peer.AppQueries.Reader.ReadAsync().AsTask().WaitAsync(Limit);
+        await page.CancelAsync();
+        Assert.IsTrue(old.Token.IsCancellationRequested);
+        Assert.IsFalse(appsRequest.Token.IsCancellationRequested);
+        appsRequest.Reply.SetResult([]);
+        Assert.IsEmpty(await apps.WaitAsync(Limit));
+
+        var next = session.GetDevicePowerAsync(default);
+        Assert.IsFalse(peer.PowerQueries.Reader.TryPeek(out _));
+        old.Reply.SetResult(new DevicePower(21, false));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => first.WaitAsync(Limit));
+        var current = await peer.PowerQueries.Reader.ReadAsync().AsTask().WaitAsync(Limit);
+        current.Reply.SetResult(new DevicePower(72, true));
+        Assert.AreEqual(new DevicePower(72, true), await next.WaitAsync(Limit));
+
+        var last = session.GetDevicePowerAsync(default);
+        var pending = await peer.PowerQueries.Reader.ReadAsync().AsTask().WaitAsync(Limit);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var signal = pending.Token.Register(cancelled.SetResult);
+        var disconnect = session.DisposeAsync().AsTask();
+        await cancelled.Task.WaitAsync(Limit);
+        Assert.IsFalse(disconnect.IsCompleted);
+        pending.Reply.SetResult(null);
+        await disconnect.WaitAsync(Limit);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => last.WaitAsync(Limit));
+        Assert.Throws<ObjectDisposedException>(() => { _ = session.GetDevicePowerAsync(default); });
+    }
+
+    [TestMethod]
     public async Task RecentAppsQueriesStayOnThisPhoneAndDrainOnPickerCloseAndDisconnect()
     {
         var peer = new FakeDevice();
@@ -708,8 +747,22 @@ public sealed class DeviceSessionTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private sealed class FakeDevice : IDeviceTransport, ITextClipboard, IRecentAppsTransport
+    private sealed record PowerQuery(TransferDevice Device, CancellationToken Token)
     {
+        internal TaskCompletionSource<DevicePower?> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class FakeDevice : IDeviceTransport, ITextClipboard, IRecentAppsTransport, IDevicePowerTransport
+    {
+        public Channel<PowerQuery> PowerQueries { get; } = Channel.CreateUnbounded<PowerQuery>();
+
+        public Task<DevicePower?> GetDevicePowerAsync(TransferDevice device, CancellationToken cancellationToken)
+        {
+            var query = new PowerQuery(device, cancellationToken);
+            PowerQueries.Writer.TryWrite(query);
+            return query.Reply.Task.WaitAsync(Limit);
+        }
+
         public Channel<AppQuery> AppQueries { get; } = Channel.CreateUnbounded<AppQuery>();
 
         public Task<IReadOnlyList<RecentPhoneApp>> GetRecentAppsAsync(TransferDevice device, CancellationToken cancellationToken)

@@ -34,6 +34,9 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     internal Task<IReadOnlyList<RecentPhoneApp>> GetRecentAppsAsync(CancellationToken token) =>
         session.GetRecentAppsAsync(token);
 
+    internal Task<DevicePower?> GetDevicePowerAsync(CancellationToken token) =>
+        session.GetDevicePowerAsync(token);
+
     [ObservableProperty]
     public partial string ClipboardStatus { get; private set; } = ClipboardDescription;
 
@@ -140,9 +143,13 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         session.StopScreen();
     }
 
+    internal bool IsCurrentDevice(MainViewModel owner) =>
+        !_disposed && owner.IsSignedIn && !owner.IsChangingAccount && owner.CurrentDevice == this;
+
     public async ValueTask DisposeAsync()
     {
         _disposed = true;
+        DismissDeviceStatus();
         CanToggleClipboard = false;
         OnPropertyChanged(nameof(CanToggleNotifications));
         OnPropertyChanged(nameof(CanToggleScreen));

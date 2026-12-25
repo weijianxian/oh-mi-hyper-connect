@@ -41,6 +41,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
     internal string PeerFullId => _networking?.Auth?.PeerFullId
         ?? throw new InvalidOperationException("设备尚未通过认证。");
     internal string PeerName { get; private set; } = "";
+    internal string PeerRegion { get; private set; } = "";
 
     XiaomiLyraClient(
         XiaomiLyraAccount account, IPEndPoint endpoint,
@@ -338,13 +339,45 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         finally { _serviceSync.Release(); }
     }
 
-    void UpdatePeer(NetworkDevice device)
+    bool UpdatePeer(NetworkDevice device)
     {
         PeerName = device.Name.Trim();
+        bool regionChanged = !string.Equals(PeerRegion, device.Region, StringComparison.Ordinal);
+        PeerRegion = device.Region;
         UpdateClipboardCapability(device);
         UpdateCameraCapability(device);
+        UpdatePowerCapability(device);
         UpdateNotificationRpcCapability(device);
         _assistantPhone = XiaomiAssistantProtocol.PhoneId(device, PeerFullId);
+        if (!_publishReceive && MediaTrace.Log.IsEnabled())
+        {
+            foreach (var service in device.Services)
+            {
+                if (service.App == "com.milink.service" && service.Name is
+                    "DistributedFile" or "DistributedFileServer" or "NotificationTrans" or XiaomiMessageCenter.Notifications)
+                    MediaTrace.Log.Packet($"Peer <- {service.Name} status={service.Status} bytes={service.Data.Length}");
+            }
+            MediaTrace.Log.Packet($"Peer <- notificationRpc={_notificationRpcAvailable} assistant={_assistantPhone != null} shared={_powerAvailable}");
+        }
+        return regionChanged;
+    }
+
+    // 手机只在 PC 的 region 与其一致时确认 shared_channel。参考 HyperClix actor/logical.rs，
+    // 本机未配置区域时采用已认证手机通告的 region，更新自己的设备快照后立即重发。
+    bool LearnRegion(bool peerRegionChanged)
+    {
+        string region = PeerRegion;
+        if (!peerRegionChanged || region.Length is 0 or > 8) return false;
+        lock (_channelsGate)
+        {
+            if (_ownDevice.Region == region) return false;
+            var device = _ownDevice.Clone();
+            device.Region = region;
+            device.ServiceVersion = Math.Max(
+                device.ServiceVersion + 1, (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            _ownDevice = device;
+            return true;
+        }
     }
 
     byte AllocateLocal()
@@ -489,15 +522,18 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         if (clear[0] != 0) return;
         var message = NetworkingEnvelope.Parser.ParseFrom(clear.AsSpan(1));
         TraceAssistantServices(logical, message);
+        UpdateDeviceStatus(clear.AsSpan(1));
         if (message.Kind == 1 && message.Sync is { } sync)
         {
-            if (sync.Device is not null) UpdatePeer(sync.Device);
+            if (sync.Device is not null && LearnRegion(UpdatePeer(sync.Device)))
+                await SendDeviceInfoAsync(cancellationToken);
             await SendDeviceInfoAsync(cancellationToken, checked((uint)sync.Version));
         }
         else if (message.Kind == 2 && message.Reply is { } response)
         {
             if (response.Status != 0) throw new IOException("设备拒绝同步服务列表。");
-            if (response.Device is not null) UpdatePeer(response.Device);
+            if (response.Device is not null && LearnRegion(UpdatePeer(response.Device)))
+                await SendDeviceInfoAsync(cancellationToken);
             _networkReady.TrySetResult();
         }
     }

@@ -28,6 +28,7 @@ public sealed partial class XiaomiTransferTransport
             var client = await connection.Client.WaitAsync(token);
             using var request = CancellationTokenSource.CreateLinkedTokenSource(token, client.Disconnected);
             request.Token.ThrowIfCancellationRequested();
+            TrackDeviceStatus(client);
             await run(client, request.Token);
         }
         finally

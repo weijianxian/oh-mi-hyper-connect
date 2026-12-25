@@ -75,6 +75,7 @@ internal sealed partial class NotificationAppPicker
             lifetime = new CancellationTokenSource();
             picker = new NotificationAppPicker(model, flyout, button.XamlRoot, lifetime.Token);
             flyout.Content = picker._view;
+            model.DeviceStatusDismissed += Dismiss;
         };
         flyout.Closing += (_, _) => Clear();
         flyout.Closed += (_, _) =>
@@ -94,6 +95,7 @@ internal sealed partial class NotificationAppPicker
 
         void Clear()
         {
+            model.DeviceStatusDismissed -= Dismiss;
             lifetime?.Cancel();
             lifetime?.Dispose();
             lifetime = null;

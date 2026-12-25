@@ -1,5 +1,6 @@
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Diagnostics;
 
 namespace OhMyHyperConnect.ViewModels;
 
@@ -10,10 +11,19 @@ public sealed partial class MainViewModel
 
     private DeviceCatalog _catalog = new();
     private Task<PendingDeviceSave?> _cacheWrite = Task.FromResult<PendingDeviceSave?>(null);
+    private bool _devicesPageActive;
+    private CancellationTokenSource? _powerRequest;
+    private long? _powerReadAt;
+    private DevicePower? _devicePower;
 
     internal IReadOnlyList<RememberedDevice> DeviceChoices => _catalog.Choices;
     internal string? CurrentDeviceId => _catalog.Selected?.StableId;
     internal DeviceViewModel? CurrentDevice { get; private set; }
+    internal DevicePower? CurrentDevicePower
+    {
+        get => _devicePower;
+        private set => SetProperty(ref _devicePower, value);
+    }
     internal IReadOnlyList<TransferItemViewModel> DeviceTransfers => Transfers
         .Where(item => item.DeviceId == CurrentDeviceId)
         .Where((item, index) => index < 2 || item.IsActive)
@@ -47,6 +57,52 @@ public sealed partial class MainViewModel
         UpdateDeviceSelection(stableId);
     }
 
+    internal void SetDevicesPageActive(bool active)
+    {
+        if (_devicesPageActive == active) return;
+        _devicesPageActive = active;
+        if (active) _ = RefreshPowerAsync();
+        else DismissDeviceQueries();
+    }
+
+    private void DismissDeviceQueries()
+    {
+        CurrentDevice?.DismissDeviceStatus();
+        CancelPowerQuery();
+    }
+
+    private void CancelPowerQuery()
+    {
+        var request = _powerRequest;
+        _powerRequest = null;
+        request?.Cancel();
+    }
+
+    private async Task RefreshPowerAsync(bool force = false)
+    {
+        if (!_devicesPageActive || CurrentDevice is not { } card || _powerRequest != null) return;
+        // 只在进入页面、设备变化或手动刷新时读取，避免为了电量反复建立 PC 主连接。
+        if (!force && _powerReadAt is { } at && Environment.TickCount64 - at < 60_000) return;
+        using var request = new CancellationTokenSource();
+        _powerRequest = request;
+        DevicePower? power = null;
+        try
+        {
+            power = await card.GetDevicePowerAsync(request.Token);
+            DiagnosticLog.Info("Power", power is { Percentage: <= 100 }
+                ? "已读取设备电量。" : "设备未返回有效电量。");
+        }
+        catch (Exception) when (request.IsCancellationRequested) { return; }
+        catch (Exception error)
+        {
+            DiagnosticLog.Exception("Power", "读取电量失败", error);
+        }
+        if (_powerRequest != request || CurrentDevice != card) return;
+        _powerRequest = null;
+        _powerReadAt = Environment.TickCount64;
+        CurrentDevicePower = power is { Percentage: <= 100 } ? power : null;
+    }
+
     private void RememberClipboard(string stableId, bool enabled)
     {
         var previous = _catalog.Snapshot;
@@ -76,7 +132,15 @@ public sealed partial class MainViewModel
     {
         var previous = _catalog.Snapshot;
         _catalog.Update(Devices, selectedId);
-        CurrentDevice = DeviceCards.FirstOrDefault(card => card.Device.StableId == CurrentDeviceId);
+        var selected = DeviceCards.FirstOrDefault(card => card.Device.StableId == CurrentDeviceId);
+        if (CurrentDevice != selected)
+        {
+            DismissDeviceQueries();
+            CurrentDevice = selected;
+            CurrentDevicePower = null;
+            _powerReadAt = null;
+            _ = RefreshPowerAsync();
+        }
         OnPropertyChanged(nameof(DeviceTitle));
         OnPropertyChanged(nameof(HasDeviceTitle));
         OnPropertyChanged(nameof(HasNoDeviceTitle));

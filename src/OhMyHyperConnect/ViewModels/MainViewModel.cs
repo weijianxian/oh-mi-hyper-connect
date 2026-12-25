@@ -343,6 +343,7 @@ public sealed partial class MainViewModel(
         DiscoveryError = null;
         _ = QueueDeviceSaveAsync();
         CurrentDevice?.RetryNotifications();
+        _ = RefreshPowerAsync(force: true);
         _session?.Refresh();
     }
 

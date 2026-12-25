@@ -176,6 +176,7 @@ public sealed partial class MainWindow
         _pageTitle.Text = showHistory ? "传输记录" : selected.Content.ToString();
         _devices.Title.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
         _devices.View.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
+        ViewModel.SetDevicesPageActive(selected == _devicesItem);
         _transfer.View.Visibility = showTransfer ? Visibility.Visible : Visibility.Collapsed;
         _history.Visibility = showHistory ? Visibility.Visible : Visibility.Collapsed;
         _cloudPage.Select(selected == _driveItem, selected.Tag as CloudService?);

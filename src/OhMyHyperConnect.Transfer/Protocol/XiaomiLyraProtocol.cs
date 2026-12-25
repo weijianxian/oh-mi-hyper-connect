@@ -307,6 +307,9 @@ internal static class XiaomiLyraProtocol
                     },
                 },
             },
+            // shared_channel 的手机侧确认会比对本机 build_region；未配置时先使用大陆区域，
+            // 并在 Networking 中采用已认证手机通告的真实区域。
+            Region = "cn",
         };
         if (publishReceive)
         {
@@ -320,7 +323,10 @@ internal static class XiaomiLyraProtocol
             // CAST 能力版本 1，支持 WLAN 和手机端的投屏授权提示。
             device.Services.Add(DeviceService("com.xiaomi.mirror", "cast", [1, 0, 0x40, 0x10]));
             if (account.DeviceType == PcDeviceType)
+            {
                 device.Services.Add(DeviceService("com.xiaomi.mirror", "RecentApps", [1]));
+                device.Services.Add(DeviceService("com.milink.service", "shared_channel", [1]));
+            }
             device.Services.Add(DeviceService("pcmanager", "universalClipboard", [1]));
             // 元数据版本和接力入口常驻，相机的三项服务随预览一同发布和撤销。
             device.Services.Add(DeviceService("com.milink.service", "publicMetadataVersion", [0, 0]));
