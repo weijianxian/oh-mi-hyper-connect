@@ -81,7 +81,7 @@ public sealed class AccountTests : IDisposable
         IDeviceCache cache = service;
         RememberedDevice[] devices =
         [
-            new("phone-B", "我的手机"),
+            new("phone-B", "我的手机", ClipboardEnabled: true),
             new(new string('Z', 64), "平板"),
             new("phone-b", "我的手机")
         ];

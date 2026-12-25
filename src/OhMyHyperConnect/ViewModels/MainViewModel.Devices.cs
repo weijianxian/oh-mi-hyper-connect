@@ -19,6 +19,7 @@ public sealed partial class MainViewModel
     public string DeviceTitle => _catalog.Selected?.Name ?? "我的设备";
     public bool HasDeviceTitle => _catalog.Selected != null;
     public bool HasNoDeviceTitle => !HasDeviceTitle;
+    public bool RememberedClipboardEnabled => _catalog.Selected?.ClipboardEnabled == true;
     public bool IsDeviceConnected => CurrentDevice is not null;
     public bool ShowCachedDevice => HasDeviceTitle && !IsDeviceConnected;
     public bool IsDeviceConnecting => ShowCachedDevice && IsDiscovering;
@@ -42,6 +43,15 @@ public sealed partial class MainViewModel
         UpdateDeviceSelection(stableId);
     }
 
+    private void RememberClipboard(string stableId, bool enabled)
+    {
+        var previous = _catalog.Snapshot;
+        _catalog.SetClipboardEnabled(stableId, enabled);
+        if (previous == _catalog.Snapshot) return;
+        OnPropertyChanged(nameof(RememberedClipboardEnabled));
+        _cacheWrite = SaveDevicesAsync(_cacheWrite, _catalog.Snapshot);
+    }
+
     private void UpdateDeviceSelection(string? selectedId = null)
     {
         var previous = _catalog.Snapshot;
@@ -50,6 +60,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(DeviceTitle));
         OnPropertyChanged(nameof(HasDeviceTitle));
         OnPropertyChanged(nameof(HasNoDeviceTitle));
+        OnPropertyChanged(nameof(RememberedClipboardEnabled));
         OnPropertyChanged(nameof(CurrentDevice));
         OnPropertyChanged(nameof(DeviceTransfers));
         OnPropertyChanged(nameof(ShowCachedDevice));

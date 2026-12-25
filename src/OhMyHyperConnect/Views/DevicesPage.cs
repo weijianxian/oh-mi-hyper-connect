@@ -19,8 +19,8 @@ internal sealed class DevicesPage
         SignInButton = AccountView.SignIn(signIn);
         var current = ItemList.Cards<DeviceViewModel>(0, model, nameof(model.CurrentDevice),
             () => model.CurrentDevice is { } device ? [device] : [],
-            card => DeviceCard.Create(card, chooseFiles));
-        var cached = DeviceCard.Create(null, chooseFiles).VisibleWhen(model, nameof(model.ShowCachedDevice));
+            card => DeviceCard.Create(model, card, chooseFiles));
+        var cached = DeviceCard.Create(model, null, chooseFiles).VisibleWhen(model, nameof(model.ShowCachedDevice));
         var selected = Stack(12, DevicePicker.ConnectionStatus(model), new Grid { Children = { cached, current } });
         var device = new Grid
         {

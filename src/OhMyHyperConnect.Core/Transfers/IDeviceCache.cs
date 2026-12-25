@@ -1,6 +1,6 @@
 namespace OhMyHyperConnect.Core.Transfers;
 
-public sealed record RememberedDevice(string StableId, string Name);
+public sealed record RememberedDevice(string StableId, string Name, bool ClipboardEnabled = false);
 public sealed record DeviceCacheSnapshot(IReadOnlyList<RememberedDevice> Devices, string? SelectedId)
 {
     public const int MaxDevices = 20;

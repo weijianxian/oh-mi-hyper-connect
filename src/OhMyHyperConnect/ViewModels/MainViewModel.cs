@@ -13,6 +13,7 @@ namespace OhMyHyperConnect.ViewModels;
     nameof(AccountStatus), nameof(ShowAccountStatus), nameof(IsChangingAccount), nameof(IsSignedIn), nameof(IsSignedOut),
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
+    nameof(RememberedClipboardEnabled),
     nameof(IsDeviceConnected), nameof(IsDeviceConnecting), nameof(IsDeviceOffline), nameof(DeviceConnectionStatus),
     nameof(HasTransfers), nameof(HasNoTransfers), nameof(HasError), nameof(Error)
 ], [])]
@@ -278,7 +279,7 @@ public sealed partial class MainViewModel(
 
     private void UpdateDeviceCards(IReadOnlyList<TransferDevice> devices)
     {
-        // 设备列表刷新或改名时保留每台设备的会话。仅完整身份匹配时才沿用开关。
+        // 端点变化后新建会话。只有重新通过同账号认证的设备才能恢复自己的开关。
         var previous = DeviceCards.ToDictionary(card => card.Device.Id, StringComparer.Ordinal);
         var current = new List<DeviceViewModel>(devices.Count);
         foreach (var device in devices.DistinctBy(item => item.StableId, StringComparer.Ordinal))
@@ -314,7 +315,10 @@ public sealed partial class MainViewModel(
             });
             _senders.Add(device.StableId, sender);
         }
-        return new DeviceViewModel(device, openDevice(device), sender);
+        return new DeviceViewModel(device, openDevice(device), sender, RememberClipboard)
+        {
+            ClipboardEnabled = DeviceChoices.Any(item => item.StableId == device.StableId && item.ClipboardEnabled)
+        };
     }
 
     [RelayCommand(CanExecute = nameof(IsSignedIn))]

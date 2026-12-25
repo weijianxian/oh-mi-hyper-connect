@@ -10,7 +10,7 @@ namespace OhMyHyperConnect.Views;
 
 internal static class DeviceCard
 {
-    internal static Border Create(DeviceViewModel? model, RoutedEventHandler chooseFiles)
+    internal static Border Create(MainViewModel owner, DeviceViewModel? model, RoutedEventHandler chooseFiles)
     {
         var files = new Button { Tag = model, Content = "发送文件", IsEnabled = model != null };
         var screen = new Button { Content = "开始投屏", IsEnabled = model != null };
@@ -28,6 +28,10 @@ internal static class DeviceCard
             clipboard.Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
                 .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleClipboard))
                 .Bind(ToggleSwitch.IsOnProperty, model, nameof(model.ClipboardEnabled), BindingMode.TwoWay);
+        }
+        else
+        {
+            clipboard.Bind(ToggleSwitch.IsOnProperty, owner, nameof(owner.RememberedClipboardEnabled));
         }
 
         var header = Row("\uE8AB", new TextBlock { Text = "文件互传" }, files);

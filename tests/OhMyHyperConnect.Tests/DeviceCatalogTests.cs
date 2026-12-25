@@ -1,3 +1,4 @@
+using System.Text.Json;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 
@@ -6,6 +7,110 @@ namespace OhMyHyperConnect.Tests;
 [TestClass]
 public sealed class DeviceCatalogTests
 {
+    [TestMethod]
+    public void ClipboardPreferenceFollowsStableIdAcrossDisconnectRenameAndAddressChange()
+    {
+        var first = new TransferDevice("address-1", "手机") { StableId = "phone-A" };
+        var second = new TransferDevice("address-2", "手机") { StableId = "phone-a" };
+        var catalog = new DeviceCatalog();
+        catalog.Update([first, new("tablet", "平板"), second], first.StableId);
+        var original = catalog.Snapshot;
+
+        catalog.SetClipboardEnabled(second.StableId, true);
+
+        var enabled = new RememberedDevice(second.StableId, second.Name, true);
+        Assert.AreEqual(new RememberedDevice(first.StableId, first.Name), catalog.Selected);
+        Assert.AreEqual(first.StableId, catalog.Snapshot.SelectedId);
+        Assert.Contains(enabled, catalog.Choices);
+        Assert.AreEqual(enabled, catalog.Snapshot.Devices[2]);
+        Assert.IsFalse(original.Devices.Any(device => device.ClipboardEnabled));
+
+        catalog.Update([]);
+        var restored = new DeviceCatalog(catalog.Snapshot);
+        Assert.Contains(enabled, restored.Choices);
+        var renamed = second with { Id = "address-3", Name = "我的手机" };
+        restored.Update([renamed, first], second.StableId);
+        Assert.AreEqual(enabled with { Name = renamed.Name }, restored.Selected);
+        Assert.Contains(new RememberedDevice(first.StableId, first.Name), restored.Choices);
+
+        restored.Update([first]);
+        restored.SetClipboardEnabled(second.StableId, false);
+        var disabled = new RememberedDevice(second.StableId, renamed.Name);
+        Assert.AreEqual(disabled, restored.Selected);
+        Assert.Contains(disabled, restored.Choices);
+        Assert.AreEqual(disabled, new DeviceCatalog(restored.Snapshot).Selected);
+        restored.Update([first, renamed]);
+        Assert.AreEqual(disabled, restored.Selected);
+    }
+
+    [TestMethod]
+    public void UnknownAndUnchangedClipboardPreferencesReuseSnapshot()
+    {
+        var catalog = new DeviceCatalog();
+        catalog.Update([new("phone", "手机")]);
+        var original = catalog.Snapshot;
+        catalog.SetClipboardEnabled("unknown", true);
+        catalog.SetClipboardEnabled("phone", false);
+        Assert.AreSame(original, catalog.Snapshot);
+        Assert.HasCount(1, catalog.Choices);
+
+        catalog.SetClipboardEnabled("phone", true);
+        var enabled = catalog.Snapshot;
+        Assert.AreEqual(new RememberedDevice("phone", "手机", true), catalog.Selected);
+        Assert.AreEqual(catalog.Selected, catalog.Choices.Single());
+        Assert.AreEqual(catalog.Selected, enabled.Devices.Single());
+        catalog.SetClipboardEnabled("phone", true);
+        catalog.Update([new("phone", "手机")]);
+        Assert.AreSame(enabled, catalog.Snapshot);
+    }
+
+    [TestMethod]
+    public void LegacyCacheDefaultsClipboardToOffAndNewPreferenceRoundTrips()
+    {
+        const string legacy = """
+            {"Devices":[{"StableId":"phone","Name":"手机"}],"SelectedId":"phone"}
+            """;
+        var options = new JsonSerializerOptions
+        {
+            RespectNullableAnnotations = true,
+            RespectRequiredConstructorParameters = true
+        };
+        var catalog = new DeviceCatalog(JsonSerializer.Deserialize<DeviceCacheSnapshot>(legacy, options));
+        Assert.AreEqual(new RememberedDevice("phone", "手机", false), catalog.Selected);
+
+        catalog.SetClipboardEnabled("phone", true);
+        var json = JsonSerializer.Serialize(catalog.Snapshot, options);
+        var restored = new DeviceCatalog(JsonSerializer.Deserialize<DeviceCacheSnapshot>(json, options));
+        Assert.AreEqual(new RememberedDevice("phone", "手机", true), restored.Selected);
+    }
+
+    [TestMethod]
+    public void ClipboardPreferenceBeyondCacheLimitPreservesSelectionAndOnlineChoices()
+    {
+        var devices = Enumerable.Range(1, DeviceCacheSnapshot.MaxDevices + 1)
+            .Select(i => new TransferDevice($"id-{i}", $"手机 {i}")).ToArray();
+        var catalog = new DeviceCatalog();
+        catalog.Update(devices, devices[0].StableId);
+        var last = devices[^1];
+        Assert.IsFalse(catalog.Snapshot.Devices.Any(device => device.StableId == last.StableId));
+
+        catalog.SetClipboardEnabled(last.StableId, true);
+        var saved = catalog.Snapshot;
+        Assert.AreEqual(DeviceCacheSnapshot.MaxDevices, saved.Devices.Count);
+        Assert.AreEqual(devices[0].StableId, saved.SelectedId);
+        Assert.Contains(new RememberedDevice(last.StableId, last.Name, true), saved.Devices);
+        catalog.Update(devices);
+        Assert.AreSame(saved, catalog.Snapshot);
+
+        foreach (var device in devices)
+            catalog.SetClipboardEnabled(device.StableId, true);
+        catalog.Update(devices);
+        Assert.AreEqual(devices.Length, catalog.Choices.Count);
+        Assert.IsTrue(catalog.Choices.All(device => device.ClipboardEnabled));
+        Assert.AreEqual(DeviceCacheSnapshot.MaxDevices, catalog.Snapshot.Devices.Count);
+        Assert.AreEqual(devices[0].StableId, new DeviceCatalog(catalog.Snapshot).Selected?.StableId);
+    }
+
     [TestMethod]
     public void SelectionSurvivesRestartPartialDiscoveryAndAddressChange()
     {
@@ -35,6 +140,7 @@ public sealed class DeviceCatalogTests
     {
         var cached = Enumerable.Range(1, DeviceCacheSnapshot.MaxDevices)
             .Select(i => new RememberedDevice($"id-{i}", $"手机 {i}")).ToArray();
+        cached[2] = cached[2] with { ClipboardEnabled = true };
         var catalog = new DeviceCatalog(new(cached, cached[0].StableId));
         var online = new TransferDevice("new", "新手机");
 
@@ -43,6 +149,9 @@ public sealed class DeviceCatalogTests
         Assert.AreEqual(cached[0], catalog.Selected);
         Assert.DoesNotContain(cached[^1], catalog.Choices);
         Assert.Contains(new RememberedDevice(online.StableId, online.Name), catalog.Choices);
+        var saved = catalog.Snapshot;
+        catalog.Update([online]);
+        Assert.AreSame(saved, catalog.Snapshot);
         var restored = new DeviceCatalog(catalog.Snapshot);
         CollectionAssert.AreEqual(restored.Choices.ToArray(), catalog.Choices.ToArray());
     }

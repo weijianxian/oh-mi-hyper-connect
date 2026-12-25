@@ -11,7 +11,7 @@ internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
     nameof(ScreenStatus), nameof(ScreenAction), nameof(CanToggleScreen), nameof(IsScreenConnecting)
 ], [])]
 public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session,
-    FileSendViewModel sender)
+    FileSendViewModel sender, Action<string, bool> rememberClipboard)
     : ObservableObject, IAsyncDisposable
 {
     private const string ClipboardDescription = "在两台设备间同步新复制的文本";
@@ -40,9 +40,14 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         set
         {
             if (_disposed || !CanToggleClipboard || !SetProperty(ref _clipboardEnabled, value)) return;
+            rememberClipboard(Device.StableId, value);
             if (value)
             {
                 _clipboardWork = SyncClipboardAsync();
+            }
+            else if (_clipboardWork.IsCompleted)
+            {
+                ClipboardStatus = ClipboardDescription;
             }
             else
             {
@@ -57,8 +62,8 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     {
         ClipboardStatus = "正在连接…";
         var error = await session.StartClipboardAsync(() => ClipboardStatus = "正在双向同步文本");
-        SetProperty(ref _clipboardEnabled, false, nameof(ClipboardEnabled));
-        ClipboardStatus = error ?? ClipboardDescription;
+        // 开关记录用户意愿。断线或手机关闭同步时只更新状态，重新认证后可恢复。
+        ClipboardStatus = ClipboardEnabled && error != null ? error : ClipboardDescription;
         CanToggleClipboard = !_disposed;
     }
 
