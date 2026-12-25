@@ -1,12 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <IsTestProject>true</IsTestProject>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="MSTest" Version="4.5.3" />
+    <ProjectReference Include="../../src/OhMyHyperConnect.Cloud/OhMyHyperConnect.Cloud.csproj" />
     <ProjectReference Include="../../src/OhMyHyperConnect.Core/OhMyHyperConnect.Core.csproj" />
     <ProjectReference Include="../../src/OhMyHyperConnect.Transfer/OhMyHyperConnect.Transfer.csproj" />
     <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />

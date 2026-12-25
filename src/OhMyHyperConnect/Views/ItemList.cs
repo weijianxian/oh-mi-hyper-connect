@@ -65,28 +65,30 @@ internal static class ItemList
             SelectionMode = ListViewSelectionMode.None
         }.Named(name);
 
-        // 在 WinUI 准备默认数据模板前直接提供完整的 C# 行，滚动时沿用回收的容器。
-        list.ChoosingItemContainer += (_, args) =>
+        Populate(list, items, render);
+        return list;
+    }
+
+    internal static void Populate<T>(ListViewBase list, IReadOnlyList<T> items, Func<T, UIElement> render)
+    {
+        // WinUI 在选择容器后仍会应用默认内容。在内容变更时提供实际视图，回收时清除旧行。
+        list.ContainerContentChanging += (_, args) =>
         {
-            var container = args.ItemContainer ?? new ListViewItem();
-            var item = items[args.ItemIndex];
+            var container = args.ItemContainer;
+            args.Handled = true;
+            if (args.InRecycleQueue || args.Item is not T item)
+            {
+                container.Content = null;
+                container.ClearValue(FrameworkElement.DataContextProperty);
+                return;
+            }
             container.ContentTemplate = null;
             container.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             container.Padding = new Thickness(0, 4, 0, 4);
             container.DataContext = item;
             container.Content = render(item);
-            args.ItemContainer = container;
-            args.IsContainerPrepared = true;
-        };
-        list.ContainerContentChanging += (_, args) =>
-        {
-            if (!args.InRecycleQueue) return;
-            args.ItemContainer.Content = null;
-            args.ItemContainer.ClearValue(FrameworkElement.DataContextProperty);
-            args.Handled = true;
         };
         list.ItemsSource = items;
-        return list;
     }
 
     private static Grid Row(FileItem item)

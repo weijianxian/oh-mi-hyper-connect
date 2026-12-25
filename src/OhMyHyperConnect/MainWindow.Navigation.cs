@@ -18,6 +18,7 @@ public sealed partial class MainWindow
     private readonly SettingsPage _settings;
     private readonly NavigationViewItem _devicesItem = new() { Content = "我的设备", Icon = Glyph("\uE772", 16) };
     private readonly NavigationViewItem _transferItem = new() { Content = "文件互传", Icon = Glyph("\uE8AB", 16) };
+    private readonly NavigationViewItem _cloudItem = new() { Content = "小米云盘", Icon = Glyph("\uE753", 16) };
     private readonly NavigationViewItem _historyItem = new() { Content = "传输记录", Icon = Glyph("\uE81C", 16) };
     private readonly NavigationViewItem _settingsItem = new() { Content = "设置", Icon = new SymbolIcon(Symbol.Setting) };
     private readonly TextBlock _pageTitle = Heading("文件互传", AutomationHeadingLevel.Level1);
@@ -60,7 +61,7 @@ public sealed partial class MainWindow
         }.OnClick(Profile_Click)
             .Bind(AutomationProperties.NameProperty, ViewModel, nameof(ViewModel.AccountButtonName))
             .Bind(AutomationProperties.HelpTextProperty, ViewModel, nameof(ViewModel.AccountStatus)),
-        MenuItems = { _devicesItem, _transferItem, _historyItem },
+        MenuItems = { _devicesItem, _transferItem, _cloudItem, _historyItem },
         PaneFooter = _toggle.OnClick(TogglePane_Click),
         FooterMenuItems = { _settingsItem }
     };
@@ -103,8 +104,8 @@ public sealed partial class MainWindow
             .Bind(InfoBar.IsOpenProperty, ViewModel, nameof(ViewModel.HasError))
             .VisibleWhen(ViewModel, nameof(ViewModel.HasError));
         error.CloseButtonClick += Error_CloseButtonClick;
-        _history.Visibility = _settings.View.Visibility = Visibility.Collapsed;
-        var pages = new Grid { Children = { _devices.View, _transfer.View, _history, _settings.View } };
+        _history.Visibility = _cloudPage.View.Visibility = _settings.View.Visibility = Visibility.Collapsed;
+        var pages = new Grid { Children = { _devices.View, _transfer.View, _cloudPage.View, _history, _settings.View } };
         var layout = Rows([Auto, Auto, Star], header, error, pages);
         layout.MaxWidth = 1060;
         layout.Padding = new Thickness(32, 16, 32, 0);
@@ -136,6 +137,7 @@ public sealed partial class MainWindow
         _devices.Title.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
         _devices.View.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
         _transfer.View.Visibility = selected == _transferItem ? Visibility.Visible : Visibility.Collapsed;
+        _cloudPage.View.Visibility = selected == _cloudItem ? Visibility.Visible : Visibility.Collapsed;
         _history.Visibility = selected == _historyItem ? Visibility.Visible : Visibility.Collapsed;
         _settings.View.Visibility = selected == _settingsItem ? Visibility.Visible : Visibility.Collapsed;
         _refreshButton.Visibility = selected == _devicesItem || selected == _transferItem

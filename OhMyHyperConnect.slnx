@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/OhMyHyperConnect/OhMyHyperConnect.csproj" />
+    <Project Path="src/OhMyHyperConnect.Cloud/OhMyHyperConnect.Cloud.csproj" />
     <Project Path="src/OhMyHyperConnect.Core/OhMyHyperConnect.Core.csproj" />
     <Project Path="src/OhMyHyperConnect.Transfer/OhMyHyperConnect.Transfer.csproj" />
   </Folder>

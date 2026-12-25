@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
+using OhMyHyperConnect.Core.Cloud;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Dialogs;
@@ -24,7 +25,7 @@ public sealed partial class MainWindow : Window
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, ITransferTransport transport,
-        Func<TransferDevice, DeviceSession> openDevice)
+        Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud)
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Downloads;
@@ -37,6 +38,7 @@ public sealed partial class MainWindow : Window
         _devices = new DevicesPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
         _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop, ShowHistory_Click);
         _history = history.All();
+        _cloudPage = CreateCloudPage(cloud);
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click);
         _navigation = CreateNavigation();
         _root = BuildShell();
@@ -70,10 +72,13 @@ public sealed partial class MainWindow : Window
         _navigation.ItemInvoked += OnInvoked;
         try
         {
+            // 云盘恢复可涉及远程目录枚举，互传登录和导航不必等待它。
+            var cloudRestore = RestoreCloudAsync();
             _accountWork = ViewModel.RestoreAsync(_lifetime.Token);
             await _accountWork;
             if (!_closing && !navigated && _transferItem.IsSelected && ViewModel.HasDeviceTitle)
                 _navigation.SelectedItem = _devicesItem;
+            await cloudRestore;
         }
         finally
         {
@@ -304,14 +309,13 @@ public sealed partial class MainWindow : Window
         try
         {
             await cancellation;
-            await _accountWork;
-            await ViewModel.DisposeAsync();
+            await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync());
             await _dialogGate.WaitAsync();
             _dialogGate.Release();
         }
         catch (Exception)
         {
-            System.Diagnostics.Trace.TraceError("关闭窗口时无法正常结束互传会话。");
+            System.Diagnostics.Trace.TraceError("关闭窗口时无法正常结束会话。");
         }
         finally
         {
@@ -319,5 +323,11 @@ public sealed partial class MainWindow : Window
             _lifetime.Dispose();
             Close();
         }
+    }
+
+    private async Task CloseTransfersAsync()
+    {
+        try { await _accountWork; }
+        finally { await ViewModel.DisposeAsync(); }
     }
 }

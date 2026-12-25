@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $app = 'OhMyHyperConnect'
 
 $requiredFiles = @(
-    "$app.exe", "$app.dll", "$app.Core.dll", "$app.Transfer.dll"
+    "$app.exe", "$app.dll", "$app.Core.dll", "$app.Transfer.dll", "$app.Cloud.dll"
     "$app.deps.json", "$app.runtimeconfig.json", "$app.pri"
     'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll', 'System.Private.CoreLib.dll'
     'Microsoft.WindowsAppRuntime.dll', 'Microsoft.UI.Xaml.dll', 'Microsoft.WinUI.dll'

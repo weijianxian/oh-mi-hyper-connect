@@ -1,0 +1,419 @@
+namespace OhMyHyperConnect.Core.Cloud;
+
+/// <summary>管理独立的云盘登录和同步根。状态只在相应操作完成后发布。</summary>
+public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLocationStore locations)
+    : IAsyncDisposable
+{
+    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _operations = new(1, 1);
+    private CancellationTokenSource _requests = new();
+    private Task? _shutdown;
+    private LoginSession? _session;
+    private string? _pendingForget;
+    private Connection? _connection;
+    private readonly HashSet<string> _deniedDownloads = new(StringComparer.Ordinal);
+    private CloudBridgeStatus _catalog = new(false, false, null, 0);
+
+    public CloudBridgeStatus Status
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var denied = _deniedDownloads.Count;
+                return denied == 0 ? _catalog : _catalog with
+                {
+                    ItemCount = _catalog.ItemCount - denied,
+                    ProtectedCount = _catalog.ProtectedCount + denied
+                };
+            }
+        }
+        private set
+        {
+            lock (_gate)
+            {
+                _catalog = value;
+                _deniedDownloads.Clear();
+            }
+        }
+    }
+
+    public event Action? AuthorizationExpired;
+    public event Action? ItemAccessChanged;
+
+    private void ReportAccess(CloudBridgeStatus catalog, string id, bool denied)
+    {
+        lock (_gate)
+        {
+            // 有些文件只在请求下载时才报告保护状态。按当前快照和文件 ID 去重。
+            if (!catalog.IsConnected || !ReferenceEquals(catalog, _catalog)) return;
+            var changed = denied ? _deniedDownloads.Add(id) : _deniedDownloads.Remove(id);
+            if (!changed) return;
+        }
+        ItemAccessChanged?.Invoke();
+    }
+
+    public Task RestoreAsync(CancellationToken cancellationToken) =>
+        RunAsync(token => LoginAsync(null, token), cancellationToken);
+
+    public Task SignInAsync(Func<ReadOnlyMemory<byte>, Task> showQrCode, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(showQrCode);
+        return RunAsync(token => LoginAsync(showQrCode, token), cancellationToken);
+    }
+
+    public Task ConnectAsync(string folder, CancellationToken cancellationToken) =>
+        RunAsync(token => ConnectCoreAsync(folder, remember: true, token), cancellationToken);
+
+    public Task OpenFolderAsync(CancellationToken cancellationToken) =>
+        RunAsync(token =>
+        {
+            if (!Status.IsConnected) throw new InvalidOperationException("请先连接云盘目录。");
+            return files.OpenFolderAsync(token);
+        }, cancellationToken);
+
+    public Task RefreshAsync(CancellationToken cancellationToken) =>
+        RunAsync(async token =>
+        {
+            var session = _session ?? throw new CloudLoginRequiredException();
+            if (Status.RootPath is not { } root || _connection is not { } connection)
+                throw new InvalidOperationException("请先连接云盘目录。");
+            using var request = session.Link(token);
+            try
+            {
+                Status = await ApplySnapshotAsync(root, request.Token).ConfigureAwait(false);
+                connection.RootProtected = false;
+            }
+            catch (CloudEncryptionException error) when (!error.IsUnconfirmed)
+            {
+                // 保留本地目录供用户浏览。根目录重新验证并应用快照后再允许按需下载。
+                connection.RootProtected = true;
+                throw;
+            }
+        }, cancellationToken);
+
+    public Task DisconnectAsync(CancellationToken cancellationToken) =>
+        StopAsync(DisconnectAndForgetAsync, cancellationToken);
+
+    public Task SignOutAsync(CancellationToken cancellationToken) =>
+        StopAsync(SignOutCoreAsync, cancellationToken);
+
+    private async Task LoginAsync(Func<ReadOnlyMemory<byte>, Task>? showQrCode, CancellationToken token)
+    {
+        // 授权适配器切换账号前，旧连接的所有下载都必须退出。
+        if (showQrCode != null || _connection?.CanResume != true)
+            await DetachAsync(unregister: true).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        SetAccount(null);
+        var account = showQrCode == null
+            ? await drive.RestoreAsync(token).ConfigureAwait(false)
+            : await drive.SignInAsync(showQrCode, token).ConfigureAwait(false);
+        if (account == null && showQrCode == null) return;
+        if (string.IsNullOrWhiteSpace(account) || account.Contains('\0')) throw new CloudLoginRequiredException();
+        SetAccount(account);
+        if (showQrCode != null) return;
+
+        token.ThrowIfCancellationRequested();
+        var folder = await locations.LoadAsync(account, token).ConfigureAwait(false);
+        if (folder != null) await ConnectCoreAsync(folder, remember: false, token).ConfigureAwait(false);
+    }
+
+    private void SetAccount(string? accountId)
+    {
+        _session?.Expired.Dispose();
+        _session = accountId == null ? null : new LoginSession(accountId);
+        Status = new(accountId != null, false, null, 0);
+    }
+
+    private async Task ConnectCoreAsync(string folder, bool remember, CancellationToken cancellationToken)
+    {
+        var session = _session ?? throw new CloudLoginRequiredException();
+        using var request = session.Link(cancellationToken);
+        var token = request.Token;
+        token.ThrowIfCancellationRequested();
+        var root = CloudSnapshot.RootPath(folder, session.AccountId);
+        if (string.Equals(Status.RootPath, root, StringComparison.OrdinalIgnoreCase)) return;
+        var resume = _connection is { CanResume: true } previous &&
+            string.Equals(previous.Root, root, StringComparison.OrdinalIgnoreCase);
+        if (!resume) await DetachAsync(unregister: true).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+
+        // 手动首次连接在提交前只能撤销本次新建的注册。恢复失败则挂起原有注册。
+        var connection = new Connection(this, drive, session, root)
+        {
+            PendingRemoval = remember && !resume ? Removal.Rollback : null
+        };
+        _connection = connection;
+        try
+        {
+            await files.ConnectAsync(root, session.AccountId, connection.DownloadAsync, token).ConfigureAwait(false);
+            var status = await ApplySnapshotAsync(root, token).ConfigureAwait(false);
+            if (remember) await locations.SaveAsync(session.AccountId, folder, token).ConfigureAwait(false);
+            connection.PendingRemoval = null;
+            Status = status;
+        }
+        catch (Exception error) when (error is not CloudLoginRequiredException)
+        {
+            await DetachAsync(unregister: false).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task<CloudBridgeStatus> ApplySnapshotAsync(string root, CancellationToken token)
+    {
+        var snapshot = await CloudSnapshot.ReadAsync(drive, root, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        await files.ApplyAsync(snapshot, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return new CloudBridgeStatus(true, true, root, snapshot.Entries.Count, snapshot.ProtectedCount);
+    }
+
+    private async Task DetachAsync(bool unregister)
+    {
+        if (_connection == null || (_connection.CanResume && !unregister)) return;
+        Status = new(_session != null, false, null, 0);
+        if (unregister) _connection.PendingRemoval ??= Removal.Unregister;
+        try
+        {
+            await _connection.StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // 清理失败后重试原操作，不能把回滚升级为注销已有目录。
+            if (_connection.PendingRemoval == Removal.Rollback)
+                await files.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            else
+                await files.DisconnectAsync(_connection.PendingRemoval == Removal.Unregister, CancellationToken.None)
+                    .ConfigureAwait(false);
+            if (_connection.PendingRemoval != null) _connection = null;
+            else _connection.Suspended = true;
+        }
+    }
+
+    private async Task ForgetPendingAsync()
+    {
+        if (_pendingForget == null) return;
+        await locations.SaveAsync(_pendingForget, null, CancellationToken.None).ConfigureAwait(false);
+        _pendingForget = null;
+    }
+
+    private Task DisconnectAndForgetAsync()
+    {
+        // 明确断开后，即使系统注销失败也要撤销自动连接。存储失败则在重试或关闭时补做。
+        _pendingForget ??= _session?.AccountId;
+        return CleanupAsync(unregister: true);
+    }
+
+    private async Task CleanupAsync(bool unregister)
+    {
+        try
+        {
+            await DetachAsync(unregister).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ForgetPendingAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task SignOutCoreAsync()
+    {
+        try
+        {
+            await DisconnectAndForgetAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            SetAccount(null);
+            await drive.SignOutAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private async Task RunAsync(Func<CancellationToken, Task> operation, CancellationToken cancellationToken)
+    {
+        CancellationTokenSource request;
+        CancellationToken requests;
+        Task entered;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            requests = _requests.Token;
+            request = CancellationTokenSource.CreateLinkedTokenSource(requests, cancellationToken);
+            entered = _operations.WaitAsync(request.Token);
+        }
+
+        using (request)
+        {
+            await entered.ConfigureAwait(false);
+            try
+            {
+                requests.ThrowIfCancellationRequested();
+                await ForgetPendingAsync().ConfigureAwait(false);
+                request.Token.ThrowIfCancellationRequested();
+                await operation(request.Token).ConfigureAwait(false);
+            }
+            catch (CloudLoginRequiredException) when (_session != null)
+            {
+                await SignOutCoreAsync().ConfigureAwait(false);
+                throw;
+            }
+            finally
+            {
+                _operations.Release();
+            }
+        }
+    }
+
+    private Task StopAsync(Func<Task> cleanup, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+            return InterruptAsync(cleanup);
+        }
+    }
+
+    // 在同一把锁下取消运行中和排队的旧请求并排入清理。后来的请求只能在清理结束后执行。
+    private async Task InterruptAsync(Func<Task> cleanup)
+    {
+        using var previous = _requests;
+        _requests = new();
+        var cancelled = previous.CancelAsync();
+        await _operations.WaitAsync().ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        try
+        {
+            try { await cancelled.ConfigureAwait(false); }
+            finally { await cleanup().ConfigureAwait(false); }
+        }
+        finally
+        {
+            _operations.Release();
+        }
+    }
+
+    private async Task ExpireAsync(LoginSession session)
+    {
+        // 只中断使用这份凭据的操作。已排队的扫码登录可能先完成，甚至再次登录同一账号。
+        var cancelled = session.Expired.CancelAsync();
+        await _operations.WaitAsync().ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        try
+        {
+            await cancelled.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // 刷新可能已经签退。即使注销目录失败，也要在签退结束后通知界面。
+            if (_session == session)
+                await SignOutCoreAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            else if (_session != null) return;
+        }
+        finally
+        {
+            _operations.Release();
+        }
+        AuthorizationExpired?.Invoke();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate) return new ValueTask(_shutdown ??= InterruptAsync(DisposeCoreAsync));
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        _requests.Dispose();
+        try
+        {
+            await CleanupAsync(unregister: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            SetAccount(null);
+            try { await files.DisposeAsync().ConfigureAwait(false); }
+            finally
+            {
+                _connection = null;
+                await drive.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private sealed class LoginSession(string accountId)
+    {
+        internal string AccountId { get; } = accountId;
+        internal CancellationTokenSource Expired { get; } = new();
+
+        internal CancellationTokenSource Link(CancellationToken token) =>
+            CancellationTokenSource.CreateLinkedTokenSource(token, Expired.Token);
+    }
+
+    private enum Removal { Rollback, Unregister }
+
+    private sealed class Connection(CloudBridge owner, ICloudDrive cloud, LoginSession session, string root)
+    {
+        private readonly CancellationTokenSource _stop = new();
+        private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _downloads;
+        private bool _closing;
+        internal volatile bool RootProtected;
+        internal string Root { get; } = root;
+        internal bool Suspended { get; set; }
+        internal Removal? PendingRemoval { get; set; }
+        internal bool CanResume => Suspended && PendingRemoval == null;
+
+        internal async Task DownloadAsync(CloudItem item, Stream destination, CancellationToken cancellationToken)
+        {
+            CloudBridgeStatus catalog;
+            lock (owner._gate)
+            {
+                if (_closing || session.Expired.IsCancellationRequested) throw new OperationCanceledException();
+                if (RootProtected) throw new CloudEncryptionException();
+                catalog = owner._catalog;
+                _downloads++;
+            }
+            try
+            {
+                using var request = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
+                request.Token.ThrowIfCancellationRequested();
+                await cloud.DownloadAsync(item, destination, request.Token).ConfigureAwait(false);
+                request.Token.ThrowIfCancellationRequested();
+                if (RootProtected) throw new CloudEncryptionException();
+                owner.ReportAccess(catalog, item.Id, denied: false);
+            }
+            catch (Exception error) when (!RootProtected &&
+                error is CloudItemAccessException or CloudEncryptionException { IsUnconfirmed: false })
+            {
+                owner.ReportAccess(catalog, item.Id, denied: true);
+                throw;
+            }
+            catch (CloudLoginRequiredException)
+            {
+                lock (owner._gate)
+                {
+                    if (!_closing && !session.Expired.IsCancellationRequested && owner._shutdown == null)
+                    {
+                        // 适配器断开时也要等待此回调返回，在队列中处理失效，避免相互等待。
+                        _ = owner.ExpireAsync(session);
+                    }
+                }
+                throw;
+            }
+            finally
+            {
+                lock (owner._gate)
+                {
+                    if (--_downloads == 0 && _closing) _drained.TrySetResult();
+                }
+            }
+        }
+
+        internal async Task StopAsync()
+        {
+            lock (owner._gate)
+            {
+                if (_closing) return;
+                _closing = true;
+                if (_downloads == 0) _drained.TrySetResult();
+            }
+            using (_stop) await Task.WhenAll(_stop.CancelAsync(), _drained.Task).ConfigureAwait(false);
+        }
+    }
+}

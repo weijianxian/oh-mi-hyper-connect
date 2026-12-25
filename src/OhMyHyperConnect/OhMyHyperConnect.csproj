@@ -20,6 +20,7 @@
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+    <ProjectReference Include="../OhMyHyperConnect.Cloud/OhMyHyperConnect.Cloud.csproj" />
     <ProjectReference Include="../OhMyHyperConnect.Core/OhMyHyperConnect.Core.csproj" />
     <ProjectReference Include="../OhMyHyperConnect.Transfer/OhMyHyperConnect.Transfer.csproj" />
   </ItemGroup>

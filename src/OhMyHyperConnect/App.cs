@@ -6,6 +6,8 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.XamlTypeInfo;
 using Microsoft.Windows.AppLifecycle;
+using OhMyHyperConnect.Cloud;
+using OhMyHyperConnect.Core.Cloud;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Devices;
 using OhMyHyperConnect.Transfer;
@@ -60,7 +62,9 @@ public sealed partial class App : Application, IXamlMetadataProvider
         var account = new XiaomiAccountService();
         var transport = new XiaomiTransferTransport(account);
         var clipboard = new WindowsTextClipboard(dispatcher);
-        _window = new MainWindow(account, account, transport, device => new DeviceSession(device, transport, clipboard));
+        var cloud = new CloudBridge(new XiaomiCloudDrive(), new WindowsCloudFiles(), new CloudLocationStore());
+        _window = new MainWindow(account, account, transport,
+            device => new DeviceSession(device, transport, clipboard), cloud);
         _window.Closed += (_, _) =>
         {
             instance.Activated -= OnActivated;
