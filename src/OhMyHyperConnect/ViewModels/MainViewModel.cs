@@ -6,6 +6,14 @@ using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.ViewModels;
 
+// WinUI 绑定只访问展示属性。命令由 MVVM Toolkit 生成，直接传给控件。
+[WinRT.GeneratedBindableCustomProperty([
+    nameof(AccountNickname), nameof(AccountAvatar), nameof(AccountDisplayName), nameof(AccountButtonName),
+    nameof(AccountStatus), nameof(ShowAccountStatus), nameof(IsChangingAccount), nameof(IsSignedIn), nameof(IsSignedOut),
+    nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint),
+    nameof(CanEditFiles), nameof(ShowDropHint), nameof(HasFiles), nameof(IsReadingFiles), nameof(FileSummary),
+    nameof(HasTransfers), nameof(HasNoTransfers), nameof(HasError), nameof(Error)
+], [])]
 public sealed partial class MainViewModel(
     ITransferAccount account,
     ITransferTransport transport,

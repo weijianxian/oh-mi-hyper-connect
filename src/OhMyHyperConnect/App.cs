@@ -2,16 +2,34 @@ using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Markup;
+using Microsoft.UI.Xaml.XamlTypeInfo;
 using Microsoft.Windows.AppLifecycle;
 using OhMyHyperConnect.Transfer;
 
 namespace OhMyHyperConnect;
 
-public partial class App : Application
+public sealed partial class App : Application, IXamlMetadataProvider
 {
+    private readonly XamlControlsXamlMetaDataProvider _controls = new();
     private MainWindow? _window;
 
-    public App() => InitializeComponent();
+    [STAThread]
+    public static void Main()
+    {
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        Start(_ =>
+        {
+            var dispatcher = DispatcherQueue.GetForCurrentThread();
+            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
+            new App();
+        });
+    }
+
+    public IXamlType GetXamlType(Type type) => _controls.GetXamlType(type);
+    public IXamlType GetXamlType(string fullName) => _controls.GetXamlType(fullName);
+    public XmlnsDefinition[] GetXmlnsDefinitions() => _controls.GetXmlnsDefinitions();
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
@@ -33,6 +51,8 @@ public partial class App : Application
             return;
         }
 
+        // 应用完成初始化后，交由 WinUI 提供系统控件的模板、样式和主题资源。
+        Resources.MergedDictionaries.Add(new XamlControlsResources());
         var dispatcher = DispatcherQueue.GetForCurrentThread();
         instance.Activated += OnActivated;
         var account = new XiaomiAccountService();

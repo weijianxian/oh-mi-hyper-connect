@@ -24,11 +24,11 @@
     <ProjectReference Include="../OhMyHyperConnect.Transfer/OhMyHyperConnect.Transfer.csproj" />
   </ItemGroup>
 
-  <!-- 未打包的 WinUI 应用在构建时生成 PRI 和 XBF，发布时也要保留它们的相对路径。 -->
+  <!-- 未打包的应用发布时一并携带图标等资源的索引。 -->
   <Target Name="PublishWinUIResources" AfterTargets="ComputeResolvedFilesToPublishList"
-          DependsOnTargets="Prep_ComputeProcessXamlFiles" Condition="'$(WindowsPackageType)' == 'None'">
+          Condition="'$(WindowsPackageType)' == 'None'">
     <ItemGroup>
-      <_WinUIResource Include="$(ProjectPriFullPath);@(GeneratedXamlDest)" Exclude="@(ResolvedFileToPublish)" />
+      <_WinUIResource Include="$(ProjectPriFullPath)" Exclude="@(ResolvedFileToPublish)" />
       <ResolvedFileToPublish Include="@(_WinUIResource)">
         <RelativePath>$([MSBuild]::MakeRelative('$(TargetDir)', '%(_WinUIResource.FullPath)'))</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

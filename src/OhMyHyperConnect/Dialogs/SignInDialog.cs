@@ -1,7 +1,11 @@
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using OhMyHyperConnect.ViewModels;
+using OhMyHyperConnect.Views;
+using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Dialogs;
 
@@ -11,12 +15,42 @@ public sealed partial class SignInDialog : ContentDialog
     private readonly TaskScheduler _ui = TaskScheduler.FromCurrentSynchronizationContext();
     private readonly CancellationTokenSource _closed;
     private Task _attempt = Task.CompletedTask;
+    private readonly ProgressRing _loadingRing = new() { IsActive = true };
+    private readonly Image _codeImage = new Image { Width = 200, Height = 200, Stretch = Stretch.Uniform }
+        .Named("小米账号登录二维码");
+    private readonly Border _codeFrame;
+    private readonly FontIcon _failure = Glyph("\uE783", 40)
+        .Themed(static icon => icon.Foreground = Brush("SystemFillColorCautionBrush"));
+    private readonly TextBlock _status = new TextBlock
+    {
+        Text = "正在获取二维码…",
+        TextWrapping = TextWrapping.Wrap,
+        TextAlignment = TextAlignment.Center
+    }.Live();
 
     public SignInDialog(MainViewModel viewModel, CancellationToken lifetime)
     {
         _viewModel = viewModel;
         _closed = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-        InitializeComponent();
+        Style = Ui.Style("DefaultContentDialogStyle");
+        Title = "登录小米账号";
+        CloseButtonText = "取消";
+        _codeFrame = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Background = new SolidColorBrush(Colors.White),
+            Padding = new Thickness(8),
+            CornerRadius = (CornerRadius)Application.Current.Resources["ControlCornerRadius"],
+            Child = _codeImage,
+            Visibility = Visibility.Collapsed
+        };
+        _failure.Visibility = Visibility.Collapsed;
+        Content = Stack(16,
+            new Grid { Height = 216, Children = { _loadingRing, _codeFrame, _failure } },
+            _status);
+        Opened += Dialog_Opened;
+        Closing += Dialog_Closing;
+        PrimaryButtonClick += Retry_Click;
     }
 
     private void Dialog_Opened(ContentDialog sender, ContentDialogOpenedEventArgs args)
@@ -36,9 +70,9 @@ public sealed partial class SignInDialog : ContentDialog
     private async Task SignInAsync()
     {
         PrimaryButtonText = string.Empty;
-        Failure.Visibility = Visibility.Collapsed;
-        LoadingRing.IsActive = true;
-        Status.Text = "正在获取二维码…";
+        _failure.Visibility = Visibility.Collapsed;
+        _loadingRing.IsActive = true;
+        _status.Text = "正在获取二维码…";
         // 有效期由账号服务按本次二维码的服务端响应控制。
         var token = _closed.Token;
         try
@@ -55,11 +89,11 @@ public sealed partial class SignInDialog : ContentDialog
         }
         catch (Exception ex)
         {
-            CodeImage.Source = null;
-            CodeFrame.Visibility = Visibility.Collapsed;
-            LoadingRing.IsActive = false;
-            Failure.Visibility = Visibility.Visible;
-            Status.Text = ex switch
+            _codeImage.Source = null;
+            _codeFrame.Visibility = Visibility.Collapsed;
+            _loadingRing.IsActive = false;
+            _failure.Visibility = Visibility.Visible;
+            _status.Text = ex switch
             {
                 TimeoutException or OperationCanceledException => "二维码已过期或登录超时，请重新获取。",
                 HttpRequestException => "无法连接小米账号服务，请检查网络后重试。",
@@ -76,16 +110,16 @@ public sealed partial class SignInDialog : ContentDialog
         var image = new BitmapImage();
         await image.SetSourceAsync(stream).AsTask(token);
         token.ThrowIfCancellationRequested();
-        CodeImage.Source = image;
-        CodeFrame.Visibility = Visibility.Visible;
-        LoadingRing.IsActive = false;
-        Status.Text = "请使用小米手机扫码，并在手机上确认登录。";
+        _codeImage.Source = image;
+        _codeFrame.Visibility = Visibility.Visible;
+        _loadingRing.IsActive = false;
+        _status.Text = "请使用小米手机扫码，并在手机上确认登录。";
     }
 
     private void Dialog_Closing(ContentDialog sender, ContentDialogClosingEventArgs args)
     {
         _closed.Cancel();
-        CodeImage.Source = null;
+        _codeImage.Source = null;
     }
 
     public async Task FinishAsync()

@@ -4,7 +4,8 @@ using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.ViewModels;
 
-public sealed class TransferItemViewModel : ObservableObject
+[WinRT.GeneratedBindableCustomProperty]
+public sealed partial class TransferItemViewModel : ObservableObject
 {
     private TransferSnapshot _snapshot;
 

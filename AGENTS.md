@@ -18,6 +18,7 @@ OhMyHyperConnect.Tests ──► Core、Transfer
 - `src/OhMyHyperConnect.Core` 是应用核心。按功能定义不可变模型、用例、状态转换及外部能力接口。只依赖 .NET 基础库。持有任务状态、取消和生命周期，允许无窗口运行。设备标识、任务标识和显示名分别建模。
 - `src/OhMyHyperConnect.Transfer` 是 Windows 小米互传适配器。实现核心定义的账号与传输接口。协议帧、Protobuf 类型、凭据、套接字和磁盘细节封装在模块内。对外只返回核心模型。收发使用独立会话，按连接释放资源。
 - `src/OhMyHyperConnect` 是桌面宿主。在应用入口组装具体实现，用构造函数传递依赖。各功能的 ViewModel 面向核心契约，管理展示状态和命令。窗口代码负责生命周期、系统选择器、拖放、对话框和 UI 线程调度。
+- 桌面界面统一用声明式 C# 组合 WinUI 3 原生控件。布局使用对象初始化器和 `Views/Ui.cs` 中的组合方法，数据绑定使用 `nameof` 和 WinUI 的 `SetBinding`。ViewModel 提供可绑定属性，事件与订阅按控件生命周期管理。
 - `tests/OhMyHyperConnect.Tests` 使用 MSTest。核心用例通过替代适配器测试，协议使用本地样本、临时文件和回环连接测试。测试不得访问真实账号和用户接收目录。
 - 新增云盘时，在 Core 按功能增加用例和所需接口，独立适配器承载云端 API、Cloud Files API 和同步索引，由宿主组装。局域网互传与云盘分别管理授权、重试和任务语义。出现明确复用需求后再提取共享模型。
 - 优先在项目内按功能拆分文件。新增项目须有独立的依赖方向、平台约束或部署边界。接口用于隔离外部 I/O 或可替换实现，避免全局服务定位器、通用仓储和跨模块可变静态状态。
@@ -57,7 +58,7 @@ dotnet run --project src/OhMyHyperConnect -c Release --no-build
 
 - `global.json` 选择稳定版 .NET 10 SDK。`Directory.Build.props` 的 `VersionPrefix` 是版本号来源，格式为 `X.Y.Z`。文件版本的第四段为当前提交可达的 `origin/main` 第一父链提交数，计算时使用完整 Git 历史。
 - `.github/workflows/build.yaml` 在 Windows x64 上先编译解决方案、运行离线测试，再对 `main`、版本标签和手动构建执行 `.github/scripts/package.ps1`。打包使用 PowerShell 7.4+，WiX SDK 由 `installer/windows/OhMyHyperConnect.wixproj` 通过 NuGet 还原，输出到 `artifacts/`。在 GitHub 托管的临时 Windows 环境中验证 MSI 安装、与便携版的文件一致性及卸载。
-- MSI 和便携 ZIP 共用宿主项目 `dotnet publish -c Release -r win-x64 --self-contained true` 的完整输出。维护 WinUI 页面时同步核对 `PublishWinUIResources` 和 `.github/scripts/check-package.ps1`，确保应用 PRI、编译后的 XAML、运行时、图标和许可齐全。升级沿用 MSI 的 `UpgradeCode`，产品版本采用三段式 `VersionPrefix`。
+- MSI 和便携 ZIP 共用宿主项目 `dotnet publish -c Release -r win-x64 --self-contained true` 的完整输出。维护 WinUI 页面时同步核对 `PublishWinUIResources` 和 `.github/scripts/check-package.ps1`，确保应用 PRI、运行时、图标和许可齐全。升级沿用 MSI 的 `UpgradeCode`，产品版本采用三段式 `VersionPrefix`。
 - 仅新推送且与项目版本一致的 `vX.Y.Z` 标签自动创建 GitHub Release。发布作业复用同一次工作流的产物，只有该作业需要仓库写权限。手动运行用于预览。
 
 ## Git

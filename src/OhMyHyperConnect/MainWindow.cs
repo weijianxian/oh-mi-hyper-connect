@@ -2,10 +2,12 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Dialogs;
 using OhMyHyperConnect.ViewModels;
+using OhMyHyperConnect.Views;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage;
@@ -29,21 +31,31 @@ public sealed partial class MainWindow : Window
         var destination = UserDataPaths.GetDefault().Downloads;
         ViewModel = new MainViewModel(account, transport, destination, ConfirmAsync,
             action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
-        InitializeComponent();
+        Title = "Oh My Hyper Connect";
+        SystemBackdrop = new MicaBackdrop();
+        var history = new TransferHistory(ViewModel, OpenFolder_Click);
+        _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, ShowHistory_Click);
+        _history = history.All();
+        _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click);
+        _navigation = CreateNavigation();
+        _root = BuildShell();
+        _root.Loaded += Root_Loaded;
+        _root.DragOver += Root_DragOver;
+        _root.DragLeave += Root_DragLeave;
+        _root.Drop += Root_Drop;
+        Content = _root;
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
-        ShellNavigation.SelectedItem = TransferItem;
+        _navigation.SelectedItem = _transferItem;
         AppWindow.Closing += AppWindow_Closing;
     }
 
     public MainViewModel ViewModel { get; }
-    public string ComputerName => Environment.MachineName;
-    public string AppVersion => $"版本 {typeof(App).Assembly.GetName().Version?.ToString(3)}";
 
     private void Root_Loaded(object sender, RoutedEventArgs args)
     {
-        Root.Loaded -= Root_Loaded;
-        var scale = Root.XamlRoot.RasterizationScale;
+        _root.Loaded -= Root_Loaded;
+        var scale = _root.XamlRoot.RasterizationScale;
         var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
@@ -99,9 +111,9 @@ public sealed partial class MainWindow : Window
 
             if (!_closing && signIn == ViewModel.IsSignedIn)
             {
-                var target = SettingsItem.IsSelected
-                    ? (signIn ? SignOutButton : SettingsSignInButton)
-                    : (signIn ? RefreshButton : SignInButton);
+                var target = _settingsItem.IsSelected
+                    ? (signIn ? _settings.SignOutButton : _settings.SignInButton)
+                    : (signIn ? _transfer.RefreshButton : _transfer.SignInButton);
                 target.Focus(FocusState.Programmatic);
             }
         }
@@ -150,7 +162,7 @@ public sealed partial class MainWindow : Window
         try
         {
             token.ThrowIfCancellationRequested();
-            dialog.XamlRoot = Root.XamlRoot;
+            dialog.XamlRoot = _root.XamlRoot;
             var dispatcher = DispatcherQueue;
             using var cancellation = token.Register(() => dispatcher.TryEnqueue(() => dialog.Hide()));
             var result = await dialog.ShowAsync();
@@ -196,7 +208,7 @@ public sealed partial class MainWindow : Window
         }
 
         _dropHighlighted = allowed;
-        DropOutline.Opacity = allowed ? 1 : 0;
+        _transfer.DropOutline.Opacity = allowed ? 1 : 0;
         if (allowed && args.DragUIOverride is { } preview)
         {
             preview.Caption = "添加到待发送文件";
@@ -209,7 +221,7 @@ public sealed partial class MainWindow : Window
     {
         _dragContainsFiles = null;
         _dropHighlighted = false;
-        DropOutline.Opacity = 0;
+        _transfer.DropOutline.Opacity = 0;
     }
 
     private async void Root_Drop(object sender, DragEventArgs args)
@@ -235,9 +247,9 @@ public sealed partial class MainWindow : Window
             }
             var previousCount = ViewModel.Files.Count;
             await ViewModel.AddFilesAsync(paths, _lifetime.Token);
-            if (!_closing && ViewModel.Files.Count > previousCount && !TransferItem.IsSelected)
+            if (!_closing && ViewModel.Files.Count > previousCount && !_transferItem.IsSelected)
             {
-                NavigateTo(TransferItem, ChooseFilesButton);
+                NavigateTo(_transferItem, _transfer.ChooseFilesButton);
             }
         }
         catch (OperationCanceledException) when (_closing)
@@ -300,7 +312,7 @@ public sealed partial class MainWindow : Window
         }
 
         _closing = true;
-        ShellNavigation.IsEnabled = false;
+        _navigation.IsEnabled = false;
         var cancellation = _lifetime.CancelAsync();
         await Task.Yield();
         try

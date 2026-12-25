@@ -12,8 +12,6 @@ $requiredFiles = @(
     'Microsoft.WindowsAppRuntime.dll', 'Microsoft.UI.Xaml.dll', 'Microsoft.WinUI.dll'
     'Microsoft.UI.Xaml.Controls.dll', 'Microsoft.Windows.SDK.NET.dll', 'WinRT.Runtime.dll'
     'Microsoft.WindowsAppRuntime.pri', 'Microsoft.UI.pri', 'Microsoft.UI.Xaml.Controls.pri'
-    'App.xbf', 'MainWindow.xbf', 'FileListResources.xbf'
-    'Dialogs\ReceiveDialog.xbf', 'Dialogs\SignInDialog.xbf'
     'Assets\AppIcon.ico', 'Assets\AppIcon.png'
     'Protocol\LICENSE.hyperclix.txt', 'Protocol\LICENSE.nekodrop.txt'
 )
