@@ -29,15 +29,27 @@ internal sealed partial class XiaomiLyraClient
         XiaomiLogical incoming;
         lock (_channelsGate)
         {
-            if (_logicals.ContainsKey(first.Full))
-                throw new InvalidDataException("收到重复的设备通道请求。");
-            incoming = new XiaomiLogical(AllocateIncomingLocal(), first.Full, sync.Service, sync.Trust, [])
-            {
-                Remote = first.Local,
-                PeerLocal = first.Local,
-            };
-            _logicals.Add(first.Full, incoming);
+            incoming = RegisterIncoming(first, sync)
+                ?? throw new InvalidDataException("收到重复的设备通道请求。");
         }
+        return await AcceptMediaAsync(incoming, sync, token);
+    }
+
+    // 调用方持有 _channelsGate，先登记完整通道 ID，后续认证帧才能立即路由。
+    private XiaomiLogical? RegisterIncoming(LogicalDecoded first, LogicalSync sync)
+    {
+        if (_logicals.ContainsKey(first.Full)) return null;
+        var incoming = new XiaomiLogical(AllocateIncomingLocal(), first.Full, sync.Service, sync.Trust, [])
+        {
+            Remote = first.Local,
+        };
+        _logicals.Add(first.Full, incoming);
+        return incoming;
+    }
+
+    private async Task<IXiaomiMediaChannel> AcceptMediaAsync(
+        XiaomiLogical incoming, LogicalSync sync, CancellationToken token)
+    {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, incoming.Closed);
@@ -71,6 +83,15 @@ internal sealed partial class XiaomiLyraClient
             if (body is null)
             {
                 var packet = await incoming.ReadAsync(cancellationToken);
+                // 手机在收到服务接受后可能直接请求 CAST 端口，独立 ACK 更晚到达或省略。
+                // 仅已完成设备认证和服务校验的通道能以加密的 SDK 请求继续握手。
+                if (incoming.Service == XiaomiLyraProtocol.CastService && incoming.Phase == 2 &&
+                    ReadEncryptedPortRequest(incoming, packet) is { } early)
+                {
+                    incoming.QuickPort = early;
+                    incoming.Phase = 3;
+                    return;
+                }
                 if ((packet[0] >> 3) != 2) continue;
                 var decoded = XiaomiLyraProtocol.DecodeLogical(packet);
                 var clear = decoded.Encrypted
@@ -80,11 +101,11 @@ internal sealed partial class XiaomiLyraClient
                 body = LogicalInner.Parser.ParseFrom(clear);
                 if (body.Kind is 1 or 2 or 3 && !decoded.Encrypted)
                     throw new InvalidDataException("设备的服务请求未加密。");
-                incoming.Remote = decoded.Local;
-                incoming.PeerLocal = decoded.Local;
+                if (decoded.Local != 0 && (decoded.Encrypted || incoming.Auth?.Complete != true))
+                    incoming.Remote = decoded.Local;
             }
             if (body.Kind == 4) throw new RemoteCancelledException();
-            if (body.Kind == 6 && body.Auth is { } auth)
+            if (body.Kind == 6 && incoming.Auth?.Complete != true && body.Auth is { } auth)
             {
                 if (incoming.Auth is null)
                 {
@@ -107,7 +128,8 @@ internal sealed partial class XiaomiLyraClient
                 if (reply is { Length: > 0 })
                     await _primary.SendAsync(
                         XiaomiLyraProtocol.EncodeAuthExchange(
-                            incoming.Local, incoming.Remote, incoming.Full, reply),
+                            incoming.Local, incoming.Remote, incoming.Full, reply,
+                            auth.HasKind ? auth.Kind : null),
                         cancellationToken);
                 if (incoming.Auth.Complete)
                 {
@@ -173,6 +195,17 @@ internal sealed partial class XiaomiLyraClient
         logical.Phase = 2;
     }
 
+    private static PeerPortRequest? ReadEncryptedPortRequest(XiaomiLogical logical, byte[] packet)
+    {
+        if (DecodeDataPacket(packet) is not { Kind: 5, Value: { Encrypted: true } frame } ||
+            frame.Slot != logical.Local || logical.Auth is not { Complete: true } auth)
+            return null;
+        var clear = auth.Decrypt(frame.Payload);
+        if (clear.Length < 16 || clear[2] != 2) return null;
+        try { return ParseChannelControl(clear).Body as PeerPortRequest; }
+        catch (InvalidProtocolBufferException) { return null; }
+    }
+
     async Task<XiaomiMediaServer> AcceptIncomingMediaAsync(
         XiaomiLogical logical, CancellationToken cancellationToken)
     {
@@ -182,23 +215,7 @@ internal sealed partial class XiaomiLyraClient
 
         var request = logical.QuickPort;
         while (request is null)
-        {
-            var packet = await logical.ReadAsync(cancellationToken);
-            var decoded = DecodeDataPacket(packet);
-            if (decoded is null || decoded.Kind != 5 ||
-                decoded.Value.Slot != logical.Local)
-                continue;
-            if (!decoded.Value.Encrypted) continue;
-            var clear = logical.Auth!.Decrypt(decoded.Value.Payload.AsSpan());
-            if (clear.Length < 16) continue;
-            XiaomiChannelControl control;
-            try { control = ParseChannelControl(clear); }
-            catch (Exception error) when (error is InvalidDataException or InvalidProtocolBufferException)
-            {
-                continue;
-            }
-            if (control.Kind == 2) request = control.Body as PeerPortRequest;
-        }
+            request = ReadEncryptedPortRequest(logical, await logical.ReadAsync(cancellationToken));
         if (request.Key.Length != 32 || (request.HasFull && request.Full != 0 && request.Full != logical.Full))
             throw new InvalidDataException("收到无效的设备媒体通道请求。");
 

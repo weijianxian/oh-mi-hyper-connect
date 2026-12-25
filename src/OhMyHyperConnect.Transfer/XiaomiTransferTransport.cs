@@ -13,6 +13,10 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
         UseDeviceAsync(device, (client, token) => client.SyncClipboardAsync(outgoing, received, ready, token),
             cancellationToken);
 
+    public Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
+        CancellationToken cancellationToken) =>
+        UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token), cancellationToken);
+
     public async Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken)
     {
         var endpoints = await XiaomiLyraDiscovery.DiscoverAsync(TimeSpan.FromSeconds(4), cancellationToken);

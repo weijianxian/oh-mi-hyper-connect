@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Google.Protobuf;
 using Hyperclix.Proto.Lyra;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
@@ -27,18 +28,27 @@ internal sealed partial class XiaomiLyraClient
         string service, uint trust, byte[] userData, CancellationToken cancellationToken)
     {
         var logical = await OpenLogicalAsync(service, trust, userData, cancellationToken);
+        var portReceived = false;
         try
         {
             using var setup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, logical.Closed);
             setup.CancelAfter(TimeSpan.FromSeconds(35));
             var (sdkId, port, key) = await StartSdkAsync(logical, setup.Token);
+            portReceived = true;
             var media = await XiaomiMediaClient.ConnectAsync(
                 _localIp, _endpoint.Address, port, sdkId, key, setup.Token);
             return new ServiceChannel(this, logical, media);
         }
-        catch
+        catch (Exception error)
         {
             await TryCloseLogicalAsync(logical);
+            if (service == XiaomiLyraProtocol.CastService && !cancellationToken.IsCancellationRequested)
+            {
+                var reason = portReceived
+                    ? "手机已分配投屏通道端口，但未完成 KCP 关联，请检查局域网连接。"
+                    : "投屏服务已通过认证，但未收到有效的 SDK 端口应答，请重试。";
+                throw new ScreenConnectionException(reason, error);
+            }
             throw;
         }
     }
@@ -89,11 +99,14 @@ internal sealed partial class XiaomiLyraClient
             if (decoded is not { Kind: 5, Value: var frame } || frame.Slot != logical.Local ||
                 logical.Phase != 3 || logical.Auth is not { Complete: true } auth) continue;
 
-            // mi-hyperconnect-lite b3bfcd0 (MIT), session/actor/data.rs：部分 HyperOS
-            // 以明文回复已认证的互传端口请求。仅在此处等待本次请求的 PeerPortResponse。
-            if (!frame.Encrypted && logical.Service != XiaomiLyraProtocol.ShareTransferService) continue;
+            // mi-hyperconnect-lite 5aeb69f (MIT) actor/data.rs。部分 HyperOS 的端口应答
+            // 带明文标志。仅在已认证的出站协商中读取本次请求的端口，沿用认证地址与本机生成的密钥。
+            if (!frame.Encrypted && logical.Service is not
+                (XiaomiLyraProtocol.ShareTransferService or XiaomiLyraProtocol.CastService)) continue;
             var clear = frame.Encrypted ? auth.Decrypt(frame.Payload) : frame.Payload;
             if (clear.Length < 16 || clear[2] != 3) continue;
+            if (!frame.Encrypted && (clear[0] != 16 || clear[3] != 16 ||
+                BinaryPrimitives.ReadUInt16BigEndian(clear.AsSpan(4)) != clear.Length)) continue;
             XiaomiChannelControl response;
             try
             {
@@ -114,8 +127,7 @@ internal sealed partial class XiaomiLyraClient
     async Task SendSdkDataAsync(
         XiaomiLogical logical, byte[] encrypted, CancellationToken cancellationToken)
     {
-        var wrapper = XiaomiLyraProtocol.EncodeSdkData(
-            logical.PeerLocal != 0 ? logical.PeerLocal : logical.Remote, true, encrypted);
+        var wrapper = XiaomiLyraProtocol.EncodeSdkData(logical.Remote, true, encrypted);
         await _primary.SendAsync(wrapper, cancellationToken);
     }
 

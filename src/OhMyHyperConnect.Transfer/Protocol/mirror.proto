@@ -1,0 +1,23 @@
+// HyperClix 37d8b46 (MIT), copyright (c) 2026 linglitel.
+// 仅保留桌面投屏所需的字段，原始定义见 hyperclix-proto/proto/mirror.proto。
+syntax = "proto2";
+
+package hyperclix.proto.mirror;
+
+message ScreenUpdate {
+  optional uint64 session_id = 1;
+  optional uint32 screen_id = 2;
+  optional uint32 configuration = 3;
+  optional uint64 update_flag = 4;
+  optional uint32 port = 5;
+}
+
+message ScreenCommandMsg {
+  optional uint64 session_id = 1;
+  optional uint32 command = 3;
+}
+
+message ScreenAckMsg {
+  optional uint64 session_id = 1;
+  optional uint64 update_flag = 4;
+}

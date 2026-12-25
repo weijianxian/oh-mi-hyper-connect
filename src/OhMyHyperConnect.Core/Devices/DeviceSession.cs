@@ -10,6 +10,8 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
     private readonly Lock _gate = new();
     private CancellationTokenSource? _clipboardStop;
     private Task<string?> _clipboardTask = Task.FromResult<string?>(null);
+    private CancellationTokenSource? _screenStop;
+    private Task<string?> _screenTask = Task.FromResult<string?>(null);
     private Task? _shutdown;
 
     public Task<string?> StartClipboardAsync(Action ready)
@@ -79,6 +81,52 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
         }
     }
 
+    public Task<string?> StartScreenAsync(Action<ReadOnlyMemory<byte>> display)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            if (_screenStop != null && !_screenTask.IsCompleted) return _screenTask;
+            _screenStop?.Dispose();
+            _screenStop = new CancellationTokenSource();
+            return _screenTask = MirrorScreenAsync(display, _screenStop.Token, _screenTask);
+        }
+    }
+
+    public void StopScreen()
+    {
+        lock (_gate)
+        {
+            if (_screenStop == null) return;
+            _screenTask = CancelAsync(_screenStop, _screenTask);
+            _screenStop = null;
+        }
+    }
+
+    private async Task<string?> MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display,
+        CancellationToken token, Task previous)
+    {
+        void ShowFrame(ReadOnlyMemory<byte> data)
+        {
+            if (!token.IsCancellationRequested) display(data);
+        }
+
+        try
+        {
+            // 取消后立即重开也要等上一条 CAST 通道关闭，避免占用两路手机投屏。
+            await previous.ConfigureAwait(false);
+            await Task.Run(() => transport.MirrorScreenAsync(device, ShowFrame, token), token).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception) when (token.IsCancellationRequested) { return null; }
+        catch (ScreenLimitException error) { return error.Message; }
+        catch (ScreenConnectionException error) { return error.Message; }
+        catch (TransferDeviceUnavailableException error) { return error.Message; }
+        catch (TimeoutException) { return "连接手机超时，请刷新设备后重试。"; }
+        catch (OperationCanceledException) { return "与手机的连接已中断，请刷新设备后重试。"; }
+        catch (Exception) { return "无法投屏，请检查手机的互联互通设置和网络连接。"; }
+    }
+
     private static async Task<string?> CancelAsync(CancellationTokenSource stop, Task<string?> work)
     {
         // 立即标记取消，回调在锁外执行。传输和取消回调都退出后才能释放令牌源。
@@ -93,10 +141,11 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
     {
         lock (_gate)
         {
-            // 离线和注销可能同时释放同一台设备，所有调用方都要等到同步结束。
+            // 离线和注销可能同时释放同一台设备，所有调用方都要等到两个功能退出。
             if (_shutdown != null) return new ValueTask(_shutdown);
             StopClipboard();
-            _shutdown = _clipboardTask;
+            StopScreen();
+            _shutdown = Task.WhenAll(_clipboardTask, _screenTask);
             return new ValueTask(_shutdown);
         }
     }

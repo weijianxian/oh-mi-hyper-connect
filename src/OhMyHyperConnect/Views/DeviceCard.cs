@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Devices;
 using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
 
@@ -21,6 +22,11 @@ internal static class DeviceCard
             new Button { Content = "发送文件" }.OnClick((_, _) => send(model.Device)));
         header.Padding = new Thickness(20, 16, 20, 16);
 
+        var screen = new Button()
+            .Bind(ContentControl.ContentProperty, model, nameof(model.ScreenAction))
+            .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+            .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleScreen))
+            .OnClick((_, _) => ToggleScreen(model));
         var clipboard = new ToggleSwitch { MinWidth = 0, OffContent = "", OnContent = "" }
             .Named("剪贴板互通")
             .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
@@ -29,9 +35,17 @@ internal static class DeviceCard
 
         var card = Card(Stack(0,
             header,
+            Feature("\uE7F4", "投屏", model, nameof(model.ScreenStatus), screen),
             Feature("\uE77F", "剪贴板互通", model, nameof(model.ClipboardStatus), clipboard)));
         card.Padding = new Thickness(0);
         return card;
+    }
+
+    private static void ToggleScreen(DeviceViewModel model)
+    {
+        if (!model.CanToggleScreen) return;
+        if (model.Screen == ScreenPhase.Idle) ScreenWindow.Open(model);
+        else model.StopScreen();
     }
 
     private static Grid Row(string glyph, FrameworkElement label, Control action) =>

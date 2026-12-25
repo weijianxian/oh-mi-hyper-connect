@@ -101,7 +101,7 @@ public sealed partial class MainWindow : Window
                 var dialog = new ContentDialog
                 {
                     Title = "退出小米账号？",
-                    Content = "将停止剪贴板同步和设备发现，取消进行中的传输，并清除本机登录信息。",
+                    Content = "将结束投屏和剪贴板同步，取消进行中的传输，并清除本机登录信息。",
                     PrimaryButtonText = "退出登录",
                     CloseButtonText = "取消",
                     DefaultButton = ContentDialogButton.Close

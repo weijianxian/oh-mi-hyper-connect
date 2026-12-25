@@ -22,6 +22,7 @@ internal static class XiaomiLyraProtocol
     internal const string PcShareTransferService = "pcmanager:miLyraShareTransfer";
     internal const string PhoneClipboardService = "com.milink.service:universalClipboard";
     internal const string PcClipboardService = "pcmanager:universalClipboard";
+    internal const string CastService = "com.xiaomi.mirror:cast";
     internal const uint MishareTrust = 48;
     internal const uint PcDeviceType = 4;
     internal const uint OtherPcDeviceType = 21;
@@ -185,24 +186,29 @@ internal static class XiaomiLyraProtocol
     }
 
     internal static byte[] EncodeAuthExchange(
-        byte local, byte remote, uint full, byte[] payload, bool encrypted = false)
+        byte local, byte remote, uint full, byte[] payload, ulong? exchangeId)
     {
-        return EncodeLogical(local, remote, full, encrypted, new LogicalInner
+        // AuthExchange.kind 标识本轮交换。首次请求按连接分配，响应回显对端字段。
+        var exchange = new AuthExchange { Payload = ByteString.CopyFrom(payload) };
+        if (exchangeId.HasValue) exchange.Kind = exchangeId.Value;
+        return EncodeLogical(local, remote, full, false, new LogicalInner
         {
             Kind = 6,
-            Auth = new AuthExchange { Kind = 1, Payload = ByteString.CopyFrom(payload) },
+            Auth = exchange,
         });
     }
 
     internal static byte[] EncodeUserInfo(uint platform, string userData)
     {
-        return new UserInfo
+        // 与 HyperClix 37d8b46 (MIT) messages/lyra/logical.rs 一致，空载荷省略 proto2 可选字段。
+        var info = new UserInfo
         {
             Platform = platform,
-            PackageName = ByteString.CopyFrom(Encoding.UTF8.GetBytes("org.xconnect.lab")),
-            UserData = ByteString.CopyFrom(Encoding.UTF8.GetBytes(userData)),
+            PackageName = ByteString.CopyFromUtf8("org.xconnect.lab"),
             Version = 1,
-        }.ToByteArray();
+        };
+        if (userData.Length != 0) info.UserData = ByteString.CopyFromUtf8(userData);
+        return info.ToByteArray();
     }
 
     internal static byte[] EncodeServiceRequestUserData(
@@ -301,6 +307,8 @@ internal static class XiaomiLyraProtocol
         {
             // HyperClix 37d8b46 (MIT) session/device.rs：手机只向声明此服务的电脑回报剪贴板能力。
             device.ServiceVersion = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            // CAST 能力版本 1，支持 WLAN 和手机端的投屏授权提示。
+            device.Services.Add(DeviceService("com.xiaomi.mirror", "cast", [1, 0, 0x40, 0x10]));
             device.Services.Add(DeviceService("pcmanager", "universalClipboard", [1]));
         }
         return device;
