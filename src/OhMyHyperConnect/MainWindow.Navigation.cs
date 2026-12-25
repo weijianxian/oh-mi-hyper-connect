@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Views;
 using static OhMyHyperConnect.Views.Ui;
 
@@ -12,9 +13,11 @@ namespace OhMyHyperConnect;
 public sealed partial class MainWindow
 {
     private readonly Grid _root;
+    private readonly DevicesPage _devices;
     private readonly TransferPage _transfer;
     private readonly Grid _history;
     private readonly SettingsPage _settings;
+    private readonly NavigationViewItem _devicesItem = new() { Content = "我的设备", Icon = Glyph("\uE772", 16) };
     private readonly NavigationViewItem _transferItem = new() { Content = "文件互传", Icon = Glyph("\uE8AB", 16) };
     private readonly NavigationViewItem _historyItem = new() { Content = "传输记录", Icon = Glyph("\uE81C", 16) };
     private readonly NavigationViewItem _settingsItem = new() { Content = "设置", Icon = new SymbolIcon(Symbol.Setting) };
@@ -57,7 +60,7 @@ public sealed partial class MainWindow
         }.OnClick(Profile_Click)
             .Bind(AutomationProperties.NameProperty, ViewModel, nameof(ViewModel.AccountButtonName))
             .Bind(AutomationProperties.HelpTextProperty, ViewModel, nameof(ViewModel.AccountStatus)),
-        MenuItems = { _transferItem, _historyItem },
+        MenuItems = { _devicesItem, _transferItem, _historyItem },
         PaneFooter = _toggle.OnClick(TogglePane_Click),
         FooterMenuItems = { _settingsItem }
     };
@@ -92,7 +95,10 @@ public sealed partial class MainWindow
     {
         _openFolderButton.Content = Inline(8, Glyph("\uE8B7", 16), _folderLabel);
         _openFolderButton.OnClick(OpenFolder_Click).Tip(ViewModel.Destination).Named("打开接收文件夹");
-        var header = Columns(12, [Star, Auto], _pageTitle, _openFolderButton.Centered());
+        var refresh = new Grid { Children = { _devices.RefreshButton } }
+            .Bind(UIElement.VisibilityProperty, _devices.View, nameof(UIElement.Visibility));
+        var header = Columns(12, [Star, Auto], _pageTitle,
+            new Grid { Children = { _openFolderButton, refresh } }.Centered());
         header.Margin = new Thickness(0, 0, 0, 24);
         var error = new InfoBar { Margin = new Thickness(0, 0, 0, 12), Severity = InfoBarSeverity.Error }
             .Bind(InfoBar.MessageProperty, ViewModel, nameof(ViewModel.Error))
@@ -100,7 +106,7 @@ public sealed partial class MainWindow
             .VisibleWhen(ViewModel, nameof(ViewModel.HasError));
         error.CloseButtonClick += Error_CloseButtonClick;
         _history.Visibility = _settings.View.Visibility = Visibility.Collapsed;
-        var pages = new Grid { Children = { _transfer.View, _history, _settings.View } };
+        var pages = new Grid { Children = { _devices.View, _transfer.View, _history, _settings.View } };
         var layout = Rows([Auto, Auto, Star], header, error, pages);
         layout.MaxWidth = 1060;
         layout.Padding = new Thickness(32, 16, 32, 0);
@@ -128,10 +134,20 @@ public sealed partial class MainWindow
         }
 
         _pageTitle.Text = selected.Content.ToString();
+        _devices.View.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
         _transfer.View.Visibility = selected == _transferItem ? Visibility.Visible : Visibility.Collapsed;
         _history.Visibility = selected == _historyItem ? Visibility.Visible : Visibility.Collapsed;
         _settings.View.Visibility = selected == _settingsItem ? Visibility.Visible : Visibility.Collapsed;
-        _openFolderButton.Visibility = selected == _settingsItem ? Visibility.Collapsed : Visibility.Visible;
+        _openFolderButton.Visibility = selected == _transferItem || selected == _historyItem
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SendToDevice(TransferDevice device)
+    {
+        if (_closing || !ViewModel.Devices.Contains(device)) return;
+
+        ViewModel.SelectedDevice = device;
+        NavigateTo(_transferItem, _transfer.ChooseFilesButton);
     }
 
     private void Profile_Click(object sender, RoutedEventArgs args) => NavigateTo(_settingsItem);

@@ -34,6 +34,7 @@ public sealed partial class MainWindow : Window
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
         var history = new TransferHistory(ViewModel, OpenFolder_Click);
+        _devices = new DevicesPage(ViewModel, Account_Click, SendToDevice);
         _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, ShowHistory_Click);
         _history = history.All();
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click);
@@ -111,9 +112,9 @@ public sealed partial class MainWindow : Window
 
             if (!_closing && signIn == ViewModel.IsSignedIn)
             {
-                var target = _settingsItem.IsSelected
-                    ? (signIn ? _settings.SignOutButton : _settings.SignInButton)
-                    : (signIn ? _transfer.RefreshButton : _transfer.SignInButton);
+                var target = signIn ? _transfer.RefreshButton : _transfer.SignInButton;
+                if (_settingsItem.IsSelected) target = signIn ? _settings.SignOutButton : _settings.SignInButton;
+                if (_devicesItem.IsSelected) target = signIn ? _devices.RefreshButton : _devices.SignInButton;
                 target.Focus(FocusState.Programmatic);
             }
         }
