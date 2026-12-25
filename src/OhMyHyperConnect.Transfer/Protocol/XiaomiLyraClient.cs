@@ -23,13 +23,14 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
     readonly bool _publishReceive;
     readonly CancellationTokenSource _lifecycle = new();
     readonly Lock _channelsGate = new();
+    readonly SemaphoreSlim _serviceSync = new(1, 1);
     readonly Dictionary<uint, XiaomiLogical> _logicals = [];
     readonly Channel<LogicalDecoded> _fileRequests = Channel.CreateBounded<LogicalDecoded>(1);
     readonly TaskCompletionSource _networkReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task? _receiveLoop;
     Task? _heartbeat;
     long _lastReceived;
-    NetworkDevice _ownDevice = new();
+    volatile NetworkDevice _ownDevice = new();
     XiaomiLogical? _networking;
     string _peerShort = "";
     int _peerType;
@@ -101,7 +102,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         _networking = await OpenLogicalAsync(
             XiaomiLyraProtocol.NetworkingService, XiaomiLyraProtocol.PairTrust, [],
             cancellationToken);
-        await SendNetworkingAsync(0, XiaomiLyraProtocol.EncodeNetworkingSync(1, _ownDevice), cancellationToken);
+        await SendDeviceInfoAsync(cancellationToken);
         await _networkReady.Task.WaitAsync(cancellationToken);
         _heartbeat = HeartbeatAsync(_lifecycle.Token);
     }
@@ -323,10 +324,26 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
             XiaomiLyraProtocol.EncodeNetworkingData(network.Remote, true, encrypted), cancellationToken);
     }
 
+    async Task SendDeviceInfoAsync(CancellationToken token, uint? replyVersion = null)
+    {
+        // 等轮到本次发送后再读取快照，避免并发的剪贴板查询或同步应答回滚通知服务版本。
+        await _serviceSync.WaitAsync(token);
+        try
+        {
+            var frame = replyVersion is { } version
+                ? XiaomiLyraProtocol.EncodeNetworkingReply(0, version, _ownDevice)
+                : XiaomiLyraProtocol.EncodeNetworkingSync(1, _ownDevice);
+            await SendNetworkingAsync(0, frame, token);
+        }
+        finally { _serviceSync.Release(); }
+    }
+
     void UpdatePeer(NetworkDevice device)
     {
         PeerName = device.Name.Trim();
         UpdateClipboardCapability(device);
+        UpdateNotificationRpcCapability(device);
+        _assistantPhone = XiaomiAssistantProtocol.PhoneId(device, PeerFullId);
     }
 
     byte AllocateLocal()
@@ -370,11 +387,14 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         {
             _networkReady.TrySetCanceled();
             _fileRequests.Writer.TryComplete(failure);
+            Task notificationRpc;
             lock (_channelsGate)
             {
                 foreach (var logical in _logicals.Values) logical.Complete();
+                notificationRpc = _notificationRpc?.Work ?? Task.CompletedTask;
             }
             await _lifecycle.CancelAsync();
+            await notificationRpc;
             await _incomingCastTask;
         }
     }
@@ -407,6 +427,8 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
             _clipboard?.Requests.Writer.TryWrite(decoded);
         else if (sync.Service == XiaomiLyraProtocol.CastService)
             TryAcceptIncomingCast(decoded, sync);
+        else if (!body.HasUpgrade && XiaomiNotificationRpc.IsService(sync.Service))
+            TryAcceptIncomingNotificationRpc(decoded, sync);
         else if (_networking?.Auth?.Complete == true)
             MediaTrace.Log.Packet($"Lyra unhandled SYNC receive={_publishReceive} trust={sync.Trust} upgrade={body.HasUpgrade}");
     }
@@ -451,20 +473,22 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
             return;
         }
 
+        // Networking 必须使用当前认证通道。其他 SDK 业务的明文端口应答不能在此解析。
+        if (!data.Value.Encrypted) return;
         var clear = logical.Auth!.Decrypt(data.Value.Payload);
         if (clear.Length < 2) return;
         if (clear[0] == 1)
         {
-            _clipboard?.Topics.Writer.TryWrite(clear[1..]);
+            RouteMessageCenter(clear.AsSpan(1));
             return;
         }
         if (clear[0] != 0) return;
         var message = NetworkingEnvelope.Parser.ParseFrom(clear.AsSpan(1));
+        TraceAssistantServices(logical, message);
         if (message.Kind == 1 && message.Sync is { } sync)
         {
             if (sync.Device is not null) UpdatePeer(sync.Device);
-            var reply = XiaomiLyraProtocol.EncodeNetworkingReply(0, checked((uint)sync.Version), _ownDevice);
-            await SendNetworkingAsync(0, reply, cancellationToken);
+            await SendDeviceInfoAsync(cancellationToken, checked((uint)sync.Version));
         }
         else if (message.Kind == 2 && message.Reply is { } response)
         {
@@ -500,7 +524,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
     }
 
     // 媒体通道随所属逻辑通道关闭。释放一个服务时，其他服务继续使用主连接。
-    sealed class ServiceChannel(
+    sealed partial class ServiceChannel(
         XiaomiLyraClient owner, XiaomiLogical logical, IXiaomiMediaChannel media) : IXiaomiMediaChannel
     {
         public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken token, bool waitForAck = true)
@@ -536,9 +560,16 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
                                   SocketException or OperationCanceledException)
         {
         }
-        lock (_channelsGate)
+        finally
         {
-            if (_logicals.Remove(logical.Full)) logical.Dispose();
+            lock (_channelsGate)
+            {
+                if (_logicals.GetValueOrDefault(logical.Full) == logical)
+                {
+                    _logicals.Remove(logical.Full);
+                    logical.Dispose();
+                }
+            }
         }
     }
 
@@ -556,6 +587,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         }
         if (_heartbeat != null) await _heartbeat;
         await _primary.DisposeAsync();
+        _serviceSync.Dispose();
         foreach (var logical in _logicals.Values) logical.Dispose();
         _lifecycle.Dispose();
     }

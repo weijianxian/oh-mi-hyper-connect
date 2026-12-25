@@ -81,9 +81,10 @@ public sealed class AccountTests : IDisposable
         IDeviceCache cache = service;
         RememberedDevice[] devices =
         [
-            new("phone-B", "我的手机", ClipboardEnabled: true),
+            new("phone-B", "我的手机", ClipboardEnabled: true, NotificationsEnabled: true,
+                NotificationPackages: ["test.mail", "test.chat"]),
             new(new string('Z', 64), "平板"),
-            new("phone-b", "我的手机")
+            new("phone-b", "我的手机", NotificationPackages: ["test.calendar"])
         ];
         var snapshot = new DeviceCacheSnapshot(devices, devices[1].StableId);
         Assert.IsNull(await cache.LoadDevicesAsync(default));
@@ -98,6 +99,7 @@ public sealed class AccountTests : IDisposable
         CollectionAssert.AreEqual(originalSession, await File.ReadAllBytesAsync(sessionPath));
         var encrypted = await File.ReadAllBytesAsync(Path.Combine(_directory.FullName, "devices.dpapi"));
         Assert.AreEqual(-1, encrypted.AsSpan().IndexOf("phone-B"u8));
+        Assert.AreEqual(-1, encrypted.AsSpan().IndexOf("test.chat"u8));
         var clear = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
         using var document = JsonDocument.Parse(clear);
         Assert.AreEqual("123456", document.RootElement.GetProperty("Uid").GetString());
@@ -121,6 +123,35 @@ public sealed class AccountTests : IDisposable
         await restored.SaveDevicesAsync(snapshot, default);
         Assert.IsNull(await restored.LoadDevicesAsync(default));
         Assert.IsEmpty(_directory.GetFiles());
+    }
+
+    [TestMethod]
+    public async Task LegacyDeviceCacheKeepsClipboardAndDefaultsNotificationsToOff()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        var legacy = XiaomiSessionProtection.Protect(new
+        {
+            Uid = "123456",
+            Devices = new[] { new { StableId = "phone", Name = "手机", ClipboardEnabled = true } },
+            SelectedId = "phone"
+        });
+        await File.WriteAllBytesAsync(Path.Combine(_directory.FullName, "devices.dpapi"), legacy);
+        var snapshot = await service.LoadDevicesAsync(default);
+        Assert.IsNotNull(snapshot);
+        Assert.AreEqual("phone", snapshot.SelectedId);
+        var device = snapshot.Devices.Single();
+        Assert.IsTrue(device.ClipboardEnabled);
+        Assert.IsFalse(device.NotificationsEnabled);
+        Assert.IsNull(device.NotificationPackages);
+
+        string[] apps = ["test.chat"];
+        var enabled = device with { NotificationsEnabled = true, NotificationPackages = apps };
+        apps[0] = "test.changed";
+        await service.SaveDevicesAsync(new([enabled], device.StableId), default);
+        var restored = await service.LoadDevicesAsync(default);
+        Assert.IsNotNull(restored);
+        Assert.AreEqual(new RememberedDevice("phone", "手机", true, true, ["test.chat"]), restored.Devices.Single());
     }
 
     [TestMethod]
@@ -158,6 +189,10 @@ public sealed class AccountTests : IDisposable
             Protect([null]),
             Protect([devices[0], devices[0]]),
             Protect([devices[0]], "missing"),
+            Protect([devices[0] with { NotificationsEnabled = true }]),
+            Protect([devices[0] with { NotificationsEnabled = true, NotificationPackages = [] }]),
+            Protect([devices[0] with { NotificationPackages = ["test.chat", "test.chat"] }]),
+            Protect([devices[0] with { NotificationPackages = ["test.chat", "bad/package"] }]),
             Protect([.. devices, new("extra", "平板")])
         ];
         foreach (var invalid in badFiles)
@@ -186,8 +221,15 @@ public sealed class AccountTests : IDisposable
         await cancelled.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => service.LoadDevicesAsync(cancelled.Token));
         await Assert.ThrowsAsync<OperationCanceledException>(() => service.SaveDevicesAsync(replacement, cancelled.Token));
+        using var saving = new CancellationTokenSource();
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            DuringDeviceSaveAsync(service, saving.CancelAsync, saving.Token));
         await Assert.ThrowsAsync<ArgumentException>(() =>
             service.SaveDevicesAsync(replacement with { SelectedId = "missing" }, default));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.SaveDevicesAsync(new([new("phone", "手机", NotificationsEnabled: true)], "phone"), default));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.SaveDevicesAsync(new([new("phone", "手机", NotificationPackages: ["bad"])], "phone"), default));
         Assert.AreEqual("phone", (await service.LoadDevicesAsync(default))?.SelectedId);
         Assert.IsEmpty(_directory.GetFiles("*.tmp"));
     }
@@ -225,9 +267,13 @@ public sealed class AccountTests : IDisposable
     {
         var service = CreateService();
         await service.SignInAsync(DisplayAsync, default);
+        var latest = new RememberedDevice("new", "新手机", NotificationsEnabled: true, NotificationPackages: ["test.chat"]);
         await DuringDeviceSaveAsync(service, () =>
-            service.SaveDevicesAsync(new([new("new", "新手机")], "new"), default));
-        Assert.AreEqual("new", (await service.LoadDevicesAsync(default))?.SelectedId);
+            service.SaveDevicesAsync(new([latest], latest.StableId), default));
+        var saved = await service.LoadDevicesAsync(default);
+        Assert.IsNotNull(saved);
+        Assert.AreEqual(latest.StableId, saved.SelectedId);
+        Assert.AreEqual(latest, saved.Devices.Single());
 
         await DuringDeviceSaveAsync(service, async () =>
         {
@@ -240,12 +286,13 @@ public sealed class AccountTests : IDisposable
     }
 
     // 在保存取得账号和写入序号之后暂停枚举，固定两次提交的先后顺序。
-    private static async Task DuringDeviceSaveAsync(XiaomiAccountService service, Func<Task> action)
+    private static async Task DuringDeviceSaveAsync(XiaomiAccountService service, Func<Task> action,
+        CancellationToken cancellationToken = default)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim();
         var snapshot = new DeviceCacheSnapshot(new PausedDeviceList(started, resume), "old");
-        var pending = Task.Run(() => service.SaveDevicesAsync(snapshot, default));
+        var pending = Task.Run(() => service.SaveDevicesAsync(snapshot, cancellationToken));
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));

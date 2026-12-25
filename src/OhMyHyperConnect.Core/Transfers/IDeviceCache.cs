@@ -1,6 +1,38 @@
 namespace OhMyHyperConnect.Core.Transfers;
 
-public sealed record RememberedDevice(string StableId, string Name, bool ClipboardEnabled = false);
+public sealed record RememberedDevice(string StableId, string Name, bool ClipboardEnabled = false,
+    bool NotificationsEnabled = false, IReadOnlyList<string>? NotificationPackages = null)
+{
+    // 旧缓存没有通知字段。新快照与排队等待写盘的快照都独占应用列表。
+    public IReadOnlyList<string>? NotificationPackages
+    {
+        get;
+        init => field = CopyPackages(value);
+    } = CopyPackages(NotificationPackages);
+
+    private static IReadOnlyList<string>? CopyPackages(IReadOnlyList<string>? packages) =>
+        packages is null ? null : Array.AsReadOnly(packages.ToArray());
+
+    public bool Equals(RememberedDevice? other) =>
+        other is not null && StableId == other.StableId && Name == other.Name &&
+        ClipboardEnabled == other.ClipboardEnabled && NotificationsEnabled == other.NotificationsEnabled &&
+        (ReferenceEquals(NotificationPackages, other.NotificationPackages) ||
+            NotificationPackages is not null && other.NotificationPackages is not null &&
+            NotificationPackages.SequenceEqual(other.NotificationPackages, StringComparer.Ordinal));
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(StableId);
+        hash.Add(Name);
+        hash.Add(ClipboardEnabled);
+        hash.Add(NotificationsEnabled);
+        if (NotificationPackages is not null)
+            foreach (var package in NotificationPackages) hash.Add(package);
+        return hash.ToHashCode();
+    }
+}
+
 public sealed record DeviceCacheSnapshot(IReadOnlyList<RememberedDevice> Devices, string? SelectedId)
 {
     public const int MaxDevices = 20;

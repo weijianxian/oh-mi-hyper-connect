@@ -216,8 +216,8 @@ public sealed class XiaomiClipboardTests
         public Task SendTopicAsync(byte[] frame, CancellationToken cancellationToken) =>
             Sent.Writer.WriteAsync(frame, cancellationToken).AsTask();
 
-        public Task<byte[]> ReceiveTopicAsync(CancellationToken cancellationToken) =>
-            Incoming.Reader.ReadAsync(cancellationToken).AsTask();
+        public async Task<IReadOnlyList<Advertisement>> ReceiveTopicAsync(CancellationToken cancellationToken) =>
+            DecodeTopics(await Incoming.Reader.ReadAsync(cancellationToken));
 
         public Task<IXiaomiMediaChannel> OpenClipboardAsync(CancellationToken cancellationToken)
         {

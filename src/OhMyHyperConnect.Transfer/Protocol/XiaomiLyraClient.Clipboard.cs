@@ -5,6 +5,7 @@ using System.Threading.Channels;
 using Hyperclix.Proto.Lyra;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
+using static OhMyHyperConnect.Transfer.Protocol.XiaomiClipboardProtocol;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
@@ -34,7 +35,7 @@ internal sealed partial class XiaomiLyraClient
             _capabilityQuery = query;
             try
             {
-                await SendNetworkingAsync(0, XiaomiLyraProtocol.EncodeNetworkingSync(1, _ownDevice), token);
+                await SendDeviceInfoAsync(token);
                 await query.Task.WaitAsync(TimeSpan.FromSeconds(3), token);
             }
             catch (TimeoutException) { throw new ClipboardUnavailableException(); }
@@ -67,7 +68,8 @@ internal sealed partial class XiaomiLyraClient
     private sealed class ClipboardLink(XiaomiLyraClient client, CancellationTokenSource stop) : IXiaomiClipboardLink
     {
         internal Channel<LogicalDecoded> Requests { get; } = Channel.CreateBounded<LogicalDecoded>(4);
-        internal Channel<byte[]> Topics { get; } = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(16)
+        internal Channel<IReadOnlyList<Advertisement>> Topics { get; } =
+            Channel.CreateBounded<IReadOnlyList<Advertisement>>(new BoundedChannelOptions(16)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true
@@ -83,7 +85,7 @@ internal sealed partial class XiaomiLyraClient
         public Task SendTopicAsync(byte[] frame, CancellationToken cancellationToken) =>
             client.SendNetworkingAsync(1, frame, cancellationToken);
 
-        public Task<byte[]> ReceiveTopicAsync(CancellationToken cancellationToken) =>
+        public Task<IReadOnlyList<Advertisement>> ReceiveTopicAsync(CancellationToken cancellationToken) =>
             Topics.Reader.ReadAsync(cancellationToken).AsTask();
 
         public Task<IXiaomiMediaChannel> OpenClipboardAsync(CancellationToken cancellationToken) =>

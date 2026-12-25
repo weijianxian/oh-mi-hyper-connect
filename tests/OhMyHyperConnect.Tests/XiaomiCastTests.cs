@@ -47,7 +47,7 @@ public sealed class XiaomiCastTests
         await using var channel = new TestChannel();
         var playback = new Playback();
         var input = Channel.CreateUnbounded<ScreenInput>();
-        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync(playback.ReceiveAsync, stop.Token);
+        var cast = new XiaomiCastSession(channel).RunAsync(playback.ReceiveAsync, stop.Token, input.Reader);
         await channel.ExpectAsync("0C020000001804", token);
         channel.Push("0505000000082A28C438050400");
         await playback.Port.Task.WaitAsync(token);
@@ -75,7 +75,7 @@ public sealed class XiaomiCastTests
         await using var channel = new TestChannel();
         var playback = new Playback();
         var input = Channel.CreateUnbounded<ScreenInput>();
-        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync(playback.ReceiveAsync, stop.Token);
+        var cast = new XiaomiCastSession(channel).RunAsync(playback.ReceiveAsync, stop.Token, input.Reader);
         await channel.ExpectAsync("0C020000001804", deadline.Token);
         channel.Push("0505000000082A28C438");
         await playback.Port.Task.WaitAsync(deadline.Token);
@@ -98,12 +98,12 @@ public sealed class XiaomiCastTests
         var playback = new Playback();
         var portrait = new ScreenInput.Pointer(ScreenPointerAction.Press, new(50, 2000), false);
         var landscape = new ScreenInput.Pointer(ScreenPointerAction.Press, new(5, 6), true);
-        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync((port, stop) =>
+        var cast = new XiaomiCastSession(channel).RunAsync((port, stop) =>
         {
             input.Writer.TryWrite(portrait);
             input.Writer.TryWrite(new ScreenInput.Key(ScreenKey.Back));
             return playback.ReceiveAsync(port, stop);
-        }, token);
+        }, token, input.Reader);
         await channel.ExpectAsync("0C020000001804", token);
         channel.Push("0505000000082A28C438" + "0506000000082B18017001");
         await channel.ExpectAsync("0504000000082B2001", token);
@@ -131,7 +131,7 @@ public sealed class XiaomiCastTests
         input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Drag, new(1, 2)));
         input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Drag, new(3, 4)));
         input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Release, new(5, 6)));
-        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync(new Playback().ReceiveAsync, token);
+        var cast = new XiaomiCastSession(channel).RunAsync(new Playback().ReceiveAsync, token, input.Reader);
         await channel.ExpectAsync("0C020000001804", token);
         channel.Push("0505000000082A28C438");
         await channel.ExpectAsync("0304000000082A2001", token);
@@ -150,6 +150,34 @@ public sealed class XiaomiCastTests
         var file = XiaomiLyraProtocol.EncodeServiceRequestUserData(XiaomiLyraProtocol.ShareTransferService, "x"u8);
         Assert.AreEqual(header + "2201783001", Convert.ToHexString(file));
         Assert.IsEmpty(XiaomiLyraProtocol.EncodeServiceRequestUserData(XiaomiLyraProtocol.NetworkingService, []));
+    }
+
+    [TestMethod]
+    public async Task CastFrameKeptAcrossSubscriptionChangeCannotReachTheNextInbox()
+    {
+        using var stop = new CancellationTokenSource(Deadline);
+        await using var channel = new TestChannel();
+        var old = Channel.CreateUnbounded<XiaomiNotifications.Packet>();
+        var current = old;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var protocol = new XiaomiCastProtocol(channel, () =>
+        {
+            var writer = current.Writer;
+            started.TrySetResult();
+            return writer;
+        });
+        channel.Push("0A0300");
+        var desktop = protocol.ReadDesktopAsync(stop.Token);
+        await started.Task.WaitAsync(stop.Token);
+        current = Channel.CreateUnbounded<XiaomiNotifications.Packet>();
+        old.Writer.Complete();
+        channel.Push("00003A01410A030000003A014205020000001803");
+        Assert.AreEqual(3U, (await desktop).Configuration);
+        Assert.IsTrue(current.Reader.TryRead(out var next));
+        Assert.IsTrue(next.IsCast);
+        Assert.AreEqual("3A0142", Convert.ToHexString(next.Data));
+        Assert.IsFalse(current.Reader.TryPeek(out _));
+        Assert.IsFalse(old.Reader.TryPeek(out _));
     }
 
     [TestMethod]

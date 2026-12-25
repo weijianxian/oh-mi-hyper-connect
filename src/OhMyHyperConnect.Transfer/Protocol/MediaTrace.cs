@@ -25,6 +25,7 @@ internal sealed class MediaTrace : EventSource
             XiaomiLyraProtocol.CastService => "CAST",
             XiaomiLyraProtocol.SharedChannelService => "SharedChannel",
             XiaomiLyraProtocol.NetworkingService => "Networking",
+            XiaomiLyraProtocol.RecentAppsService => "RecentApps",
             XiaomiLyraProtocol.ShareTransferService => "MiExpress",
             _ => null
         };

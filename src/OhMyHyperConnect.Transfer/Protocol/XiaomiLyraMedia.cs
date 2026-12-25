@@ -2,6 +2,7 @@
 // Adapted 2026-12-25 from GeekFusion/nekodrop 90d1c6c (app/client).
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
@@ -68,9 +69,11 @@ internal static class XiaomiLyraMedia
 
     // 分片格式参考 HyperClix 37d8b46，限制参考 mi-hyperconnect-lite b3bfcd0 (MIT) 的 actor/sdk.rs。
     // KCP 已保证按序交付。每个媒体通道独立重组，先验证每一片，再解析完整的 SDK 数据。
-    internal sealed class Reader
+    internal sealed class Reader(bool notificationRpc = false)
     {
         private const int MaxFragments = 256; // 每片线长不超过 ushort.MaxValue，总计小于 16 MiB。
+        private const int RpcFrameLimit = XiaomiNotificationRpc.MaxPayload + 26;
+        internal bool NotificationRpc { get; } = notificationRpc;
         private ArrayBufferWriter<byte>? _pending;
         private int _count;
         private int _next;
@@ -80,6 +83,8 @@ internal static class XiaomiLyraMedia
         {
             if (packet.StartsWith(Magic))
             {
+                if (NotificationRpc && packet.Length > ushort.MaxValue)
+                    throw new InvalidDataException("通知通道的关联包过大。");
                 var association = Decode(packet);
                 if (association.Kind is not (0 or 4))
                     throw new InvalidDataException("设备媒体数据未加密。");
@@ -96,12 +101,21 @@ internal static class XiaomiLyraMedia
                 throw new InvalidDataException("设备媒体分片编号无效。");
 
             var piece = XiaomiLyraCrypto.Decrypt(key, packet[header..]);
+            try { return Append(piece, index, count); }
+            finally
+            {
+                if (NotificationRpc) CryptographicOperations.ZeroMemory(piece);
+            }
+        }
+
+        private XiaomiSdkPacket? Append(ReadOnlySpan<byte> piece, int index, int count)
+        {
             if (index == 0)
             {
                 // 分片没有消息 ID，新的首片会替代上一条未完成的消息。
-                _pending = null;
-                if (count == 1) return Decode(piece);
-                _pending = new ArrayBufferWriter<byte>(piece.Length);
+                ClearPending();
+                if (count == 1) return DecodeDecrypted(piece);
+                _pending = new ArrayBufferWriter<byte>(NotificationRpc ? RpcFrameLimit : piece.Length);
                 _started = Environment.TickCount64;
                 _next = 0;
                 _count = count;
@@ -109,11 +123,38 @@ internal static class XiaomiLyraMedia
             if (_pending == null || index != _next || count != _count ||
                 Environment.TickCount64 - _started >= 15_000)
                 throw new InvalidDataException("设备媒体分片不连续或已超时。");
+            if (NotificationRpc && piece.Length > RpcFrameLimit - _pending.WrittenCount)
+                throw new InvalidDataException("通知通道的分片总长度过大。");
             _pending.Write(piece);
             if (++_next < count) return null;
-            var complete = _pending;
+            try { return DecodeDecrypted(_pending.WrittenSpan); }
+            finally { ClearPending(); }
+        }
+
+        internal void ClearPending()
+        {
+            if (NotificationRpc) _pending?.Clear();
             _pending = null;
-            return Decode(complete.WrittenSpan);
+        }
+
+        private XiaomiSdkPacket DecodeDecrypted(ReadOnlySpan<byte> data)
+        {
+            if (!NotificationRpc) return Decode(data);
+
+            // 只有独立通知通道在逐片认证后兼容裸 JSON。带 FromBytes 头时必须恰有一个字节串。
+            if (data.StartsWith(Magic))
+            {
+                if (data.Length < 26 || BinaryPrimitives.ReadUInt32BigEndian(data[4..]) != data.Length - 8 ||
+                    data[8..14] is not [0, 1, 1, 0, 0, 1] ||
+                    BinaryPrimitives.ReadUInt32BigEndian(data[14..]) != data.Length - 18 ||
+                    data[18..22] is not [0, 5, 0, 0] ||
+                    BinaryPrimitives.ReadUInt32BigEndian(data[22..]) != data.Length - 26)
+                    throw new InvalidDataException("通知通道的数据包格式无效。");
+                data = data[26..];
+            }
+            if (data.Length is 0 or > XiaomiNotificationRpc.MaxPayload)
+                throw new InvalidDataException("通知通道的数据长度无效。");
+            return new XiaomiSdkPacket(1, 0, new Dictionary<ushort, byte[]> { [0] = data.ToArray() });
         }
     }
 

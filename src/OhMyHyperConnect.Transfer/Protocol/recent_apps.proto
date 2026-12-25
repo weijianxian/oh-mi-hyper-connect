@@ -1,0 +1,30 @@
+// 独立的 RecentApps RPC。只声明选择器需要的字段，跳过文件 URL 和投屏能力。
+syntax = "proto2";
+package duo.screen;
+option csharp_namespace = "OhMyHyperConnect.Transfer.Protocol";
+
+message ProtoRecentApps {
+  optional RecentAppsData data = 1;
+  optional int32 action = 2; // 1 查询，2 响应
+  repeated RecentAppInfo app_info = 3;
+}
+
+message RecentAppsData {
+  repeated RecentAppFile files = 2;
+  repeated RecentAppLabel labels = 3;
+}
+
+// 字符串使用相同线格式的 bytes，交给接收端限制长度并校验 UTF-8。
+message RecentAppFile {
+  optional bytes package_name = 2;
+  optional bytes icon = 4;
+}
+
+message RecentAppLabel {
+  optional int32 format = 1; // 0 表示文本
+  optional bytes content = 2;
+}
+
+message RecentAppInfo {
+  optional bytes package_name = 1;
+}

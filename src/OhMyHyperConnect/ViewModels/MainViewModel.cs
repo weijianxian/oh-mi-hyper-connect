@@ -14,7 +14,7 @@ namespace OhMyHyperConnect.ViewModels;
     nameof(Destination), nameof(CanUseReceiveFolder), nameof(AutoReceive), nameof(CanChangeAutoReceive),
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
-    nameof(RememberedClipboardEnabled),
+    nameof(RememberedClipboardEnabled), nameof(RememberedNotificationsEnabled),
     nameof(IsDeviceConnected), nameof(IsDeviceConnecting), nameof(IsDeviceOffline), nameof(DeviceConnectionStatus),
     nameof(HasTransfers), nameof(HasNoTransfers), nameof(HasError), nameof(Error)
 ], [])]
@@ -30,7 +30,7 @@ public sealed partial class MainViewModel(
 {
     private readonly Dictionary<Guid, TransferItemViewModel> _transfersById = [];
     private readonly Dictionary<string, FileSendViewModel> _senders = new(StringComparer.Ordinal);
-    private readonly List<Task> _disconnecting = [];
+    private readonly List<(string StableId, Task Work)> _disconnecting = [];
     private TransferSession? _session;
     private CancellationTokenSource? _profileCancellation;
     private Task _profileWork = Task.CompletedTask;
@@ -295,7 +295,7 @@ public sealed partial class MainViewModel(
             card.Sender.Target = device;
             current.Add(card);
         }
-        _disconnecting.RemoveAll(task => task.IsCompletedSuccessfully);
+        _disconnecting.RemoveAll(item => item.Work.IsCompletedSuccessfully);
         foreach (var removed in previous.Values)
         {
             // 地址变化时新卡已绑定同一个发送清单，旧卡退出不能解除新连接。
@@ -305,7 +305,15 @@ public sealed partial class MainViewModel(
                 sender.Target = null;
                 if (!sender.HasFiles && !sender.IsSending) _senders.Remove(removed.Device.StableId);
             }
-            _disconnecting.Add(removed.DisposeAsync().AsTask());
+            removed.DisableRevokedNotifications();
+            _disconnecting.Add((removed.Device.StableId, removed.DisposeAsync().AsTask()));
+        }
+        foreach (var added in current.Except(DeviceCards))
+        {
+            // 同一台手机换地址时，旧连接的退订必须先于新连接的订阅完成。
+            var id = added.Device.StableId;
+            var previousSession = Task.WhenAll(_disconnecting.Where(item => item.StableId == id).Select(item => item.Work));
+            added.RestoreNotifications(DeviceChoices.FirstOrDefault(item => item.StableId == id), previousSession);
         }
         DeviceCards = current;
     }
@@ -321,7 +329,7 @@ public sealed partial class MainViewModel(
             });
             _senders.Add(device.StableId, sender);
         }
-        return new DeviceViewModel(device, openDevice(device), sender, RememberClipboard)
+        return new DeviceViewModel(device, openDevice(device), sender, RememberClipboard, RememberNotifications)
         {
             ClipboardEnabled = DeviceChoices.Any(item => item.StableId == device.StableId && item.ClipboardEnabled)
         };
@@ -332,7 +340,8 @@ public sealed partial class MainViewModel(
     {
         IsDiscovering = true;
         DiscoveryError = null;
-        _cacheWrite = SaveDevicesAsync(_cacheWrite);
+        _ = QueueDeviceSaveAsync();
+        CurrentDevice?.RetryNotifications();
         _session?.Refresh();
     }
 
@@ -361,11 +370,11 @@ public sealed partial class MainViewModel(
         try
         {
             await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork, _autoReceiveWrite,
-                SaveDevicesAsync(_cacheWrite), Task.WhenAll(_disconnecting));
+                SaveDevicesAsync(_cacheWrite), Task.WhenAll(_disconnecting.Select(item => item.Work)));
         }
         finally
         {
-            _cacheWrite = Task.FromResult<DeviceCacheSnapshot?>(null);
+            _cacheWrite = Task.FromResult<PendingDeviceSave?>(null);
             _disconnecting.Clear();
             _profileWork = Task.CompletedTask;
             _autoReceiveWrite = Task.CompletedTask;

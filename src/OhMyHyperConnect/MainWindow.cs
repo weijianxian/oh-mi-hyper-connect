@@ -22,11 +22,13 @@ public sealed partial class MainWindow : Window
     private readonly SemaphoreSlim _dialogGate = new(1, 1);
     private readonly TaskScheduler _ui = TaskScheduler.FromCurrentSynchronizationContext();
     private Task _accountWork = Task.CompletedTask;
+    private NotificationPrivacySetting? _notificationPrivacy;
     private readonly WindowPlacement _placement;
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, IReceiveSettingsStore receiveSettings,
-        ITransferTransport transport, Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud)
+        ITransferTransport transport, Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud,
+        Action? showTestNotification = null)
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Documents;
@@ -36,7 +38,7 @@ public sealed partial class MainWindow : Window
         SystemBackdrop = new MicaBackdrop();
         var history = new TransferHistory(ViewModel, OpenFolder_Click);
         _refreshButton = DevicePicker.Refresh(ViewModel);
-        _devices = new DevicesPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
+        _devices = new DevicesPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop, showTestNotification);
         _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
         _history = history.All();
         _cloudPage = CreateCloudPage(cloud);
@@ -53,6 +55,12 @@ public sealed partial class MainWindow : Window
     }
 
     public MainViewModel ViewModel { get; }
+
+    internal void AddNotificationPrivacy(NotificationPrivacySetting setting)
+    {
+        _notificationPrivacy = setting;
+        _settings.SystemSettings.Children.Add(setting.View);
+    }
 
     internal async Task StartAsync(DesktopLaunch launch)
     {
@@ -110,7 +118,7 @@ public sealed partial class MainWindow : Window
                 var dialog = new ContentDialog
                 {
                     Title = "退出小米账号？",
-                    Content = "将结束投屏和剪贴板同步，取消进行中的传输，并清除本机登录信息和设备缓存。",
+                    Content = "将结束投屏、剪贴板互通和通知同步，取消进行中的传输，并清除本机登录信息和设备缓存。",
                     PrimaryButtonText = "退出登录",
                     CloseButtonText = "取消",
                     DefaultButton = ContentDialogButton.Close
@@ -349,7 +357,8 @@ public sealed partial class MainWindow : Window
         try
         {
             await cancellation;
-            await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync(), _saveTray, _saveShortcut);
+            await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync(), _saveTray, _saveShortcut,
+                _notificationPrivacy?.PendingSave ?? Task.CompletedTask);
             await _dialogGate.WaitAsync();
             _dialogGate.Release();
         }

@@ -22,6 +22,10 @@ public sealed partial class App : Application, IXamlMetadataProvider
     [STAThread]
     public static void Main()
     {
+        // 未打包应用的旧通知可能在进程退出后触发 COM 冷启动。只读通知无需启动或转发。
+        if (Environment.GetCommandLineArgs().Skip(1).Any(argument =>
+            argument.StartsWith("----AppNotificationActivated:", StringComparison.OrdinalIgnoreCase))) return;
+
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Start(_ =>
         {
@@ -62,9 +66,12 @@ public sealed partial class App : Application, IXamlMetadataProvider
         var account = new XiaomiAccountService();
         var transport = new XiaomiTransferTransport(account);
         var clipboard = new WindowsTextClipboard(dispatcher);
+        var notifications = new WindowsPhoneNotifications();
         var cloud = new CloudBridge(new XiaomiCloudDrive(), new WindowsCloudFiles(), new CloudLocationStore());
         _window = new MainWindow(account, deviceCache: account, receiveSettings: account, transport,
-            device => new DeviceSession(device, transport, clipboard), cloud);
+            device => new DeviceSession(device, transport, clipboard, () => notifications.Open(device.Name)), cloud,
+            notifications.ShowTest);
+        _window.AddNotificationPrivacy(new Views.NotificationPrivacySetting(notifications));
         _window.Closed += (_, _) =>
         {
             instance.Activated -= OnActivated;
@@ -75,6 +82,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
 
         void OnActivated(object? sender, AppActivationArguments activation)
         {
+            if (activation.Kind == ExtendedActivationKind.AppNotification) return;
             var launch = DesktopLaunch.FromRedirect(activation);
             if (!launch.Startup) dispatcher.TryEnqueue(() => _window?.ShowLaunch(launch));
         }

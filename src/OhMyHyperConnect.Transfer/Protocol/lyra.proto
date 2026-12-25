@@ -72,6 +72,16 @@ message NetworkingEnvelope {
   optional uint64 kind = 1;
   optional NetworkingSyncBody sync = 5;
   optional NetworkingReplyBody reply = 6;
+  // 变更存在多种布局，按需解码，避免内层格式错误中断主连接。
+  optional bytes change = 7;
+}
+
+// xiaomi-interconnect wire/sync_frame.rs 的 DeviceChangeNotifyInnerWireFrame。
+message NetworkingDeviceChange {
+  optional uint64 change_type = 1;
+  optional bytes device_id = 3;
+  optional NetworkDevice device = 4;
+  optional bytes screen = 7;
 }
 
 message PhysicalSync {

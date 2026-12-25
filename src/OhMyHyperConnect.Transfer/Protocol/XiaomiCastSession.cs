@@ -1,31 +1,46 @@
 // 参考 HyperClix 37d8b46 (MIT) features/desktop/screen.rs 和 session/actor/sdk.rs。
-// 仅管理桌面屏幕。控制通道由调用方持有，画面流与心跳随本次投屏退出。
+// 备用与活跃状态共享同一条 CAST 控制通道、读取任务和跨包帧缓冲。
 using System.Threading.Channels;
 using Hyperclix.Proto.Mirror;
 using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
-internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel, ChannelReader<ScreenInput>? input = null)
+internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
+    Func<ChannelWriter<XiaomiNotifications.Packet>?>? notifications = null,
+    Func<ProtoHandshake?>? handshakeReply = null) : IAsyncDisposable
 {
-    private readonly XiaomiCastProtocol _protocol = new(channel);
+    private readonly XiaomiCastProtocol _protocol = new(channel, notifications, handshakeReply);
+    private readonly CancellationTokenSource _reading = new();
+    private Task<ScreenUpdate>? _standbyRead;
+    private ChannelReader<ScreenInput>? _input;
     private ulong _sessionId;
     private bool _assigned;
     private ScreenPoint? _pressed;
     private bool? _landscape;
     private int _beforeResize;
 
-    internal async Task RunAsync(Func<int, CancellationToken, Task> receive, CancellationToken cancellationToken)
+    internal Task ListenAsync()
+    {
+        _protocol.Standby = true;
+        return _standbyRead ??= _protocol.ReadDesktopAsync(_reading.Token);
+    }
+
+    internal async Task RunAsync(Func<int, CancellationToken, Task> receive, CancellationToken cancellationToken,
+        ChannelReader<ScreenInput>? input = null)
     {
         using var active = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = active.Token;
+        _input = input;
+        _protocol.Standby = false;
         await channel.SendAsync(XiaomiCastProtocol.Open(), token);
         // 控制请求发出后才开始计算手机端确认时间。
         active.CancelAfter(TimeSpan.FromSeconds(12));
 
         // 本机停止后仍需在同一个读取任务上等手机确认关闭，保留已读的半个帧。
-        using var reading = new CancellationTokenSource();
-        Task<ScreenUpdate>? update = null;
+        var reading = _reading;
+        Task<ScreenUpdate>? update = _standbyRead;
+        _standbyRead = null;
         Task<bool>? inputReady = null;
         var heartbeat = HeartbeatAsync(channel, token);
         Task? video = null;
@@ -106,7 +121,7 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel, ChannelRead
             if (_assigned)
             {
                 // 先在原桌面结束拖动。记录队列边界，切换前的指针坐标只对旧画面有效。
-                _beforeResize = input is { CanCount: true } ? input.Count : 0;
+                _beforeResize = _input is { CanCount: true } ? _input.Count : 0;
                 await ReleasePointerAsync(token);
             }
             _landscape = null;
@@ -167,6 +182,14 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel, ChannelRead
         await channel.SendAsync(XiaomiCastProtocol.Pointer(_sessionId, ScreenPointerAction.Release, point),
             token, waitForAck: false);
         _pressed = null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _reading.CancelAsync();
+        if (_standbyRead != null) await ((Task)_standbyRead).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _reading.Dispose();
+        await channel.DisposeAsync();
     }
 
     internal static async Task HeartbeatAsync(IXiaomiMediaChannel channel, CancellationToken token)

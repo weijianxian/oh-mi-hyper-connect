@@ -14,6 +14,12 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
         UseDeviceAsync(device, (client, token) => client.SyncClipboardAsync(outgoing, received, ready, token),
             cancellationToken);
 
+    public Task SyncNotificationsAsync(TransferDevice device, IReadOnlyList<string> packages,
+        Action<NotificationSubscription> subscribed, Action<PhoneNotification> received, CancellationToken cancellationToken,
+        ChannelReader<IReadOnlyList<string>>? selections = null) =>
+        UseDeviceAsync(device, (client, token) => client.SyncNotificationsAsync(packages, subscribed, received, token, selections),
+            cancellationToken);
+
     public Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
         CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null) =>
         UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token, input), cancellationToken);

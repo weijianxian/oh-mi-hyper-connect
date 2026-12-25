@@ -1,19 +1,28 @@
 // CAST 桌面帧参考 HyperClix 37d8b46 (MIT) hyperclix-proto/src/messages/mirror.rs。
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Threading.Channels;
 using Google.Protobuf;
 using Hyperclix.Proto.Mirror;
 using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
-internal sealed class XiaomiCastProtocol(IXiaomiMediaChannel channel)
+internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
+    Func<ChannelWriter<XiaomiNotifications.Packet>?>? notifications = null,
+    Func<ProtoHandshake?>? handshakeReply = null)
 {
     private const byte Mouse = 3;
     private const byte Input = 4;
     private const byte Screen = 5;
+    private const byte Notification = 10;
     private const byte Command = 12;
     private const int MaxPayload = 16 * 1024 * 1024;
     private ReadOnlyMemory<byte> _remaining;
+    private long _packetArrived;
+    private ChannelWriter<XiaomiNotifications.Packet>? _packetInbox;
+    internal volatile bool Standby;
 
     internal static byte[] Open() => Frame(Command, new ScreenCommandMsg { Command = 4 });
 
@@ -109,18 +118,47 @@ internal sealed class XiaomiCastProtocol(IXiaomiMediaChannel channel)
         return frame;
     }
 
+    private static int PayloadLength(ReadOnlySpan<byte> header)
+    {
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header[1..]);
+        if (length is < 0 or > MaxPayload)
+            throw new InvalidDataException("投屏控制帧长度无效。");
+        return length;
+    }
+
     internal async Task<ScreenUpdate> ReadDesktopAsync(CancellationToken token)
     {
         // 一个 SDK 数据包可含多个 CAST 帧。帧头和正文均可能跨包。
         var header = new byte[5];
         while (true)
         {
+            if (_remaining.IsEmpty) await FillAsync(token);
+            if (_remaining.Span[0] == Handshake && handshakeReply != null)
+            {
+                if (await ReadHandshakeAsync(header, token))
+                    await ReplyHandshakeAsync(token);
+                continue;
+            }
+            // 按帧首字节固定收件箱。跨包期间切换应用或关闭再开启不得把旧帧交给新订阅。
+            var notificationStarted = _packetArrived;
+            var inbox = _remaining.Span[0] == Notification ? _packetInbox : null;
+            bool standby = Standby;
             await ReadExactlyAsync(header.Length, header, token);
-            var length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
-            if (length is < 0 or > MaxPayload)
-                throw new InvalidDataException("投屏控制帧长度无效。");
+            var length = PayloadLength(header);
             if (length == 0) continue;
-            if (header[0] != Screen)
+            if (inbox != null && length <= XiaomiCastNotification.MaxPayload)
+            {
+                var data = new byte[length];
+                try { await ReadExactlyAsync(length, data, token); }
+                catch
+                {
+                    CryptographicOperations.ZeroMemory(data);
+                    throw;
+                }
+                new XiaomiNotifications.Packet(data, IsCast: true) { Arrived = notificationStarted }.WriteTo(inbox);
+                continue;
+            }
+            if (header[0] != Screen || standby)
             {
                 await ReadExactlyAsync(length, null, token);
                 continue;
@@ -133,17 +171,22 @@ internal sealed class XiaomiCastProtocol(IXiaomiMediaChannel channel)
         }
     }
 
+    private async Task FillAsync(CancellationToken token)
+    {
+        _remaining = await channel.ReceiveAsync(token);
+        if (_remaining.IsEmpty) throw new EndOfStreamException("投屏控制通道已关闭。");
+        // 桌面更新可能先让读取循环返回。余下的同包通知仍属于此刻的订阅。
+        _packetArrived = Stopwatch.GetTimestamp();
+        _packetInbox = notifications?.Invoke();
+    }
+
     private async Task ReadExactlyAsync(int length, byte[]? destination, CancellationToken token)
     {
         var offset = 0;
         while (offset < length)
         {
             token.ThrowIfCancellationRequested();
-            if (_remaining.IsEmpty)
-            {
-                _remaining = await channel.ReceiveAsync(token);
-                if (_remaining.IsEmpty) throw new EndOfStreamException("投屏控制通道已关闭。");
-            }
+            if (_remaining.IsEmpty) await FillAsync(token);
             var size = Math.Min(length - offset, _remaining.Length);
             if (destination != null) _remaining[..size].CopyTo(destination.AsMemory(offset));
             _remaining = _remaining[size..];

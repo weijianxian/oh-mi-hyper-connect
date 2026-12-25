@@ -4,17 +4,64 @@ using OhMyHyperConnect.Core.Transfers;
 namespace OhMyHyperConnect.Core.Devices;
 
 /// <summary>每张在线设备卡独占一个会话。剪贴板订阅和退订使用启动时的上下文。</summary>
-public sealed class DeviceSession(TransferDevice device, IDeviceTransport transport, ITextClipboard clipboard)
+public sealed partial class DeviceSession(TransferDevice device, IDeviceTransport transport, ITextClipboard clipboard,
+    Func<IPhoneNotificationSink>? openNotifications = null)
     : IAsyncDisposable
 {
     private readonly Lock _gate = new();
+    private readonly CancellationTokenSource _stopQueries = new();
+    private Task _appQueryFinished = Task.CompletedTask;
     private CancellationTokenSource? _clipboardStop;
     private Task<string?> _clipboardTask = Task.FromResult<string?>(null);
+    private CancellationTokenSource? _notificationStop;
+    private NotificationReceiver? _notificationReceiver;
+    private Task<string?> _notificationTask = Task.FromResult<string?>(null);
     private CancellationTokenSource? _screenStop;
     private const int InputCapacity = 64;
     private Channel<ScreenInput>? _screenInput;
     private Task<string?> _screenTask = Task.FromResult<string?>(null);
     private Task? _shutdown;
+
+    public Task<IReadOnlyList<RecentPhoneApp>> GetRecentAppsAsync(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (transport is not IRecentAppsTransport apps) throw new NotSupportedException();
+            return QueueQuery(apps.GetRecentAppsAsync, ref _appQueryFinished, cancellationToken);
+        }
+    }
+
+    // 同类请求等待前一次逻辑通道关闭。不同业务独立排队，只留完成信号，避免持有查询内容。
+    private Task<T> QueueQuery<T>(Func<TransferDevice, CancellationToken, Task<T>> query,
+        ref Task tail, CancellationToken cancellationToken)
+    {
+        var previous = tail;
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tail = finished.Task;
+        return RunAsync();
+
+        async Task<T> RunAsync()
+        {
+            try
+            {
+                using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopQueries.Token);
+                await previous.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                request.Token.ThrowIfCancellationRequested();
+                var results = await query(device, request.Token).ConfigureAwait(false);
+                request.Token.ThrowIfCancellationRequested();
+                return results;
+            }
+            finally { finished.TrySetResult(); }
+        }
+    }
+
+    private async Task StopQueriesAsync()
+    {
+        using (_stopQueries)
+            await Task.WhenAll(_stopQueries.CancelAsync(), _appQueryFinished).ConfigureAwait(false);
+    }
 
     public Task<string?> StartClipboardAsync(Action ready)
     {
@@ -79,6 +126,115 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
             if (subscribed) clipboard.TextCopied -= Copied;
             await stop.CancelAsync();
             changes.Writer.TryComplete();
+            await sync.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    public Task<string?> StartNotificationsAsync(IReadOnlyList<string> packages, Action<NotificationSubscription> changed)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            if (_notificationStop != null && !_notificationTask.IsCompleted) return _notificationTask;
+            ArgumentNullException.ThrowIfNull(changed);
+            var requested = NotificationApps.CopyValid(packages) ??
+                throw new ArgumentException("请选择有效应用。", nameof(packages));
+            _notificationStop?.Dispose();
+            _notificationStop = new CancellationTokenSource();
+            _notificationReceiver = new NotificationReceiver(requested, _notificationStop.Token);
+            return _notificationTask = SyncNotificationsAsync(requested, changed, _notificationReceiver,
+                _notificationStop, _notificationTask);
+        }
+    }
+
+    /// <summary>同步收紧本机接收范围，异步通知手机。返回 false 时需要按新选择启动订阅。</summary>
+    public bool UpdateNotificationPackages(IReadOnlyList<string> packages)
+    {
+        var requested = NotificationApps.CopyValid(packages) ??
+            throw new ArgumentException("请选择有效应用。", nameof(packages));
+        lock (_gate)
+            return !_notificationTask.IsCompleted && _notificationReceiver?.TrySelect(requested) == true;
+    }
+
+    public void StopNotifications()
+    {
+        lock (_gate)
+        {
+            if (_notificationStop == null) return;
+            _notificationReceiver = null;
+            _notificationTask = CancelAsync(_notificationStop, _notificationTask);
+            _notificationStop = null;
+        }
+    }
+
+    private async Task<string?> SyncNotificationsAsync(IReadOnlyList<string> packages,
+        Action<NotificationSubscription> changed, NotificationReceiver receiver, CancellationTokenSource stop, Task previous)
+    {
+        // 快速开关时等旧的退订和通知清理完成，避免旧请求撤销新订阅。
+        await previous.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.ForceYielding);
+        var token = stop.Token;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await RunNotificationAttemptAsync(packages, changed, receiver, token);
+                    return token.IsCancellationRequested ? null : "通知同步已断开，请重新开启。";
+                }
+                catch (NotificationUnavailableException error) when (!token.IsCancellationRequested)
+                {
+                    // 手机拒绝旧选择后的退订期间，用户可能已保存新选择。只重启尚未处理的新版本。
+                    if (receiver.NewSelectionAfter(error.FailedSelectionVersion) is not { } latest)
+                        return error.Message;
+                    lock (_gate)
+                    {
+                        if (token.IsCancellationRequested) return null;
+                        packages = latest;
+                        _notificationReceiver = receiver = new NotificationReceiver(latest, token);
+                    }
+                }
+            }
+            return null;
+        }
+        catch (Exception) when (token.IsCancellationRequested) { return null; }
+        catch (TransferDeviceUnavailableException error) { return error.Message; }
+        catch (Exception) { return "无法同步通知，请检查手机的互联互通设置和网络连接。"; }
+        finally { await stop.CancelAsync(); }
+    }
+
+    private async Task RunNotificationAttemptAsync(IReadOnlyList<string> packages,
+        Action<NotificationSubscription> changed, NotificationReceiver receiver, CancellationToken cancellationToken)
+    {
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = attempt.Token;
+        var sync = Task.Run(async () =>
+        {
+            IPhoneNotificationSink? sink = null;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                sink = openNotifications?.Invoke() ??
+                    throw new NotificationUnavailableException("当前环境无法显示 Windows 通知。");
+                await transport.SyncNotificationsAsync(device, packages, receiver.Confirm,
+                    notification => receiver.Receive(notification, sink), token, receiver.Selections);
+            }
+            finally
+            {
+                // 对端主动结束时先封闭回调，再等待本组通知异步清理。
+                receiver.Close();
+                if (sink != null) await sink.DisposeAsync();
+            }
+        });
+        try
+        {
+            await foreach (var update in receiver.Updates.ReadAllAsync(token))
+                if (!token.IsCancellationRequested && !sync.IsCompleted && receiver.IsCurrent(update)) changed(update);
+            await sync;
+        }
+        finally
+        {
+            await attempt.CancelAsync();
             await sync.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
@@ -184,11 +340,12 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
     {
         lock (_gate)
         {
-            // 离线和注销可能同时释放同一台设备，所有调用方都要等到两个功能退出。
+            // 离线和注销可能同时释放同一台设备，所有调用方都要等到各功能退出。
             if (_shutdown != null) return new ValueTask(_shutdown);
             StopClipboard();
+            StopNotifications();
             StopScreen();
-            _shutdown = Task.WhenAll(_clipboardTask, _screenTask);
+            _shutdown = Task.WhenAll(_clipboardTask, _notificationTask, _screenTask, StopQueriesAsync());
             return new ValueTask(_shutdown);
         }
     }

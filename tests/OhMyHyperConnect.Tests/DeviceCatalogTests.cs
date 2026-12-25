@@ -8,6 +8,105 @@ namespace OhMyHyperConnect.Tests;
 public sealed class DeviceCatalogTests
 {
     [TestMethod]
+    public void NotificationSelectionFollowsOnlyTheAuthenticatedStableIdAndSurvivesDisabling()
+    {
+        var first = new TransferDevice("address-1", "手机") { StableId = "phone-A" };
+        var second = new TransferDevice("address-2", "手机") { StableId = "phone-a" };
+        var catalog = new DeviceCatalog();
+        catalog.Update([first, second], first.StableId);
+        var original = catalog.Snapshot;
+        string[] apps = ["test.chat", "test.mail"];
+        catalog.SetNotifications(second.StableId, true, apps);
+        apps[0] = "test.changed";
+        catalog.SetClipboardEnabled(second.StableId, true);
+        var enabled = catalog.Snapshot;
+        var expected = new RememberedDevice(second.StableId, second.Name, true, true, ["test.chat", "test.mail"]);
+        Assert.AreEqual(expected, enabled.Devices[1]);
+        Assert.AreEqual(first.StableId, enabled.SelectedId);
+        Assert.IsFalse(original.Devices.Any(item => item.NotificationsEnabled));
+        Assert.AreEqual(new RememberedDevice(first.StableId, first.Name), catalog.Selected);
+        catalog.SetNotifications("unknown", true, ["test.chat"]);
+        catalog.SetNotifications(second.StableId, true, ["test.chat", "test.mail"]);
+        catalog.Update([first, second]);
+        Assert.AreSame(enabled, catalog.Snapshot);
+
+        catalog.Update([]);
+        var restored = new DeviceCatalog(catalog.Snapshot);
+        var renamed = second with { Id = "address-3", Name = "我的手机" };
+        restored.Update([renamed, first], second.StableId);
+        Assert.AreEqual(expected with { Name = renamed.Name }, restored.Selected);
+        restored.Update([first]);
+        restored.SetNotifications(second.StableId, false, []);
+        var disabled = expected with { Name = renamed.Name, NotificationsEnabled = false };
+        Assert.AreEqual(disabled, restored.Selected);
+        Assert.AreEqual(disabled, new DeviceCatalog(restored.Snapshot).Selected);
+        restored.Update([first, renamed]);
+        restored.SetNotifications(second.StableId, false, ["test.other"]);
+        Assert.AreEqual(disabled with { NotificationPackages = ["test.other"] }, restored.Selected);
+        Assert.AreEqual(expected, enabled.Devices[1]);
+    }
+
+    [TestMethod]
+    public void ConcurrentRenameAndPreferenceChangesMergeOnTheSameDevice()
+    {
+        var catalog = new DeviceCatalog();
+        catalog.Update([new("phone", "手机")]);
+        Parallel.Invoke(
+            () => catalog.SetNotifications("phone", true, ["test.chat"]),
+            () => catalog.SetClipboardEnabled("phone", true),
+            () => catalog.Update([new("phone", "重命名后")]));
+
+        var expected = new RememberedDevice("phone", "重命名后", true, true, ["test.chat"]);
+        Assert.AreEqual(expected, catalog.Selected);
+        Assert.AreEqual(expected, catalog.Choices.Single());
+        Assert.AreEqual(expected, catalog.Snapshot.Devices.Single());
+    }
+
+    [TestMethod]
+    public void InvalidOrOversizeAppSelectionsCannotEnableOrReplaceNotifications()
+    {
+        var catalog = new DeviceCatalog();
+        catalog.Update([new("phone", "手机")]);
+        var original = catalog.Snapshot;
+        var longest = "a." + new string('b', NotificationApps.MaximumLength - 2);
+        var apps = Enumerable.Range(0, NotificationApps.MaximumCount).Select(i => $"test.app_{i}").ToArray();
+        apps[0] = longest;
+        string[][] invalid =
+        [
+            [], [null!], [""], ["test"], ["test."], ["test..chat"], ["test.1chat"], ["test.chat "],
+            ["test.chat", "test.chat"], [longest + "x"], [.. apps, "test.extra"]
+        ];
+        foreach (var selection in invalid)
+            catalog.SetNotifications("phone", true, selection);
+        Assert.AreSame(original, catalog.Snapshot);
+        catalog.SetNotifications("phone", true, apps);
+        var enabled = catalog.Snapshot;
+        Assert.AreEqual(NotificationApps.MaximumCount, catalog.Selected?.NotificationPackages?.Count);
+        foreach (var selection in invalid)
+            catalog.SetNotifications("phone", true, selection);
+        Assert.AreSame(enabled, catalog.Snapshot);
+    }
+
+    [TestMethod]
+    public void FullCacheKeepsBothSyncPreferencesAndTheSelectedDevice()
+    {
+        var devices = Enumerable.Range(1, DeviceCacheSnapshot.MaxDevices + 2)
+            .Select(i => new TransferDevice($"id-{i}", $"手机 {i}")).ToArray();
+        var catalog = new DeviceCatalog();
+        catalog.Update(devices, devices[0].StableId);
+        catalog.SetClipboardEnabled(devices[^2].StableId, true);
+        catalog.SetNotifications(devices[^1].StableId, true, ["test.chat"]);
+        var saved = catalog.Snapshot;
+        catalog.Update(devices);
+        Assert.AreSame(saved, catalog.Snapshot);
+        Assert.AreEqual(devices.Length, catalog.Choices.Count);
+        Assert.AreEqual(DeviceCacheSnapshot.MaxDevices, saved.Devices.Count);
+        Assert.AreEqual(devices[0].StableId, saved.SelectedId);
+        Assert.AreEqual(devices[^2].StableId, saved.Devices.Single(item => item.ClipboardEnabled).StableId);
+        Assert.AreEqual(devices[^1].StableId, saved.Devices.Single(item => item.NotificationsEnabled).StableId);
+    }
+
+    [TestMethod]
     public void ClipboardPreferenceFollowsStableIdAcrossDisconnectRenameAndAddressChange()
     {
         var first = new TransferDevice("address-1", "手机") { StableId = "phone-A" };

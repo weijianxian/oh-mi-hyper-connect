@@ -12,15 +12,16 @@ internal sealed class DevicesPage
     internal Button SignInButton { get; }
 
     internal DevicesPage(MainViewModel model, TransferHistory history, RoutedEventHandler signIn,
-        RoutedEventHandler chooseFiles, Action<DeviceViewModel, DragEventArgs> drop)
+        RoutedEventHandler chooseFiles, Action<DeviceViewModel, DragEventArgs> drop, Action? showTestNotification)
     {
         Title = DevicePicker.Title(model);
         Title.Visibility = Visibility.Collapsed;
         SignInButton = AccountView.SignIn(signIn);
         var current = ItemList.Cards<DeviceViewModel>(0, model, nameof(model.CurrentDevice),
             () => model.CurrentDevice is { } device ? [device] : [],
-            card => DeviceCard.Create(model, card, chooseFiles));
-        var cached = DeviceCard.Create(model, null, chooseFiles).VisibleWhen(model, nameof(model.ShowCachedDevice));
+            card => DeviceCard.Create(model, card, chooseFiles, showTestNotification));
+        var cached = DeviceCard.Create(model, null, chooseFiles, showTestNotification)
+            .VisibleWhen(model, nameof(model.ShowCachedDevice));
         var selected = Stack(12, DevicePicker.ConnectionStatus(model), new Grid { Children = { cached, current } });
         var device = new Grid
         {

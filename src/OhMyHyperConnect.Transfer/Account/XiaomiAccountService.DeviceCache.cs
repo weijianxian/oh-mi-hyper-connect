@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 using System.Security.Cryptography;
 using System.Text.Json;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.Transfer;
@@ -24,6 +25,13 @@ public sealed partial class XiaomiAccountService
                     string.IsNullOrWhiteSpace(device.Name) || device.Name.Any(char.IsControl) ||
                     !ids.Add(device.StableId))
                     return false;
+
+                // 旧缓存缺少两个通知字段。关闭后仍可保留选择，开启时必须有有效的应用列表。
+                if (device.NotificationPackages is { } packages)
+                {
+                    if (!NotificationApps.IsValid(packages)) return false;
+                }
+                else if (device.NotificationsEnabled) return false;
             }
             return SelectedId is null || ids.Contains(SelectedId);
         }
@@ -72,6 +80,7 @@ public sealed partial class XiaomiAccountService
         }
 
         var cache = new DeviceCacheFile(userId, snapshot.Devices.ToArray(), snapshot.SelectedId);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!cache.IsValid())
             throw new ArgumentException("设备缓存中的设备列表或选中项无效。", nameof(snapshot));
 

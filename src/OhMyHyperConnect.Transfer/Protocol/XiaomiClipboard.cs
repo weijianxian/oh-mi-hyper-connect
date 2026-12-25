@@ -12,9 +12,9 @@ namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal interface IXiaomiClipboardLink
 {
-    // 完整的 MessageCenterNetworkingFrame，模块号 1 由主连接处理。
+    // 主连接只将已完整解帧的剪贴板通告交给此订阅。
     Task SendTopicAsync(byte[] frame, CancellationToken cancellationToken);
-    Task<byte[]> ReceiveTopicAsync(CancellationToken cancellationToken);
+    Task<IReadOnlyList<Advertisement>> ReceiveTopicAsync(CancellationToken cancellationToken);
     Task<IXiaomiMediaChannel> OpenClipboardAsync(CancellationToken cancellationToken);
     Task<IXiaomiMediaChannel> AcceptClipboardAsync(CancellationToken cancellationToken);
 }
@@ -102,7 +102,7 @@ internal static class XiaomiClipboard
                 else if (ready == topic)
                 {
                     pending.Remove(topic);
-                    foreach (var ad in DecodeTopics(await topic))
+                    foreach (var ad in await topic)
                     {
                         if (!cache.Remember(ad)) continue;
                         await FinishFetchAsync(superseded: true);

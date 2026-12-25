@@ -1,8 +1,23 @@
 // HyperClix 37d8b46 (MIT), copyright (c) 2026 linglitel.
-// 仅保留桌面投屏及输入所需的字段，原始定义见 hyperclix-proto/proto/mirror.proto。
+// 桌面投屏及输入的原始定义见 hyperclix-proto/proto/mirror.proto。
 syntax = "proto2";
 
 package hyperclix.proto.mirror;
+
+// CAST 1，duo.screen.ProtoHandshake。只声明本机实现的输入和控制协议。
+// 名称和标识在对端是 string，使用相同线格式的 bytes 严格检查 UTF-8。
+message ProtoHandshake {
+  optional uint32 mouse_version = 1;
+  optional uint32 keyboard_version = 2;
+  optional uint32 control_version = 3;
+  optional bytes os = 4;
+  optional uint32 file_server_port = 5;
+  optional uint32 app_version = 6;
+  optional bytes device_name = 7;
+  optional int32 manufacturer = 8; // OTHER = 1
+  optional bytes device_id = 9;
+  optional uint32 feature_version = 12;
+}
 
 message ScreenUpdate {
   optional uint64 session_id = 1;
@@ -47,4 +62,19 @@ message InputMsg {
   optional KeyData key = 3;
   optional string text = 4;
   optional uint32 kind = 5;
+}
+
+// com.xiaomi.mirror 18.06.01-26.11.24，CAST type 10。只读取通知标识与展示文字。
+// 安卓端这些字段为 string，正文保留线格式相同的 bytes，供接收端严格校验 UTF-8。
+message ProtoNotification {
+  message Message {
+    optional bytes text = 1;
+  }
+
+  optional string id = 1; // <packageName>~<notificationId>
+  optional bytes title = 6;
+  optional bytes text = 7;
+  optional bytes big_text = 10;
+  repeated bytes lines = 11;
+  repeated Message messages = 12;
 }

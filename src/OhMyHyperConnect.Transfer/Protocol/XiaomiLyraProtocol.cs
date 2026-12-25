@@ -23,6 +23,8 @@ internal static class XiaomiLyraProtocol
     internal const string PhoneClipboardService = "com.milink.service:universalClipboard";
     internal const string PcClipboardService = "pcmanager:universalClipboard";
     internal const string CastService = "com.xiaomi.mirror:cast";
+    internal const uint CastTrust = 0x30;
+    internal const string RecentAppsService = "com.xiaomi.mirror:RecentApps";
     internal const string SharedChannelService = "com.milink.service:shared_channel";
     internal const uint SharedChannelTrust = 0x30;
     internal const uint MishareTrust = 48;
@@ -317,8 +319,35 @@ internal static class XiaomiLyraProtocol
             device.ServiceVersion = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             // CAST 能力版本 1，支持 WLAN 和手机端的投屏授权提示。
             device.Services.Add(DeviceService("com.xiaomi.mirror", "cast", [1, 0, 0x40, 0x10]));
+            if (account.DeviceType == PcDeviceType)
+                device.Services.Add(DeviceService("com.xiaomi.mirror", "RecentApps", [1]));
             device.Services.Add(DeviceService("pcmanager", "universalClipboard", [1]));
         }
+        return device;
+    }
+
+    internal static NetworkDevice WithNotifications(NetworkDevice current, bool enable)
+    {
+        if (current.DeviceType != PcDeviceType) throw new InvalidOperationException("通知需要 PC 主连接。");
+        var device = current.Clone();
+        for (int index = device.Services.Count - 1; index >= 0; index--)
+        {
+            var service = device.Services[index];
+            if ((service.App, service.Name) is ("com.milink.service", "NotificationTrans" or "notifi_trans")
+                or ("pcmanager", "NotificationTrans") or (XiaomiAssistantProtocol.Package, XiaomiMessageCenter.Assistant))
+                device.Services.RemoveAt(index);
+        }
+        if (enable)
+        {
+            byte[] data = [0x35, 1, 1, 3];
+            device.Services.Add(DeviceService("com.milink.service", "NotificationTrans", data));
+            device.Services.Add(DeviceService("com.milink.service", XiaomiMessageCenter.Notifications, data));
+            device.Services.Add(DeviceService("pcmanager", "NotificationTrans", data));
+            var localId = XiaomiAssistantProtocol.LocalId(current.FullId.ToStringUtf8());
+            device.Services.Add(DeviceService(XiaomiAssistantProtocol.Package, XiaomiMessageCenter.Assistant,
+                XiaomiAssistantProtocol.ServiceData(localId)));
+        }
+        device.ServiceVersion = Math.Max(current.ServiceVersion + 1, (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         return device;
     }
 

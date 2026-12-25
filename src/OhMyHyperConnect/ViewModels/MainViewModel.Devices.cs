@@ -5,8 +5,11 @@ namespace OhMyHyperConnect.ViewModels;
 
 public sealed partial class MainViewModel
 {
+    private const string NotificationSaveError = "通知设置保存失败，重启后可能恢复之前的设置。请刷新设备重试。";
+    private sealed record PendingDeviceSave(DeviceCacheSnapshot Snapshot, bool NotificationsChanged);
+
     private DeviceCatalog _catalog = new();
-    private Task<DeviceCacheSnapshot?> _cacheWrite = Task.FromResult<DeviceCacheSnapshot?>(null);
+    private Task<PendingDeviceSave?> _cacheWrite = Task.FromResult<PendingDeviceSave?>(null);
 
     internal IReadOnlyList<RememberedDevice> DeviceChoices => _catalog.Choices;
     internal string? CurrentDeviceId => _catalog.Selected?.StableId;
@@ -20,6 +23,7 @@ public sealed partial class MainViewModel
     public bool HasDeviceTitle => _catalog.Selected != null;
     public bool HasNoDeviceTitle => !HasDeviceTitle;
     public bool RememberedClipboardEnabled => _catalog.Selected?.ClipboardEnabled == true;
+    public bool RememberedNotificationsEnabled => _catalog.Selected?.NotificationsEnabled == true;
     public bool IsDeviceConnected => CurrentDevice is not null;
     public bool ShowCachedDevice => HasDeviceTitle && !IsDeviceConnected;
     public bool IsDeviceConnecting => ShowCachedDevice && IsDiscovering;
@@ -49,7 +53,23 @@ public sealed partial class MainViewModel
         _catalog.SetClipboardEnabled(stableId, enabled);
         if (previous == _catalog.Snapshot) return;
         OnPropertyChanged(nameof(RememberedClipboardEnabled));
-        _cacheWrite = SaveDevicesAsync(_cacheWrite, _catalog.Snapshot);
+        _ = QueueDeviceSaveAsync(_catalog.Snapshot);
+    }
+
+    internal void DisableCachedNotifications(string stableId)
+    {
+        if (!IsSignedIn || !ShowCachedDevice || _catalog.Selected is not { NotificationsEnabled: true } selected ||
+            selected.StableId != stableId) return;
+        RememberNotifications(stableId, false, selected.NotificationPackages ?? []);
+    }
+
+    private void RememberNotifications(string stableId, bool enabled, IReadOnlyList<string> packages)
+    {
+        var previous = _catalog.Snapshot;
+        _catalog.SetNotifications(stableId, enabled, packages);
+        if (previous == _catalog.Snapshot) return;
+        OnPropertyChanged(nameof(RememberedNotificationsEnabled));
+        _ = QueueDeviceSaveAsync(_catalog.Snapshot, notificationsChanged: true);
     }
 
     private void UpdateDeviceSelection(string? selectedId = null)
@@ -61,6 +81,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(HasDeviceTitle));
         OnPropertyChanged(nameof(HasNoDeviceTitle));
         OnPropertyChanged(nameof(RememberedClipboardEnabled));
+        OnPropertyChanged(nameof(RememberedNotificationsEnabled));
         OnPropertyChanged(nameof(CurrentDevice));
         OnPropertyChanged(nameof(DeviceTransfers));
         OnPropertyChanged(nameof(ShowCachedDevice));
@@ -69,7 +90,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(IsDeviceOffline));
         OnPropertyChanged(nameof(DeviceConnectionStatus));
         if (previous != _catalog.Snapshot)
-            _cacheWrite = SaveDevicesAsync(_cacheWrite, _catalog.Snapshot);
+            _ = QueueDeviceSaveAsync(_catalog.Snapshot);
     }
 
     private async Task<DeviceCacheSnapshot?> LoadDevicesAsync(CancellationToken token)
@@ -85,12 +106,23 @@ public sealed partial class MainViewModel
         }
     }
 
-    private async Task<DeviceCacheSnapshot?> SaveDevicesAsync(
-        Task<DeviceCacheSnapshot?> previous, DeviceCacheSnapshot? next = null)
+    private async Task QueueDeviceSaveAsync(DeviceCacheSnapshot? next = null, bool notificationsChanged = false)
+    {
+        var write = SaveDevicesAsync(_cacheWrite, next, notificationsChanged);
+        _cacheWrite = write;
+        var pending = await write;
+        // 只让当前会话队尾的结果更新提示，避免较早的失败覆盖后续保存结果。
+        if (_session is null || _cacheWrite != write) return;
+        if (pending?.NotificationsChanged == true) Error = NotificationSaveError;
+        else if (Error == NotificationSaveError) Error = null;
+    }
+
+    private async Task<PendingDeviceSave?> SaveDevicesAsync(
+        Task<PendingDeviceSave?> previous, DeviceCacheSnapshot? next = null, bool notificationsChanged = false)
     {
         // 按选择顺序写入。文件暂时被占用时只保留最新快照，刷新或关闭时补写。
         var failed = await previous.ConfigureAwait(false);
-        var snapshot = next ?? failed;
+        var snapshot = next ?? failed?.Snapshot;
         if (snapshot is null) return null;
         try
         {
@@ -100,7 +132,8 @@ public sealed partial class MainViewModel
         catch (Exception)
         {
             System.Diagnostics.Trace.TraceWarning("未能保存本机设备缓存。");
-            return snapshot;
+            // 后续整份快照也包含尚未写入的通知偏好，任一次保存成功即可清除标记。
+            return new PendingDeviceSave(snapshot, notificationsChanged || failed?.NotificationsChanged == true);
         }
     }
 }

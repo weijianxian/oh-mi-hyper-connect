@@ -60,6 +60,7 @@ internal sealed partial class XiaomiLyraClient
         }
         catch
         {
+            incoming.QuickPort = null;
             await TryCloseLogicalAsync(incoming);
             throw;
         }
@@ -68,9 +69,12 @@ internal sealed partial class XiaomiLyraClient
     async Task AuthenticateIncomingAsync(
         XiaomiLogical incoming, LogicalSync sync, CancellationToken cancellationToken)
     {
+        var notificationRpc = XiaomiNotificationRpc.IsService(incoming.Service);
+        var trust = incoming.Service == XiaomiLyraProtocol.CastService || notificationRpc
+            ? incoming.Trust : XiaomiLyraProtocol.PairTrust;
         await _primary.SendAsync(
             XiaomiLyraProtocol.EncodeServiceSyncReply(
-                incoming.Local, incoming.Remote, incoming.Full, sync.Service, _account.Uid),
+                incoming.Local, incoming.Remote, incoming.Full, sync.Service, _account.Uid, trust),
             cancellationToken);
 
         // QuickConnect 可能内嵌首个认证帧。只有经认证保护的请求才可开启媒体通道。
@@ -92,10 +96,23 @@ internal sealed partial class XiaomiLyraClient
                     incoming.Phase = 3;
                     return;
                 }
-                if ((packet[0] >> 3) != 2) continue;
+                if ((packet[0] >> 3) != 2)
+                {
+                    // 通知服务已接受，独立 SDK 请求与内嵌 QuickPeerPort 共用一个位置，仍须等 ACK。
+                    if (notificationRpc && incoming.Phase == 2 && incoming.QuickPort is null &&
+                        ReadEncryptedPortRequest(incoming, packet) is { } pending)
+                    {
+                        ValidateIncomingPort(incoming, pending);
+                        incoming.QuickPort = pending;
+                    }
+                    continue;
+                }
                 var decoded = XiaomiLyraProtocol.DecodeLogical(packet);
                 // 旧握手可以省略目标槽位。认证完成后，明文 Close 必须同时匹配双方槽位。
                 if (!decoded.Encrypted && !incoming.MatchesRoute(decoded, allowZeroSlots: incoming.Auth?.Complete != true))
+                    continue;
+                if (notificationRpc && incoming.Phase == 2 &&
+                    (decoded.Local != incoming.Remote || decoded.Remote != incoming.Local))
                     continue;
                 var clear = decoded.Encrypted
                     ? incoming.Auth?.Decrypt(decoded.Body.Span)
@@ -151,7 +168,7 @@ internal sealed partial class XiaomiLyraClient
                         var embedded = LogicalInner.Parser.ParseFrom(privateData);
                         if (embedded.Kind == 1 && embedded.ServiceRequest is { } request)
                             await AcceptIncomingServiceAsync(
-                                incoming, request, cancellationToken);
+                                incoming, request, embedded.HasUpgrade, cancellationToken);
                     }
                 }
             }
@@ -159,17 +176,24 @@ internal sealed partial class XiaomiLyraClient
                 incoming.Auth?.Complete == true)
             {
                 incoming.Remote = peerSlot;
-                await AcceptIncomingServiceAsync(incoming, serviceRequest, cancellationToken);
+                await AcceptIncomingServiceAsync(incoming, serviceRequest, body.HasUpgrade, cancellationToken);
             }
             else if (body.Kind is 2 or 3 && incoming.Phase == 2)
             {
                 if (body.Ack?.StatusCode > 0 || body.ServiceResponse?.Status > 0)
                     throw new IOException("设备拒绝建立通道。");
+                // 协议中的控制消息互斥，成功 ACK 可省略 Ack 子消息，仅保留 Kind=3。
+                if (notificationRpc && body is not
+                    {
+                        Kind: 3, HasUpgrade: false, ServiceRequest: null, ServiceResponse: null,
+                        Close: null, Sync: null, Auth: null
+                    })
+                    throw new InvalidDataException("通知通道的服务确认无效。");
                 incoming.Remote = peerSlot;
                 incoming.Phase = 3;
                 return;
             }
-            if (incoming.QuickPort != null)
+            if (!notificationRpc && incoming.QuickPort != null)
             {
                 incoming.Phase = 3;
                 return;
@@ -179,14 +203,21 @@ internal sealed partial class XiaomiLyraClient
     }
 
     async Task AcceptIncomingServiceAsync(
-        XiaomiLogical logical, ServiceRequest request,
+        XiaomiLogical logical, ServiceRequest request, bool upgrade,
         CancellationToken cancellationToken)
     {
         if (!string.Equals(request.Service, logical.Service, StringComparison.Ordinal))
             throw new InvalidDataException("Xiaomi logical service changed mid-handshake");
+        if (logical.Service == XiaomiLyraProtocol.CastService && request.Trust != logical.Trust)
+            throw new InvalidDataException("投屏请求的信任等级与协商结果不匹配。");
+        var notificationRpc = XiaomiNotificationRpc.IsService(logical.Service);
+        if (notificationRpc)
+            AuthorizeNotificationRpc(logical, request, upgrade);
         if (!request.UserData.IsEmpty && UserInfo.Parser.ParseFrom(request.UserData).QuickPeerPort is { Length: > 0 } port)
         {
-            logical.QuickPort = PeerPortRequest.Parser.ParseFrom(port);
+            var quickPort = PeerPortRequest.Parser.ParseFrom(port);
+            if (notificationRpc) ValidateIncomingPort(logical, quickPort);
+            logical.QuickPort = quickPort;
         }
         var userData = XiaomiLyraProtocol.EncodeUserInfo(
             XiaomiLyraProtocol.WindowsSdkPlatform, "");
@@ -213,9 +244,31 @@ internal sealed partial class XiaomiLyraClient
             frame.Slot != logical.Local || logical.Auth is not { Complete: true } auth)
             return null;
         var clear = auth.Decrypt(frame.Payload);
-        if (clear.Length < 16 || clear[2] != 2) return null;
-        try { return ParseChannelControl(clear).Body as PeerPortRequest; }
+        try
+        {
+            if (clear.Length < 16 || clear[2] != 2) return null;
+            if (XiaomiNotificationRpc.IsService(logical.Service) &&
+                (clear[0] != 16 || clear[3] != 16 || BinaryPrimitives.ReadUInt16BigEndian(clear.AsSpan(4)) != clear.Length))
+                throw new InvalidDataException("通知通道的端口请求头无效。");
+            return ParseChannelControl(clear).Body as PeerPortRequest;
+        }
         catch (InvalidProtocolBufferException) { return null; }
+        finally { CryptographicOperations.ZeroMemory(clear); }
+    }
+
+    private void ValidateIncomingPort(XiaomiLogical logical, PeerPortRequest request)
+    {
+        var notificationRpc = XiaomiNotificationRpc.IsService(logical.Service);
+        if (request.Key.Length != 32 || (request.HasFull && request.Full != 0 && request.Full != logical.Full) ||
+            notificationRpc && request.Id is 0 or > uint.MaxValue)
+            throw new InvalidDataException("收到无效的设备媒体通道请求。");
+
+        if (!notificationRpc) return;
+        lock (_channelsGate)
+        {
+            if (_notificationRpc is not { } session || !IsCurrentNotificationRpc(session, logical))
+                throw new InvalidDataException("通知通道的设备或授权已失效。");
+        }
     }
 
     async Task<XiaomiMediaServer> AcceptIncomingMediaAsync(
@@ -226,12 +279,13 @@ internal sealed partial class XiaomiLyraClient
         if (sdkId == 0) sdkId = 1;
 
         var request = logical.QuickPort;
+        logical.QuickPort = null;
         while (request is null)
             request = ReadEncryptedPortRequest(logical, await logical.ReadAsync(cancellationToken));
-        if (request.Key.Length != 32 || (request.HasFull && request.Full != 0 && request.Full != logical.Full))
-            throw new InvalidDataException("收到无效的设备媒体通道请求。");
-
-        var media = XiaomiMediaServer.Bind(_localIp, _endpoint.Address, sdkId, request.Key.ToByteArray());
+        ValidateIncomingPort(logical, request);
+        cancellationToken.ThrowIfCancellationRequested();
+        var notificationRpc = XiaomiNotificationRpc.IsService(logical.Service);
+        var media = XiaomiMediaServer.Bind(_localIp, _endpoint.Address, sdkId, request.Key.ToByteArray(), notificationRpc);
         try
         {
             var reply = BuildChannelControl(3, new PeerPortResponse

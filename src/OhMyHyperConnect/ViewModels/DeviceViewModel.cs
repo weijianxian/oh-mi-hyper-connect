@@ -8,10 +8,12 @@ internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
 
 [WinRT.GeneratedBindableCustomProperty([
     nameof(DeviceName), nameof(ClipboardEnabled), nameof(ClipboardStatus), nameof(CanToggleClipboard),
+    nameof(NotificationsEnabled), nameof(NotificationStatus), nameof(CanToggleNotifications),
     nameof(ScreenStatus), nameof(ScreenAction), nameof(CanToggleScreen), nameof(IsScreenConnecting)
 ], [])]
 public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session,
-    FileSendViewModel sender, Action<string, bool> rememberClipboard)
+    FileSendViewModel sender, Action<string, bool> rememberClipboard,
+    Action<string, bool, IReadOnlyList<string>> rememberNotifications)
     : ObservableObject, IAsyncDisposable
 {
     private const string ClipboardDescription = "在两台设备间同步新复制的文本";
@@ -27,6 +29,9 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
 
     public string DeviceName => Device.Name;
     internal FileSendViewModel Sender { get; } = sender;
+
+    internal Task<IReadOnlyList<RecentPhoneApp>> GetRecentAppsAsync(CancellationToken token) =>
+        session.GetRecentAppsAsync(token);
 
     [ObservableProperty]
     public partial string ClipboardStatus { get; private set; } = ClipboardDescription;
@@ -137,9 +142,10 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     {
         _disposed = true;
         CanToggleClipboard = false;
+        OnPropertyChanged(nameof(CanToggleNotifications));
         OnPropertyChanged(nameof(CanToggleScreen));
         StopScreen();
         await session.DisposeAsync();
-        await Task.WhenAll(_clipboardWork, _screenWork);
+        await Task.WhenAll(_clipboardWork, _notificationWork, _screenWork);
     }
 }

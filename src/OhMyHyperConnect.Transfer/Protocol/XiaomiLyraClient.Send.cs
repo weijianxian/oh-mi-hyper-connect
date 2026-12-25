@@ -187,9 +187,9 @@ internal sealed partial class XiaomiLyraClient
         if (kind == 4 && body.Length >= 2)
             return new XiaomiDataPacket(4, new XiaomiDataFrame(
                 body[0], true, body.AsSpan(1).ToArray()));
-        if (kind == 5 && body.Length >= 3)
+        if (kind == 5 && body.Length >= 3 && body[0] != 0 && body[1] is 0 or 1)
             return new XiaomiDataPacket(5, new XiaomiDataFrame(
-                body[0], (body[1] & 1) != 0, body.AsSpan(2).ToArray()));
+                body[0], body[1] == 1, body.AsSpan(2).ToArray()));
         return null;
     }
 }

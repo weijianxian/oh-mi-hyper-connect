@@ -15,6 +15,7 @@ internal sealed class SettingsPage
     internal ToggleSwitch CloseToTray { get; } = new() { MinWidth = 0, OnContent = "", OffContent = "" };
     internal ToggleSwitch StartAtLogin { get; } = ShortcutToggle();
     internal ToggleSwitch SendTo { get; } = ShortcutToggle();
+    internal StackPanel SystemSettings { get; }
 
     internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder,
         RoutedEventHandler changeFolder)
@@ -61,13 +62,14 @@ internal sealed class SettingsPage
             },
             Setting("Oh My Hyper Connect", Detail($"版本 {typeof(App).Assembly.GetName().Version?.ToString(3)}"))));
 
+        SystemSettings = Stack(4,
+            ToggleSetting("\uE950", "关闭主窗口后在托盘运行", CloseToTray),
+            ToggleSetting("\uE768", "登录 Windows 时启动", StartAtLogin),
+            ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo));
         View = Page(Stack(24,
             Stack(8, Heading("账号和设备"), Stack(4, identity, computer)),
             Stack(8, Heading("文件互传"), Stack(4, folder, autoReceive)),
-            Stack(8, Heading("系统"), Stack(4,
-                ToggleSetting("\uE950", "关闭主窗口后在托盘运行", CloseToTray),
-                ToggleSetting("\uE768", "登录 Windows 时启动", StartAtLogin),
-                ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo))),
+            Stack(8, Heading("系统"), SystemSettings),
             Stack(8, Heading("关于"), about)));
     }
 

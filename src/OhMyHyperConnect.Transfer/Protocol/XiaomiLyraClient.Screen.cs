@@ -12,12 +12,11 @@ internal sealed partial class XiaomiLyraClient
         var opened = false;
         try
         {
-            await using var channel = await OpenCastChannelAsync(token);
+            await using var session = await OpenCastSessionAsync(token);
             opened = true;
-            var session = new XiaomiCastSession(channel, input);
             // 投屏控制仅能指定端口。RTSP、RTP 和 RTCP 都绑定本次认证连接的两端地址。
             await session.RunAsync((port, stop) =>
-                WfdReceiver.RunAsync(_localIp, _endpoint.Address, port, display, stop), token);
+                WfdReceiver.RunAsync(_localIp, _endpoint.Address, port, display, stop), token, input);
         }
         catch (Exception error) when (error is OperationCanceledException or TimeoutException
             or IOException or InvalidDataException or SocketException)

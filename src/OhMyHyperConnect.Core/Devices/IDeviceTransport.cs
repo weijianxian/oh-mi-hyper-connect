@@ -9,6 +9,11 @@ public interface IDeviceTransport
     Task SyncClipboardAsync(TransferDevice device, IAsyncEnumerable<string> outgoing,
         Func<string, CancellationToken, Task> received, Action ready, CancellationToken cancellationToken);
 
+    /// <summary>按顺序读取完整的应用选择，每次变更递增 SelectionVersion。先确认再交付，展示成功由核心判断。</summary>
+    Task SyncNotificationsAsync(TransferDevice device, IReadOnlyList<string> packages,
+        Action<NotificationSubscription> subscribed, Action<PhoneNotification> received, CancellationToken cancellationToken,
+        ChannelReader<IReadOnlyList<string>>? selections = null);
+
     /// <summary>接收手机桌面，并在本次会话内发送输入。MPEG-TS 数据只在回调期间有效。</summary>
     Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
         CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null);

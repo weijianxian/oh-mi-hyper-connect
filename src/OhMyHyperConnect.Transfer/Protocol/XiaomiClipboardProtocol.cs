@@ -2,7 +2,6 @@
 // features/clipboard/{mod,mime,fetch}。仅处理纯文本，省略文件、HTML 和历史记录。
 using System.Text;
 using Google.Protobuf;
-using Hyperclix.Proto.Lyra;
 using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
@@ -48,65 +47,23 @@ internal static class XiaomiClipboardProtocol
         raw[2] = (byte)(0x20 | (sequence & 15));
         raw[3] = (byte)((sequence << 1) | (text.Length >= AdvancedBytes ? 1 : 0));
         raw[4] = TextMime;
-        if (size < 127)
-        {
-            raw[5] = (byte)size;
-        }
-        else
-        {
-            raw[5] = (byte)(0x80 | (size & 0x7f));
-            raw[6] = (byte)(size >> 7);
-        }
+        XiaomiMessageCenter.WriteLength(raw.AsSpan(5), size);
         if (size > 0) text.Span.CopyTo(raw.AsSpan(raw.Length - size));
-        return new MessageCenterNetworkingFrame
-        {
-            Kind = 4,
-            Body = new MessageCenterBody { Raw = ByteString.CopyFrom(raw) },
-        }.ToByteArray();
+        return XiaomiMessageCenter.Wrap(raw);
     }
 
-    internal static IReadOnlyList<Advertisement> DecodeTopics(byte[] data)
+    internal static IReadOnlyList<Advertisement> DecodeTopics(byte[] data) =>
+        DecodeAdvertisements(XiaomiMessageCenter.Decode(data, "", ""));
+
+    internal static IReadOnlyList<Advertisement> DecodeAdvertisements(IReadOnlyList<XiaomiMessageCenter.Topic> records)
     {
-        if (data.Length > ushort.MaxValue) return [];
-        MessageCenterNetworkingFrame frame;
-        try { frame = MessageCenterNetworkingFrame.Parser.ParseFrom(data); }
-        catch (InvalidProtocolBufferException) { return []; }
-        if (frame.Kind != 4 || frame.Body is null) return [];
-        var raw = frame.Body.Raw.Span;
-        if (raw.IsEmpty || raw[0] != 0) return [];
-
         var topics = new List<Advertisement>();
-        var dynamicClipboard = false;
-        var offset = 1;
-        while (offset < raw.Length)
+        foreach (var record in records)
         {
-            if (raw.Length - offset < 2) return [];
-            var id = raw[offset++];
-            var baseSize = raw[offset++] >> 4;
-            if (raw.Length - offset <= baseSize) return [];
-            var metadata = raw.Slice(offset, baseSize);
-            offset += baseSize;
-            int size = raw[offset++];
-            if ((size & 0x80) != 0)
-            {
-                if (offset == raw.Length || raw[offset] >= 128) return [];
-                size = (size & 0x7f) | (raw[offset++] << 7);
-            }
-            if (raw.Length - offset < size) return [];
-            var extended = raw.Slice(offset, size);
-            offset += size;
-
-            if (id == 255)
-            {
-                var name = "topic.name:universalClipboard"u8;
-                dynamicClipboard = extended.Length >= 3 + name.Length &&
-                    extended[0] == 0 && extended[1] == ClipboardTopic && extended[2] == name.Length &&
-                    extended[3..].StartsWith(name);
-                continue;
-            }
-            if (id != ClipboardTopic && !(id == 254 && dynamicClipboard)) continue;
+            if (record.Name != XiaomiMessageCenter.Clipboard) continue;
+            var metadata = record.Metadata.Span;
             if (metadata.Length is < 2 or > 8) continue;
-
+            var extended = record.Data.Span;
             var sequence = (byte)(metadata[0] >> 1);
             var advanced = (metadata[0] & 1) != 0;
             var mimes = metadata[1..];
