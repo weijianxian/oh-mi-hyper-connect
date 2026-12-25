@@ -5,7 +5,7 @@ using OhMyHyperConnect.Core.Cloud;
 
 namespace OhMyHyperConnect.Cloud;
 
-public sealed partial class XiaomiCloudDrive : ICloudDrive
+public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
 {
     private readonly HttpClient _client;
     private readonly XiaomiDriveSessionStore _store;
@@ -89,6 +89,19 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive
         candidate.Validate();
         // micloud 的账号级状态不能判断某一份云盘内容是否可读。用当前账号的只读根目录确认授权。
         var root = await CloudDataAsync(ChildrenPath("0", 1, 1), candidate, token).ConfigureAwait(false);
+        ValidateRoot(root);
+    }
+
+    public Task CheckRootAsync(CancellationToken cancellationToken) =>
+        ExecuteAsync(async token =>
+        {
+            var root = await ReadAsync(ChildrenPath("0", 1, 1), token, isItem: false).ConfigureAwait(false);
+            ValidateRoot(root);
+            return true;
+        }, cancellationToken);
+
+    private static void ValidateRoot(JsonElement root)
+    {
         var rows = Records(root, isRoot: true);
         if (rows.EnumerateArray().Any(row => row.ValueKind != JsonValueKind.Object))
             throw InvalidResponse();
@@ -103,7 +116,9 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive
             var renewed = await ExchangeAsync(expired, token).ConfigureAwait(false);
             await CommitAsync(renewed, token).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is CloudLoginRequiredException or CloudEncryptionException { IsUnconfirmed: false })
+        // 恢复时清理不可用的缓存。已登录时保留原授权供重新检查，续期候选仍须通过根目录验证。
+        catch (Exception error) when (error is CloudLoginRequiredException ||
+            _session == null && error is CloudEncryptionException { IsRoot: true, IsUnconfirmed: false })
         {
             _session = null;
             _store.Delete();

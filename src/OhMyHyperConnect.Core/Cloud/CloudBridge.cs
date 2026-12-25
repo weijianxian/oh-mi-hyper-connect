@@ -41,14 +41,39 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
     public event Action? AuthorizationExpired;
     public event Action? ItemAccessChanged;
 
+    // 单项拒绝可能让 Status 返回副本。复核根目录时须以原始快照的引用判断请求是否过期。
+    internal CloudBridgeStatus CatalogSnapshot
+    {
+        get { lock (_gate) return _catalog; }
+    }
+
+    /// <summary>随本次云服务授权创建，浏览内容无需连接本地同步目录。</summary>
+    public CloudLibrary? Library
+    {
+        get { lock (_gate) return _session?.Library; }
+    }
+
     private void ReportAccess(CloudBridgeStatus catalog, string id, bool denied)
     {
         lock (_gate)
         {
+            // 在途下载返回时，另一个请求可能刚确认根目录已受保护。
+            if (!denied && _catalog.IsRootProtected) throw new CloudEncryptionException(isRoot: true);
             // 有些文件只在请求下载时才报告保护状态。按当前快照和文件 ID 去重。
             if (!catalog.IsConnected || !ReferenceEquals(catalog, _catalog)) return;
             var changed = denied ? _deniedDownloads.Add(id) : _deniedDownloads.Remove(id);
             if (!changed) return;
+        }
+        ItemAccessChanged?.Invoke();
+    }
+
+    internal void ReportRootProtection(CloudBridgeStatus? catalog = null)
+    {
+        lock (_gate)
+        {
+            // 后台复核可能晚于刷新或切换账号。只暂停发起请求的快照，保留已有的单项计数。
+            if (_catalog.IsRootProtected || catalog != null && !ReferenceEquals(catalog, _catalog)) return;
+            _catalog = _catalog with { IsRootProtected = true };
         }
         ItemAccessChanged?.Invoke();
     }
@@ -65,6 +90,17 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
     public Task ConnectAsync(string folder, CancellationToken cancellationToken) =>
         RunAsync(token => ConnectCoreAsync(folder, remember: true, token), cancellationToken);
 
+    public Task RecheckRootAsync(CancellationToken cancellationToken) =>
+        RunAsync(async token =>
+        {
+            var session = _session ?? throw new CloudLoginRequiredException();
+            if (Status.IsConnected) throw new InvalidOperationException("已连接的云盘请刷新文件列表。");
+            using var request = session.Link(token);
+            await drive.CheckRootAsync(request.Token).ConfigureAwait(false);
+            request.Token.ThrowIfCancellationRequested();
+            Status = Status with { IsRootProtected = false };
+        }, cancellationToken);
+
     public Task OpenFolderAsync(CancellationToken cancellationToken) =>
         RunAsync(token =>
         {
@@ -76,20 +112,11 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         RunAsync(async token =>
         {
             var session = _session ?? throw new CloudLoginRequiredException();
-            if (Status.RootPath is not { } root || _connection is not { } connection)
+            if (Status.RootPath is not { } root || _connection == null)
                 throw new InvalidOperationException("请先连接云盘目录。");
             using var request = session.Link(token);
-            try
-            {
-                Status = await ApplySnapshotAsync(root, request.Token).ConfigureAwait(false);
-                connection.RootProtected = false;
-            }
-            catch (CloudEncryptionException error) when (!error.IsUnconfirmed)
-            {
-                // 保留本地目录供用户浏览。根目录重新验证并应用快照后再允许按需下载。
-                connection.RootProtected = true;
-                throw;
-            }
+            // 已连接时只有完整应用新快照，才能同时恢复按需读取和更新条目计数。
+            Status = await ApplySnapshotAsync(root, request.Token).ConfigureAwait(false);
         }, cancellationToken);
 
     public Task DisconnectAsync(CancellationToken cancellationToken) =>
@@ -104,13 +131,13 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         if (showQrCode != null || _connection?.CanResume != true)
             await DetachAsync(unregister: true).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        SetAccount(null);
+        await SetAccountAsync(null).ConfigureAwait(false);
         var account = showQrCode == null
             ? await drive.RestoreAsync(token).ConfigureAwait(false)
             : await drive.SignInAsync(showQrCode, token).ConfigureAwait(false);
         if (account == null && showQrCode == null) return;
         if (string.IsNullOrWhiteSpace(account) || account.Contains('\0')) throw new CloudLoginRequiredException();
-        SetAccount(account);
+        await SetAccountAsync(account).ConfigureAwait(false);
         if (showQrCode != null) return;
 
         token.ThrowIfCancellationRequested();
@@ -118,11 +145,28 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         if (folder != null) await ConnectCoreAsync(folder, remember: false, token).ConfigureAwait(false);
     }
 
-    private void SetAccount(string? accountId)
+    private async Task SetAccountAsync(string? accountId)
     {
+        if (_session?.Library is { } previous)
+            await previous.StopAsync().ConfigureAwait(false);
         _session?.Expired.Dispose();
-        _session = accountId == null ? null : new LoginSession(accountId);
-        Status = new(accountId != null, false, null, 0);
+        var session = accountId == null ? null : new LoginSession(accountId);
+        if (session != null && drive is ICloudServices services)
+            session.Library = new CloudLibrary(this, services, session.Expired.Token, () => ReportExpiration(session));
+        lock (_gate)
+        {
+            _session = session;
+            Status = new(accountId != null, false, null, 0);
+        }
+    }
+
+    private void ReportExpiration(LoginSession session)
+    {
+        lock (_gate)
+        {
+            if (_session == session && !session.Expired.IsCancellationRequested && _shutdown == null)
+                _ = ExpireAsync(session);
+        }
     }
 
     private async Task ConnectCoreAsync(string folder, bool remember, CancellationToken cancellationToken)
@@ -171,7 +215,7 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
     private async Task DetachAsync(bool unregister)
     {
         if (_connection == null || (_connection.CanResume && !unregister)) return;
-        Status = new(_session != null, false, null, 0);
+        Status = new(_session != null, false, null, 0, IsRootProtected: Status.IsRootProtected);
         if (unregister) _connection.PendingRemoval ??= Removal.Unregister;
         try
         {
@@ -224,7 +268,7 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         }
         finally
         {
-            SetAccount(null);
+            await SetAccountAsync(null).ConfigureAwait(false);
             await drive.SignOutAsync(CancellationToken.None).ConfigureAwait(false);
         }
     }
@@ -251,6 +295,11 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
                 await ForgetPendingAsync().ConfigureAwait(false);
                 request.Token.ThrowIfCancellationRequested();
                 await operation(request.Token).ConfigureAwait(false);
+            }
+            catch (CloudEncryptionException error) when (error.IsRoot && !error.IsUnconfirmed)
+            {
+                ReportRootProtection();
+                throw;
             }
             catch (CloudLoginRequiredException) when (_session != null)
             {
@@ -326,7 +375,7 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         }
         finally
         {
-            SetAccount(null);
+            await SetAccountAsync(null).ConfigureAwait(false);
             try { await files.DisposeAsync().ConfigureAwait(false); }
             finally
             {
@@ -340,6 +389,7 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
     {
         internal string AccountId { get; } = accountId;
         internal CancellationTokenSource Expired { get; } = new();
+        internal CloudLibrary? Library { get; set; }
 
         internal CancellationTokenSource Link(CancellationToken token) =>
             CancellationTokenSource.CreateLinkedTokenSource(token, Expired.Token);
@@ -353,7 +403,6 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _downloads;
         private bool _closing;
-        internal volatile bool RootProtected;
         internal string Root { get; } = root;
         internal bool Suspended { get; set; }
         internal Removal? PendingRemoval { get; set; }
@@ -365,8 +414,8 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
             lock (owner._gate)
             {
                 if (_closing || session.Expired.IsCancellationRequested) throw new OperationCanceledException();
-                if (RootProtected) throw new CloudEncryptionException();
                 catalog = owner._catalog;
+                if (catalog.IsRootProtected) throw new CloudEncryptionException(isRoot: true);
                 _downloads++;
             }
             try
@@ -375,11 +424,15 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
                 request.Token.ThrowIfCancellationRequested();
                 await cloud.DownloadAsync(item, destination, request.Token).ConfigureAwait(false);
                 request.Token.ThrowIfCancellationRequested();
-                if (RootProtected) throw new CloudEncryptionException();
                 owner.ReportAccess(catalog, item.Id, denied: false);
             }
-            catch (Exception error) when (!RootProtected &&
-                error is CloudItemAccessException or CloudEncryptionException { IsUnconfirmed: false })
+            catch (CloudEncryptionException error) when (error.IsRoot && !error.IsUnconfirmed)
+            {
+                owner.ReportRootProtection(catalog);
+                throw;
+            }
+            catch (Exception error) when (error is CloudItemAccessException or
+                CloudEncryptionException { IsRoot: false, IsUnconfirmed: false })
             {
                 owner.ReportAccess(catalog, item.Id, denied: true);
                 throw;
@@ -388,11 +441,8 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
             {
                 lock (owner._gate)
                 {
-                    if (!_closing && !session.Expired.IsCancellationRequested && owner._shutdown == null)
-                    {
-                        // 适配器断开时也要等待此回调返回，在队列中处理失效，避免相互等待。
-                        _ = owner.ExpireAsync(session);
-                    }
+                    // 适配器断开时也要等待此回调返回，在队列中处理失效，避免相互等待。
+                    if (!_closing) owner.ReportExpiration(session);
                 }
                 throw;
             }

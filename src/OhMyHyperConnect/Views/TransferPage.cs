@@ -10,9 +10,10 @@ internal sealed class TransferPage
 {
     internal ScrollViewer View { get; }
     internal Button SignInButton { get; }
+    internal HyperlinkButton ShowHistoryButton { get; } = new() { Content = "查看全部" };
 
     internal TransferPage(MainViewModel model, TransferHistory history, RoutedEventHandler signIn,
-        RoutedEventHandler chooseFiles, Action<DeviceViewModel, DragEventArgs> drop, RoutedEventHandler showHistory)
+        RoutedEventHandler chooseFiles, Action<DeviceViewModel, DragEventArgs> drop)
     {
         SignInButton = AccountView.SignIn(signIn);
         var devices = ItemList.Cards(8, model, nameof(model.DeviceCards), () => model.DeviceCards,
@@ -26,7 +27,7 @@ internal sealed class TransferPage
                 Stack(12, DevicePicker.Status(model), devices).VisibleWhen(model, nameof(model.IsSignedIn))
             }
         };
-        View = Page(Stack(24, targets, history.Recent(showHistory)));
+        View = Page(Stack(24, targets, history.Recent(ShowHistoryButton)));
     }
 
     private static Expander DeviceRow(DeviceViewModel device, RoutedEventHandler chooseFiles)

@@ -199,24 +199,25 @@ public sealed class CloudFilesTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task ProtectedOrDeniedFileNeverDeliversStagedBytes(bool encrypted)
+    [DataRow(true, false)]
+    [DataRow(false, false)]
+    [DataRow(true, true)]
+    public async Task ProtectedOrDeniedFileNeverDeliversStagedBytes(bool encrypted, bool unconfirmed)
     {
         var sink = new Sink();
         var transfers = new CloudFilesTransfers(async (item, file, token) =>
         {
             await WriteAsync(item, file, token);
             if (!encrypted) throw new CloudItemAccessException();
-            throw new CloudEncryptionException();
+            throw new CloudEncryptionException(isUnconfirmed: unconfirmed);
         }, sink);
         var entry = Snapshot(Item);
         transfers.Publish(new() { [1] = entry });
         transfers.Fetch(Request, 1, Item.Size, entry.Identity, new CloudRange(0, Item.Size));
         var result = await sink.NextAsync();
         await transfers.StopAsync();
-        Assert.AreEqual(0xC000CF18u, (uint)result.Status);
-        Assert.AreEqual(CloudFileStatus.AccessDenied, result.Status);
+        Assert.AreEqual(unconfirmed ? 0xC000CF12u : 0xC000CF18u, (uint)result.Status);
+        Assert.AreEqual(unconfirmed ? CloudFileStatus.Unsuccessful : CloudFileStatus.AccessDenied, result.Status);
         Assert.IsEmpty(result.Bytes);
         Assert.IsFalse(sink.Results.Reader.TryPeek(out _));
     }

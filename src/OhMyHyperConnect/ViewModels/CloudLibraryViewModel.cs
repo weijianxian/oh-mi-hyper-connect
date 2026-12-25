@@ -1,0 +1,325 @@
+using System.Net;
+using CommunityToolkit.Mvvm.ComponentModel;
+using OhMyHyperConnect.Core.Cloud;
+
+namespace OhMyHyperConnect.ViewModels;
+
+/// <summary>只在选中云服务时读取一页内容。切换账号、分区或离开页面时取消旧请求。</summary>
+[WinRT.GeneratedBindableCustomProperty([
+    nameof(IsBusy), nameof(IsIdle), nameof(CanGoBack), nameof(CanGoForward), nameof(ShowPages),
+    nameof(PageNumber), nameof(Message), nameof(ShowMessage), nameof(IsError), nameof(ShowWebLink),
+    nameof(ProtectionSummary), nameof(ShowProtectionSummary)
+], [])]
+public sealed partial class CloudLibraryViewModel(
+    Func<CloudLibrary, CloudService, CloudServiceItem, CancellationToken, Task<string?>> openItem)
+    : ObservableObject
+{
+    private readonly List<string?> _pages = [null];
+    private readonly List<Task> _work = [];
+    private CancellationTokenSource? _request;
+    private CancellationTokenSource? _noteRequest;
+    private (int Index, string? Cursor)? _failedNotePage;
+    private CancellationTokenSource? _view;
+    private string? _albumId;
+    private int _index;
+
+    internal CloudLibrary? Library { get; private set; }
+    [ObservableProperty]
+    internal partial CloudService Service { get; private set; }
+    internal CancellationToken ViewToken => _view?.Token ?? new CancellationToken(true);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanGoBack), nameof(CanGoForward), nameof(ShowPages))]
+    [NotifyPropertyChangedFor(nameof(PageNumber), nameof(ShowWebLink))]
+    [NotifyPropertyChangedFor(nameof(ProtectionSummary), nameof(ShowProtectionSummary))]
+    internal partial CloudServicePage? Page { get; private set; }
+
+    internal sealed record NoteDetail(CloudServiceItem Item, string? Text = null, string? Error = null);
+
+    [ObservableProperty]
+    internal partial NoteDetail? Note { get; private set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsIdle), nameof(CanGoBack), nameof(CanGoForward))]
+    public partial bool IsBusy { get; private set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowMessage))]
+    public partial string? Message { get; private set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowMessage), nameof(ShowWebLink))]
+    public partial bool IsError { get; private set; }
+
+    public bool IsIdle => !IsBusy;
+    public bool ShowMessage => !IsError && !string.IsNullOrEmpty(Message);
+    public bool CanGoBack => IsIdle && _index > 0;
+    public bool CanGoForward => IsIdle && Page?.NextPage != null;
+    public bool ShowPages => _index > 0 || Page?.NextPage != null;
+    public bool ShowProtectionSummary => Page?.ProtectedCount > 0;
+    public string? ProtectionSummary => Page is { ProtectedCount: > 0 } page
+        ? $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。" : null;
+    public bool ShowWebLink => IsError || ShowProtectionSummary;
+    public string PageNumber => $"第 {_index + 1} 页";
+
+    internal void Select(CloudLibrary? library, CloudService service, string? albumId = null)
+    {
+        if (Library == library && Service == service && _albumId == albumId) return;
+        CloseNote();
+        _view?.Cancel();
+        _view?.Dispose();
+        _view = null;
+        _request = null;
+        IsBusy = false;
+        Library = library;
+        Service = service;
+        _albumId = albumId;
+        ClearPages();
+        Message = null;
+        IsError = false;
+        if (library == null) return;
+        _view = CancellationTokenSource.CreateLinkedTokenSource(library.Lifetime);
+        Refresh();
+    }
+
+    private void ClearPages()
+    {
+        _failedNotePage = null;
+        _index = 0;
+        _pages.Clear();
+        _pages.Add(null);
+        Page = null;
+    }
+
+    internal void Refresh() => Load(_index, _pages[_index]);
+
+    internal void RetryNotes()
+    {
+        if (Service != CloudService.Notes) return;
+        if (_failedNotePage is { } failed) Load(failed.Index, failed.Cursor);
+        else Refresh();
+    }
+
+    internal void Previous()
+    {
+        if (CanGoBack) Load(_index - 1, _pages[_index - 1]);
+    }
+
+    internal void Next()
+    {
+        if (CanGoForward) Load(_index + 1, Page!.NextPage);
+    }
+
+    internal void Cancel() => _request?.Cancel();
+
+    private void Load(int index, string? cursor)
+    {
+        if (Library is not { } library) return;
+        var service = Service;
+        var albumId = _albumId;
+        Start(async token =>
+        {
+            if (service == CloudService.Notes)
+            {
+                CloseNote();
+                _failedNotePage = null;
+            }
+            CloudServicePage page;
+            try
+            {
+                page = await Task.Run(() => library.ListAsync(service, albumId, cursor, token), token);
+            }
+            catch (Exception error) when (error is CloudItemAccessException or CloudEncryptionException)
+            {
+                // 列表权限发生变化时，撤下旧页的摘要和缩略图。过期请求不能清空新视图。
+                token.ThrowIfCancellationRequested();
+                ClearPages();
+                throw;
+            }
+            catch (Exception) when (service == CloudService.Notes && !token.IsCancellationRequested)
+            {
+                _failedNotePage = (index, cursor);
+                throw;
+            }
+            token.ThrowIfCancellationRequested();
+            if (page.NextPage != null && _pages.Take(index + 1).Contains(page.NextPage))
+                throw new InvalidDataException("云服务分页重复。");
+            if (index == _pages.Count) _pages.Add(cursor);
+            else if (index < _pages.Count - 1) _pages.RemoveRange(index + 1, _pages.Count - index - 1);
+            _index = index;
+            Page = page;
+            Message = PageMessage(page);
+        });
+    }
+
+    private string? PageMessage(CloudServicePage page)
+    {
+        if (page.ProtectedCount > 0 || page.Items.Count != 0) return null;
+        if (page.NextPage != null || _index > 0) return "本页没有可显示的内容。";
+        return Service switch
+        {
+            CloudService.Albums => "暂无相册",
+            CloudService.Recordings => "暂无录音",
+            CloudService.Notes => "暂无笔记",
+            _ when _albumId == "videos" => "暂无视频",
+            _ => "暂无照片或视频"
+        };
+    }
+
+    internal void Open(CloudServiceItem item)
+    {
+        if (Library is not { } library || Page is not { } page ||
+            !page.Items.Any(entry => ReferenceEquals(entry, item))) return;
+        var service = Service;
+        if (service == CloudService.Notes)
+        {
+            if (IsBusy || ViewToken.IsCancellationRequested) return;
+            if (IsError)
+            {
+                _failedNotePage = null;
+                IsError = false;
+                Message = PageMessage(page);
+            }
+            // 正文加载不占用列表的忙碌状态，用户可以随时切换笔记或翻页。
+            _noteRequest?.Cancel();
+            _work.RemoveAll(task => task.IsCompleted);
+            _work.Add(ReadNoteAsync(library, item));
+            return;
+        }
+        Start(async token =>
+        {
+            string? path;
+            try { path = await openItem(library, service, item, token); }
+            catch (Exception error) when (service == CloudService.Recordings && IsRestricted(error))
+            {
+                token.ThrowIfCancellationRequested();
+                RemoveRestrictedItem(page, item, error);
+                throw;
+            }
+            token.ThrowIfCancellationRequested();
+            Message = path == null ? PageMessage(page) : $"已保存到 {path}";
+        });
+    }
+
+    internal static bool IsRestricted(Exception error) =>
+        error is CloudItemAccessException or CloudEncryptionException { IsUnconfirmed: false };
+
+    private void RemoveRestrictedItem(CloudServicePage page, CloudServiceItem item, Exception error)
+    {
+        // 服务拒绝后复核根目录时发现的保护状态，只能确定云盘权限。
+        var itemRestricted = IsRestricted(error) && error is not CloudEncryptionException { IsRoot: true };
+        Page = page with
+        {
+            Items = page.Items.Where(entry => !ReferenceEquals(entry, item)).ToArray(),
+            ProtectedCount = page.ProtectedCount + (itemRestricted ? 1 : 0)
+        };
+    }
+
+    internal void CloseNote()
+    {
+        _noteRequest?.Cancel();
+        _noteRequest = null;
+        Note = null;
+    }
+
+    private async Task ReadNoteAsync(CloudLibrary library, CloudServiceItem item)
+    {
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(ViewToken);
+        _noteRequest = request;
+        try
+        {
+            Note = new NoteDetail(item);
+            var text = await Task.Run(() => library.ReadNoteAsync(item, request.Token), request.Token);
+            if (!request.IsCancellationRequested) Note = new NoteDetail(item, Text: text);
+        }
+        catch (Exception error)
+        {
+            if (request.IsCancellationRequested) return;
+            if (error is CloudItemAccessException or CloudEncryptionException && Page is { } page)
+            {
+                // 详情复核时权限可能已改变，同时撤下旧标题和摘要。重试须重新获取列表授权。
+                Note = null;
+                IsError = true;
+                Message = FailureMessage(error);
+                RemoveRestrictedItem(page, item, error);
+            }
+            else Note = new NoteDetail(item, Error: FailureMessage(error));
+        }
+        finally
+        {
+            if (_noteRequest == request) _noteRequest = null;
+        }
+    }
+
+    private void Start(Func<CancellationToken, Task> operation)
+    {
+        if (IsBusy || ViewToken.IsCancellationRequested) return;
+        _work.RemoveAll(task => task.IsCompleted);
+        _work.Add(RunAsync(operation));
+    }
+
+    private async Task RunAsync(Func<CancellationToken, Task> operation)
+    {
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(ViewToken);
+        _request = request;
+        IsBusy = true;
+        Message = null;
+        IsError = false;
+        try
+        {
+            await operation(request.Token);
+        }
+        catch (Exception) when (request.IsCancellationRequested)
+        {
+            if (_request == request && !ViewToken.IsCancellationRequested)
+                Message = Page == null ? "已取消，可点击刷新重新加载。" : PageMessage(Page);
+        }
+        catch (Exception error)
+        {
+            IsError = true;
+            Message = FailureMessage(error, Service);
+        }
+        finally
+        {
+            if (_request == request)
+            {
+                _request = null;
+                IsBusy = false;
+            }
+        }
+    }
+
+    internal static string FailureMessage(Exception error, CloudService? service = null) => error switch
+    {
+        CloudItemAccessException => "当前账号无权查看此内容，请在小米云服务网页版查看。",
+        CloudEncryptionException { IsRoot: true, IsUnconfirmed: true } => "暂时无法确认云盘访问权限，请稍后重试。",
+        CloudEncryptionException { IsRoot: true } => "云盘根目录受保护，无法核对访问权限，请在小米云服务网页版查看。",
+        CloudEncryptionException { IsUnconfirmed: true } => "暂时无法确认此内容的保护状态，请稍后重试。",
+        CloudEncryptionException => "此内容受保护，请在小米云服务网页版完成验证后查看。",
+        CloudRecordingException or CloudLoginRequiredException or CloudFolderException => error.Message,
+        TimeoutException or OperationCanceledException => "请求超时，请重试。",
+        HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized or HttpStatusCode.Gone }
+            => "下载链接已失效或访问受限，请刷新后重试。",
+        HttpRequestException { StatusCode: HttpStatusCode.PartialContent } when service == CloudService.Recordings =>
+            "录音存储节点返回了分段响应（HTTP 206），请刷新录音列表后重试。",
+        HttpRequestException { StatusCode: HttpStatusCode.NotFound } when service == CloudService.Recordings =>
+            "找不到录音资源（HTTP 404），请刷新录音列表后重试。",
+        HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } =>
+            "请求过于频繁（HTTP 429），请稍后重试。",
+        HttpRequestException { StatusCode: >= HttpStatusCode.InternalServerError } response =>
+            $"小米云服务暂时不可用（HTTP {(int)response.StatusCode.Value}），请稍后重试。",
+        HttpRequestException { StatusCode: { } code } when service == CloudService.Recordings =>
+            $"录音请求未完成（HTTP {(int)code}），请稍后重试或在网页版查看。",
+        HttpRequestException => "无法连接小米云服务，请检查网络后重试。",
+        InvalidDataException when service == CloudService.Recordings => "录音信息或文件校验未通过，请刷新录音列表后重试。",
+        InvalidDataException => "云端内容已变更或数据不完整，请刷新后重试。",
+        UnauthorizedAccessException or IOException => "无法写入文件，请检查文件夹权限和可用空间。",
+        _ => "无法打开此内容，请刷新后重试。"
+    };
+
+    internal Task CloseAsync()
+    {
+        Select(null, Service);
+        return Task.WhenAll(_work);
+    }
+}

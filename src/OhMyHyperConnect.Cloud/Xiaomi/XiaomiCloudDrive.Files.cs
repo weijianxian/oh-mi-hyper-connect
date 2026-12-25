@@ -22,10 +22,10 @@ public sealed partial class XiaomiCloudDrive
 
     private static JsonElement Records(JsonElement data, bool isRoot)
     {
-        if (IsProtected(data))
+        if (IsProtected(data, isRoot))
         {
             if (!isRoot) throw new CloudItemAccessException();
-            throw new CloudEncryptionException();
+            throw new CloudEncryptionException(isRoot: true);
         }
         return Property(data, data.TryGetProperty("records", out _) ? "records" : "list", JsonValueKind.Array);
     }
@@ -44,21 +44,29 @@ public sealed partial class XiaomiCloudDrive
         return hash;
     }
 
-    private static bool IsProtected(JsonElement data)
+    private static bool IsProtected(JsonElement data, bool isRoot = false) =>
+        HasProtectionInfo(data, isRoot) || IsProtectionEnabled(data, isRoot);
+
+    private static bool HasProtectionInfo(JsonElement data, bool isRoot)
     {
-        if (data.TryGetProperty("encryptInfo", out var info))
+        if (!data.TryGetProperty("encryptInfo", out var info)) return false;
+        return info.ValueKind switch
         {
-            if (info.ValueKind is JsonValueKind.True or JsonValueKind.Object) return true;
-            if (info.ValueKind is not (JsonValueKind.Null or JsonValueKind.False))
-                throw new CloudEncryptionException(isUnconfirmed: true);
-        }
+            JsonValueKind.True or JsonValueKind.Object => true,
+            JsonValueKind.Null or JsonValueKind.False => false,
+            _ => throw new CloudEncryptionException(isUnconfirmed: true, isRoot: isRoot)
+        };
+    }
+
+    private static bool IsProtectionEnabled(JsonElement data, bool isRoot)
+    {
         if (!data.TryGetProperty("e2eeStatus", out var status)) return false;
         if (status.ValueKind == JsonValueKind.String)
         {
             if (status.ValueEquals("close")) return false;
             if (status.ValueEquals("open")) return true;
         }
-        throw new CloudEncryptionException(isUnconfirmed: true);
+        throw new CloudEncryptionException(isUnconfirmed: true, isRoot: isRoot);
     }
 
     private static bool IsProtectedEntry(JsonElement entry, out JsonElement storage)
@@ -269,7 +277,8 @@ public sealed partial class XiaomiCloudDrive
         ["mi.com", "xiaomi.net", "mi-img.com", "miui.com", "xiaomi.com", "ksyun.com", "kssws.ks-cdn.com"];
 
     private async Task<long> DownloadContentAsync(
-        Uri uri, long size, string? detailHash, Stream destination, CancellationToken token)
+        Uri uri, long size, string? detailHash, Stream destination, CancellationToken token, string? meta = null,
+        bool isRecording = false)
     {
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
         for (var redirects = 0; redirects <= 5; redirects++)
@@ -277,22 +286,32 @@ public sealed partial class XiaomiCloudDrive
             if (!StorageDomains.Any(domain => InDomain(uri, domain)) || InDomain(uri, AccountHost))
                 throw new InvalidDataException("小米云盘下载节点不受信任。");
 
-            // 签名链接自行授权。每一跳都重新发出不含 Cookie 和 Referer 的 GET。
+            // 云盘和录音的签名链接使用 GET。相册原件的表单仅提交给指定节点，禁止跨站转发。
             idle.CancelAfter(TimeSpan.FromSeconds(45));
-            using var response = await SendAsync(uri, idle.Token).ConfigureAwait(false);
+            using var response = await SendAsync(uri, idle.Token, meta: meta).ConfigureAwait(false);
             if (response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or
                 HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
             {
-                if (response.Headers.Location is not { } location || !Uri.TryCreate(uri, location, out var next))
+                if (meta != null || response.Headers.Location is not { } location ||
+                    !Uri.TryCreate(uri, location, out var next))
                     throw InvalidResponse();
                 uri = Https(next.AbsoluteUri);
                 continue;
             }
             if (response.StatusCode != HttpStatusCode.OK)
                 throw new HttpRequestException("云盘下载链接不可用，请重试。", null, response.StatusCode);
-            if (response.Content.Headers.ContentLength is { } length && length != size ||
-                response.Content.Headers.ContentRange is not null ||
-                response.Content.Headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            var headers = response.Content.Headers;
+            var mediaType = headers.ContentType?.MediaType;
+            if (isRecording && IsRecordingErrorType(mediaType)) throw RecordingContentError();
+            var validRange = isRecording && detailHash != null
+                ? IsValidRecordingRange(headers, size)
+                : !headers.NonValidated.Contains("Content-Range");
+            // 未标类型的录音错误页也可能带有长度，先识别正文前缀，再于首次写入前拒绝长度不符。
+            var wrongLength = headers.ContentLength is { } length && length != size;
+            if (meta != null && string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
+                !isRecording && wrongLength ||
+                !validRange ||
+                headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("云盘下载响应的长度或编码不符。");
 
             using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
@@ -307,7 +326,9 @@ public sealed partial class XiaomiCloudDrive
                 int count;
                 try
                 {
-                    count = await input.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
+                    count = isRecording && written == 0
+                        ? await ReadRecordingStartAsync(input, buffer, idle.Token).ConfigureAwait(false)
+                        : await input.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is IOException or HttpRequestException)
                 {
@@ -315,6 +336,7 @@ public sealed partial class XiaomiCloudDrive
                     throw new HttpRequestException("小米云盘下载中断，请重试。");
                 }
                 idle.CancelAfter(Timeout.InfiniteTimeSpan);
+                if (wrongLength) throw new InvalidDataException("录音存储节点返回的文件长度不符。");
                 if (count == 0)
                     break;
                 if (count > size - written)

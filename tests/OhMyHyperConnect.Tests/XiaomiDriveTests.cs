@@ -8,7 +8,7 @@ using OhMyHyperConnect.Core.Cloud;
 namespace OhMyHyperConnect.Tests;
 
 [TestClass]
-public sealed class XiaomiDriveTests : IDisposable
+public sealed partial class XiaomiDriveTests : IDisposable
 {
     private const string Login = "/pass/serviceLogin";
     private const string Qr = "/longPolling/loginUrl";
@@ -170,6 +170,7 @@ public sealed class XiaomiDriveTests : IDisposable
         _routes[Children] = _ => Data(new { e2eeStatus = mode, records = Array.Empty<object>() });
         var error = await Assert.ThrowsAsync<CloudEncryptionException>(() => drive.SignInAsync(DisplayAsync, default));
         Assert.AreEqual(unconfirmed, error.IsUnconfirmed);
+        Assert.IsTrue(error.IsRoot);
         await Assert.ThrowsAsync<CloudLoginRequiredException>(() => drive.ListAsync(null, default));
         Assert.IsEmpty(_directory.GetFiles());
     }
@@ -372,8 +373,37 @@ public sealed class XiaomiDriveTests : IDisposable
             : Data(new { records = new[] { new { id = FileItem.Id, type = "doc", name = FileItem.Name,
                 size = FileItem.Size } }, hasMore = false });
         _routes[Detail] = _ => Json(new { code = 403 });
-        await Assert.ThrowsAsync<CloudEncryptionException>(() => drive.ListAsync(null, default));
+        var listing = await Assert.ThrowsAsync<CloudEncryptionException>(() => drive.ListAsync(null, default));
+        Assert.IsTrue(listing.IsRoot);
+        var download = await Assert.ThrowsAsync<CloudEncryptionException>(() =>
+            drive.DownloadAsync(FileItem, Stream.Null, default));
+        Assert.IsTrue(download.IsRoot);
+        Assert.IsFalse(download.IsUnconfirmed);
         Assert.AreEqual(1, _exchanges);
+    }
+
+    [TestMethod]
+    public async Task RecheckUsesOneRootRecordAndCanRetryAnInterruptedRenewal()
+    {
+        await using var drive = CreateDrive();
+        await drive.SignInAsync(DisplayAsync, default);
+        var blocked = true;
+        _routes[Children] = request =>
+        {
+            var query = HttpUtility.ParseQueryString(request.RequestUri!.Query);
+            Assert.AreEqual("0", query["parentId"]);
+            Assert.AreEqual("1", query["limit"]);
+            if (Cookie(request).Contains("offline-service1", StringComparison.Ordinal))
+                return Json(new { code = 401 });
+            return blocked ? Data(new { e2eeStatus = "open" }) : Empty();
+        };
+        var error = await Assert.ThrowsAsync<CloudEncryptionException>(() => drive.CheckRootAsync(default));
+        Assert.IsTrue(error.IsRoot);
+        Assert.AreEqual(2, _exchanges);
+        blocked = false;
+        await drive.CheckRootAsync(default);
+        Assert.AreEqual(3, _exchanges);
+        Assert.AreEqual(1, _displayed);
     }
 
     [TestMethod]
@@ -615,7 +645,8 @@ public sealed class XiaomiDriveTests : IDisposable
             revision = FileItem.Revision, storage = new { downloadUrl = Download, encryptInfo = true } });
         _routes["/object"] = _ => throw new AssertFailedException("受保护内容不应发起下载。");
         using var output = new MemoryStream();
-        await Assert.ThrowsAsync<CloudEncryptionException>(() => drive.DownloadAsync(FileItem, output, default));
+        var error = await Assert.ThrowsAsync<CloudEncryptionException>(() => drive.DownloadAsync(FileItem, output, default));
+        Assert.IsFalse(error.IsRoot);
         Assert.AreEqual(0L, output.Length);
         Assert.IsEmpty((await drive.ListAsync(null, default)).Items);
         Assert.AreEqual(1, _exchanges);
@@ -829,7 +860,13 @@ public sealed class XiaomiDriveTests : IDisposable
         Interlocked.Increment(ref _requests);
         var uri = request.RequestUri!;
         var query = HttpUtility.ParseQueryString(uri.Query);
-        Assert.AreEqual(HttpMethod.Get, request.Method);
+        if (request.Method == HttpMethod.Post)
+        {
+            Assert.AreNotEqual("i.mi.com", uri.Host);
+            Assert.AreNotEqual("account.xiaomi.com", uri.Host);
+            Assert.AreEqual("application/x-www-form-urlencoded", request.Content?.Headers.ContentType?.MediaType);
+        }
+        else Assert.AreEqual(HttpMethod.Get, request.Method);
         Assert.AreEqual("https", uri.Scheme);
         Assert.IsNull(request.Headers.Authorization);
         var cookie = Cookie(request);
@@ -853,6 +890,8 @@ public sealed class XiaomiDriveTests : IDisposable
             case Children:
             case Detail:
             case OtherDetail:
+            case string path when path.StartsWith("/note/", StringComparison.Ordinal) ||
+                path.StartsWith("/sfs/", StringComparison.Ordinal) || path.StartsWith("/gallery/", StringComparison.Ordinal):
                 Assert.AreEqual("i.mi.com", uri.Host);
                 Assert.IsTrue(cookie.StartsWith($"userId={Account}; serviceToken=offline-service", StringComparison.Ordinal));
                 Assert.DoesNotContain("passToken", cookie);

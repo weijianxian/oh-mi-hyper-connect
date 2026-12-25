@@ -226,6 +226,7 @@ internal sealed class CloudFilesTransfers(
             var status = token.IsCancellationRequested ? job.CancelStatus : error switch
             {
                 CloudLoginRequiredException => CloudFileStatus.AuthenticationFailed,
+                CloudEncryptionException { IsUnconfirmed: true } => CloudFileStatus.Unsuccessful,
                 CloudEncryptionException or CloudItemAccessException => CloudFileStatus.AccessDenied,
                 InvalidDataException or EndOfStreamException => CloudFileStatus.ValidationFailed,
                 OperationCanceledException => CloudFileStatus.Cancelled,

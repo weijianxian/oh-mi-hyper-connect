@@ -3,7 +3,7 @@ using OhMyHyperConnect.Core.Cloud;
 namespace OhMyHyperConnect.Tests;
 
 [TestClass]
-public sealed class CloudBridgeTests
+public sealed partial class CloudBridgeTests
 {
     private const string Parent = @"X:\模拟位置";
     private const string Account = "offline/account-a";
@@ -581,7 +581,9 @@ public sealed class CloudBridgeTests
     }
 
     [TestMethod]
-    public async Task LateDenialFromAnOlderSnapshotCannotChangeARefreshedCount()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LateDenialFromAnOlderSnapshotCannotChangeRefreshedAccess(bool root)
     {
         var cloud = new FakeCloud();
         await using var bridge = cloud.Open();
@@ -594,6 +596,7 @@ public sealed class CloudBridgeTests
             if (step != "Download") return;
             started.SetResult();
             await release.Task.WaitAsync(Limit, token);
+            if (root) throw new CloudEncryptionException(isRoot: true);
             throw new CloudItemAccessException();
         };
         var download = cloud.Download!(File, Stream.Null, None);
@@ -601,8 +604,105 @@ public sealed class CloudBridgeTests
         var previous = bridge.Status;
         await bridge.RefreshAsync(None);
         release.SetResult();
-        await Assert.ThrowsAsync<CloudItemAccessException>(() => download);
+        if (root) await Assert.ThrowsAsync<CloudEncryptionException>(() => download);
+        else await Assert.ThrowsAsync<CloudItemAccessException>(() => download);
         Assert.AreEqual(previous, bridge.Status);
+    }
+
+    [TestMethod]
+    public async Task DownloadRootDenialPausesTheSnapshotUntilRefreshHasApplied()
+    {
+        var cloud = new FakeCloud { ProtectedCount = _ => 2 };
+        await using var bridge = cloud.Open();
+        await bridge.RestoreAsync(None);
+        await bridge.ConnectAsync(Parent, None);
+        var previous = bridge.Status;
+        var changes = new List<CloudBridgeStatus>();
+        bridge.ItemAccessChanged += () => changes.Add(bridge.Status);
+        Task Download() => cloud.Download!(File, Stream.Null, None);
+
+        cloud.Before = (step, _) => step == "Download"
+            ? throw new CloudEncryptionException(isUnconfirmed: true, isRoot: true) : Task.CompletedTask;
+        await Assert.ThrowsAsync<CloudEncryptionException>(Download);
+        Assert.AreEqual(previous, bridge.Status);
+        Assert.IsEmpty(changes);
+
+        cloud.Before = (step, _) => step == "Download"
+            ? throw new CloudEncryptionException(isRoot: true) : Task.CompletedTask;
+        await Assert.ThrowsAsync<CloudEncryptionException>(Download);
+        var blocked = previous with { IsRootProtected = true };
+        Assert.AreEqual(blocked, changes.Single());
+        await bridge.OpenFolderAsync(None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => bridge.RecheckRootAsync(None));
+
+        cloud.Before = (step, _) => step == "Apply" ? throw new IOException() : Task.CompletedTask;
+        await Assert.ThrowsAsync<IOException>(() => bridge.RefreshAsync(None));
+        Assert.AreEqual(blocked, bridge.Status);
+        var error = await Assert.ThrowsAsync<CloudEncryptionException>(Download);
+        Assert.IsTrue(error.IsRoot);
+        Assert.AreEqual(2, cloud.DownloadCount);
+        Assert.HasCount(1, changes);
+
+        cloud.Before = null;
+        await bridge.RefreshAsync(None);
+        Assert.AreEqual(previous, bridge.Status);
+        await Download();
+        Assert.AreEqual(3, cloud.DownloadCount);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DisconnectedProtectedRootCanBeRecheckedWithoutChangingTheFolder(bool restore)
+    {
+        var cloud = new FakeCloud();
+        if (restore) cloud.Folders.Add(Account, Parent);
+        await using var bridge = cloud.Open();
+        cloud.Children = _ => throw new CloudEncryptionException(isRoot: true);
+        if (restore) await Assert.ThrowsAsync<CloudEncryptionException>(() => bridge.RestoreAsync(None));
+        else
+        {
+            await bridge.RestoreAsync(None);
+            await Assert.ThrowsAsync<CloudEncryptionException>(() => bridge.ConnectAsync(Parent, None));
+        }
+        var blocked = SignedIn with { IsRootProtected = true };
+        Assert.AreEqual(blocked, bridge.Status);
+        await Assert.ThrowsAsync<CloudEncryptionException>(() => bridge.RecheckRootAsync(None));
+        cloud.Children = _ => throw new CloudEncryptionException(isUnconfirmed: true, isRoot: true);
+        await Assert.ThrowsAsync<CloudEncryptionException>(() => bridge.RecheckRootAsync(None));
+        Assert.AreEqual(blocked, bridge.Status);
+
+        using var stop = new CancellationTokenSource();
+        cloud.Children = _ =>
+        {
+            stop.Cancel();
+            return [];
+        };
+        await Assert.ThrowsAsync<OperationCanceledException>(() => bridge.RecheckRootAsync(stop.Token));
+        Assert.AreEqual(blocked, bridge.Status);
+        cloud.Children = _ => [File];
+        await bridge.RecheckRootAsync(None);
+        Assert.AreEqual(SignedIn, bridge.Status);
+        Assert.AreEqual(1, cloud.ConnectCount);
+        Assert.AreEqual(0, cloud.SaveCount);
+        Assert.AreEqual(restore, cloud.Folders.ContainsKey(Account));
+        await bridge.ConnectAsync(Parent, None);
+        Assert.IsTrue(bridge.Status.IsConnected);
+    }
+
+    [TestMethod]
+    public async Task FailedRootVerificationDoesNotCarryOverToTheNextSignIn()
+    {
+        var cloud = new FakeCloud();
+        await using var bridge = cloud.Open();
+        cloud.Before = (step, _) => step == "SignIn"
+            ? throw new CloudEncryptionException(isRoot: true) : Task.CompletedTask;
+        Task SignIn() => bridge.SignInAsync(_ => Task.CompletedTask, None);
+        await Assert.ThrowsAsync<CloudEncryptionException>(SignIn);
+        Assert.AreEqual(SignedOut with { IsRootProtected = true }, bridge.Status);
+        cloud.Before = null;
+        await SignIn();
+        Assert.AreEqual(SignedIn, bridge.Status);
     }
 
     [TestMethod]
@@ -622,7 +722,7 @@ public sealed class CloudBridgeTests
         };
         var download = cloud.Download!(File, Stream.Null, None);
         await started.Task.WaitAsync(Limit);
-        cloud.Children = _ => throw new CloudEncryptionException();
+        cloud.Children = _ => throw new CloudEncryptionException(isRoot: true);
         await Assert.ThrowsAsync<CloudEncryptionException>(() => bridge.RefreshAsync(None));
         release.SetResult();
         await Assert.ThrowsAsync<CloudEncryptionException>(() => download);
@@ -647,10 +747,10 @@ public sealed class CloudBridgeTests
         var previous = bridge.Status;
         var entries = cloud.Entries;
         cloud.Children = id => child && id == null ? [File with { IsFolder = true }] :
-            throw new CloudEncryptionException(isUnconfirmed: child);
+            throw new CloudEncryptionException(isUnconfirmed: child, isRoot: !child);
         var error = await Assert.ThrowsAsync<CloudEncryptionException>(() => bridge.RefreshAsync(None));
         Assert.AreEqual(child, error.IsUnconfirmed);
-        Assert.AreEqual(previous, bridge.Status);
+        Assert.AreEqual(previous with { IsRootProtected = !child }, bridge.Status);
         Assert.AreSame(entries, cloud.Entries);
         Assert.AreEqual(0, cloud.SignOutCount);
     }
@@ -755,7 +855,7 @@ public sealed class CloudBridgeTests
         Assert.AreEqual(depth + 1, bridge.Status.ItemCount);
     }
 
-    private sealed class FakeCloud : ICloudLocationStore
+    private sealed partial class FakeCloud : ICloudLocationStore
     {
         internal string? AccountId = Account;
         internal string? ConnectedAccount;
@@ -791,7 +891,7 @@ public sealed class CloudBridgeTests
             else Folders[accountId] = folder;
         }
 
-        private sealed class Drive(FakeCloud cloud) : ICloudDrive
+        private class Drive(FakeCloud cloud) : ICloudDrive
         {
             public Task<string?> RestoreAsync(CancellationToken cancellationToken) => Task.FromResult(cloud.AccountId);
 

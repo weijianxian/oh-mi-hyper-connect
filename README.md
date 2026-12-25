@@ -74,6 +74,7 @@ git push origin v1.0.0
 - [GeekFusion/nekodrop](https://github.com/GeekFusion/nekodrop) 提供 C# 版 Lyra 和 MiExpress 互传实现。改编自该项目的代码沿用 [GPL-2.0-only](src/OhMyHyperConnect.Transfer/Protocol/LICENSE.nekodrop.txt)。
 - [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 提供 Lyra、认证、文件互传、剪贴板、手机投屏和键鼠控制的协议定义与实现参考，采用 [MIT 许可](src/OhMyHyperConnect.Transfer/Protocol/LICENSE.hyperclix.txt)。
 - [yyckn/mi-cloud-drive](https://github.com/yyckn/mi-cloud-drive) 提供小米云盘与 Windows 资源管理器集成的设计参考。
-- [Guyuepp/xiaomi-drive-go](https://github.com/Guyuepp/xiaomi-drive-go) 整理了小米云盘接口与文件传输流程。
+- [Guyuepp/xiaomi-drive-go](https://github.com/Guyuepp/xiaomi-drive-go) 整理了小米云盘、相册接口与文件传输流程。
+- [ceynri/micloud-cli](https://github.com/ceynri/micloud-cli) 提供小米云笔记和录音的接口字段、分页与下载流程参考。
 - [mirrorpulse/cfsharp](https://github.com/mirrorpulse/cfsharp) 提供 Windows Cloud Files API 的 C# 封装和按需同步示例。
 - [WiX Toolset](https://github.com/wixtoolset/wix) 用于生成 Windows Installer 安装包。

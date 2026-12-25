@@ -31,11 +31,9 @@ internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler op
     internal StackPanel ForCurrentDevice() =>
         ItemList.Cards(8, model, nameof(model.DeviceTransfers), () => model.DeviceTransfers, TransferCard);
 
-    internal StackPanel Recent(RoutedEventHandler showHistory) =>
+    internal StackPanel Recent(HyperlinkButton showHistory) =>
         Stack(8,
-            Columns(0, [Star, Auto],
-                Heading("最近传输"),
-                new HyperlinkButton { Content = "查看全部" }.OnClick(showHistory)),
+            Columns(0, [Star, Auto], Heading("最近传输"), showHistory),
             ItemList.Cards(8, model, nameof(model.RecentTransfers), () => model.RecentTransfers, TransferCard))
             .VisibleWhen(model, nameof(model.HasTransfers));
 

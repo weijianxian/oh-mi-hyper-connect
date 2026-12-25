@@ -4,6 +4,19 @@ public sealed record CloudEntry(string RelativePath, CloudItem Item)
 {
     internal const int MaxNameLength = 255;
 
+    public static string CopyName(string name, int index)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(index);
+        var suffix = $" ({index})";
+        var extension = Path.GetExtension(name);
+        if (extension.Length == name.Length || extension.Length + suffix.Length >= MaxNameLength)
+            extension = "";
+        var length = Math.Min(name.Length - extension.Length, MaxNameLength - extension.Length - suffix.Length);
+        if (char.IsHighSurrogate(name[length - 1])) length--;
+        return name[..length] + suffix + extension;
+    }
+
     // 快照生成与本地写入都按 Windows 路径段规则校验，避免不同平台的无效字符集合有差异。
     public static bool IsValidName(string name)
     {
@@ -19,7 +32,8 @@ public sealed record CloudEntry(string RelativePath, CloudItem Item)
 }
 
 public sealed record CloudBridgeStatus(
-    bool IsSignedIn, bool IsConnected, string? RootPath, int ItemCount, int ProtectedCount = 0);
+    bool IsSignedIn, bool IsConnected, string? RootPath, int ItemCount, int ProtectedCount = 0,
+    bool IsRootProtected = false);
 
 /// <summary>仅传递用户可处理的目录冲突及修复提示，不包含凭据或底层异常。</summary>
 public sealed class CloudFolderException(string message) : IOException(message);

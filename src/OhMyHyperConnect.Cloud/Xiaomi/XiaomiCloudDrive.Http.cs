@@ -24,9 +24,15 @@ public sealed partial class XiaomiCloudDrive
         uri.IdnHost.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
         uri.IdnHost.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
 
-    private async Task<HttpResponseMessage> SendAsync(Uri uri, CancellationToken token, string? cookie = null)
+    private async Task<HttpResponseMessage> SendAsync(Uri uri, CancellationToken token, string? cookie = null,
+        string? meta = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        using var request = new HttpRequestMessage(meta == null ? HttpMethod.Get : HttpMethod.Post, uri);
+        if (meta != null)
+        {
+            if (cookie != null) throw new InvalidOperationException();
+            request.Content = new FormUrlEncodedContent([new("meta", meta)]);
+        }
         if (cookie is not null)
             request.Headers.Add("Cookie", cookie);
         if (InDomain(uri, AccountHost) && cookie is not null)
@@ -34,6 +40,13 @@ public sealed partial class XiaomiCloudDrive
             request.Headers.Add("X-Requested-With", "XMLHttpRequest");
             request.Headers.Add("Origin", "https://account.xiaomi.com");
             request.Headers.Referrer = new Uri("https://account.xiaomi.com/");
+        }
+        else if (cookie != null && uri.Host == Cloud.Host &&
+            uri.AbsolutePath.StartsWith(RecorderPath + "/", StringComparison.Ordinal))
+        {
+            request.Headers.Referrer = new Uri(Cloud, "record");
+            request.Headers.Add("Origin", Cloud.GetLeftPart(UriPartial.Authority));
+            request.Headers.Accept.ParseAdd("application/json, text/plain, */*");
         }
 
         try
@@ -163,10 +176,23 @@ public sealed partial class XiaomiCloudDrive
             if (isItem) throw new CloudItemAccessException();
             throw new CloudLoginRequiredException();
         }
-        if (code != "0")
+        var recording = path.StartsWith(RecorderPath + "/", StringComparison.Ordinal);
+        if (recording && code == "308")
+            throw new CloudRecordingException("当前账号的录音存储在其他区域，请在小米云服务网页版查看。");
+        if (recording && code == "50202")
+            throw new CloudRecordingException("这条录音已不存在，请刷新录音列表。");
+        // 录音网页版也接受只有 result=ok 的成功信封。显式错误码始终优先。
+        if (code != "0" && !(recording && code == null && result == null && Field(json, "result") == "ok"))
+        {
+            if (recording && code != null) throw RecordingServiceError(uri.AbsolutePath, code);
             throw new InvalidDataException("小米云盘未能完成请求，请稍后重试。");
+        }
 
-        var data = Property(json, "data", JsonValueKind.Object);
+        // 仅录音列表的成功空页可省略 data，仍须核对响应头和信封中的账号。
+        json.TryGetProperty("data", out var data);
+        if (uri.AbsolutePath == RecordingListPath && data.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            data = JsonElement.Parse("{}"u8);
+        if (data.ValueKind != JsonValueKind.Object) throw InvalidResponse();
         if (session is not null)
         {
             var user = ResponseCookies(response, uri).GetCookies(uri)["userId"]?.Value;

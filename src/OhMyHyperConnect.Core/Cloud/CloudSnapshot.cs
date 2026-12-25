@@ -72,7 +72,7 @@ public sealed record CloudSnapshot(IReadOnlyList<CloudEntry> Entries, int Protec
                     do
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        name = CopyName(item.Name, ++index);
+                        name = CloudEntry.CopyName(item.Name, ++index);
                     } while (!reserved.Add(name));
                     copies[item.Name] = index;
                 }
@@ -106,16 +106,5 @@ public sealed record CloudSnapshot(IReadOnlyList<CloudEntry> Entries, int Protec
                 await Task.Delay(250 << attempt, cancellationToken).ConfigureAwait(false);
             }
         }
-    }
-
-    private static string CopyName(string name, int index)
-    {
-        var suffix = $" ({index})";
-        var extension = Path.GetExtension(name);
-        if (extension.Length == name.Length || extension.Length + suffix.Length >= CloudEntry.MaxNameLength)
-            extension = "";
-        var length = Math.Min(name.Length - extension.Length, CloudEntry.MaxNameLength - extension.Length - suffix.Length);
-        if (char.IsHighSurrogate(name[length - 1])) length--;
-        return name[..length] + suffix + extension;
     }
 }

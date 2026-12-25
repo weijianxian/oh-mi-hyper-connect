@@ -36,7 +36,7 @@ public sealed partial class MainWindow : Window
         var history = new TransferHistory(ViewModel, OpenFolder_Click);
         _refreshButton = DevicePicker.Refresh(ViewModel);
         _devices = new DevicesPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
-        _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop, ShowHistory_Click);
+        _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
         _history = history.All();
         _cloudPage = CreateCloudPage(cloud);
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click);
@@ -76,7 +76,7 @@ public sealed partial class MainWindow : Window
             var cloudRestore = RestoreCloudAsync();
             _accountWork = ViewModel.RestoreAsync(_lifetime.Token);
             await _accountWork;
-            if (!_closing && !navigated && _transferItem.IsSelected && ViewModel.HasDeviceTitle)
+            if (!_closing && !navigated && _transfer.View.Visibility == Visibility.Visible && ViewModel.HasDeviceTitle)
                 _navigation.SelectedItem = _devicesItem;
             await cloudRestore;
         }
