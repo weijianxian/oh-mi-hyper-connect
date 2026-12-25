@@ -6,7 +6,10 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
 $msi = (Get-Item 'artifacts/OhMyHyperConnect-*-installer.msi').FullName
 $portable = (Get-Item 'artifacts/OhMyHyperConnect-*-portable.zip').FullName
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Oh My Hyper Connect'
-$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Oh My Hyper Connect.lnk'
+$shortcuts = @(
+    Join-Path ([Environment]::GetFolderPath('Programs')) 'Oh My Hyper Connect.lnk'
+    Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Oh My Hyper Connect.lnk'
+)
 $unpacked = Join-Path $env:RUNNER_TEMP 'portable'
 [IO.Compression.ZipFile]::ExtractToDirectory($portable, $unpacked)
 
@@ -27,7 +30,11 @@ function Get-Manifest([string]$directory) {
 
 Invoke-Installer '/i'
 try {
-    if (-not (Test-Path -LiteralPath $shortcut)) { throw '缺少开始菜单快捷方式。' }
+    foreach ($shortcut in $shortcuts) {
+        if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
+            throw "安装后缺少快捷方式：$shortcut"
+        }
+    }
     $files = Get-Manifest $unpacked
     $differences = Compare-Object $files (Get-Manifest $installDir)
     if ($differences) {
@@ -38,6 +45,8 @@ try {
 } finally {
     Invoke-Installer '/x'
 }
-if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $shortcut)) {
-    throw '卸载后仍存在程序目录或开始菜单快捷方式。'
+foreach ($path in @($installDir) + $shortcuts) {
+    if (Test-Path -LiteralPath $path) {
+        throw "卸载后仍存在：$path"
+    }
 }

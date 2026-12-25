@@ -6,7 +6,7 @@
 
 适用于 Windows 10 版本 2004（19041）及以上的 x64 系统。可在 [Releases](https://github.com/weijianxian/oh-mi-hyper-connect/releases) 获取正式版，或在 [Windows x64 工作流](https://github.com/weijianxian/oh-mi-hyper-connect/actions/workflows/build.yaml) 中下载成功构建的产物。
 
-- **MSI 安装版**　双击 `*-installer.msi`，默认安装到当前用户的程序目录。安装后从开始菜单打开，可在 Windows「设置 → 应用 → 已安装的应用」中卸载。
+- **MSI 安装版**　双击 `*-installer.msi`，默认安装到当前用户的程序目录。安装后可从桌面或开始菜单打开，在 Windows「设置 → 应用 → 已安装的应用」中卸载。
 - **便携版**　将 `*-portable.zip` 完整解压到同一目录，运行 `OhMyHyperConnect.exe`。
 
 两种版本均包含 .NET 和 Windows App SDK 运行时。
