@@ -39,6 +39,9 @@ internal sealed class XiaomiExpressControl(IXiaomiMediaChannel media)
                     if (message.Kind == XiaomiExpressEventKind.Other) continue;
                     if (!_events.Writer.TryWrite(message))
                         throw new InvalidDataException("对端发送了过多未处理的控制消息。");
+                    // 对端可能在完成回执后立即关闭通道。交由发送方校验回执，避免下一次读取取消它。
+                    if (message is { Kind: XiaomiExpressEventKind.Bytes, Id: XiaomiLyraProtocol.CompleteResponseTag })
+                        return;
                 }
             }
             catch (Exception error) when (!stop.IsCancellationRequested)

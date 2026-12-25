@@ -136,6 +136,20 @@ public sealed class MiExpressTransferTests : IDisposable
     }
 
     [TestMethod]
+    public async Task ClosingAfterCompletionDoesNotCancelTheQueuedReceipt()
+    {
+        await using var channel = new CompletedChannel();
+        var control = new XiaomiExpressControl(channel);
+        await control.RunAsync(async token =>
+        {
+            var receipt = await control.WaitEnvelopeAsync(XiaomiLyraProtocol.CompleteResponseTag,
+                MiExpressTransfer.IdleTimeout, token);
+            token.ThrowIfCancellationRequested();
+            Assert.AreEqual(42, FileSendCompleteResponseBody.Parser.ParseFrom(receipt).RequestId);
+        }, Token);
+    }
+
+    [TestMethod]
     public async Task CompletionReceiptMustMatchOriginalOffer()
     {
         var files = await PrepareAsync(("回执.txt", 17));
@@ -192,6 +206,23 @@ public sealed class MiExpressTransferTests : IDisposable
             paths.Add(path);
         }
         return await XiaomiOutgoingFile.PrepareAsync(paths, _ => { }, Token);
+    }
+
+    private sealed class CompletedChannel : IXiaomiMediaChannel
+    {
+        private bool _closed;
+
+        public Task<byte[]> ReceiveAsync(CancellationToken cancellationToken)
+        {
+            if (_closed) throw new IOException("对端已关闭通道。");
+            _closed = true;
+            return Task.FromResult(XiaomiMiExpress.Bytes(1, XiaomiLyraProtocol.EncodeCompleteResponse(42)));
+        }
+
+        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class WrongReceiptChannel(IXiaomiMediaChannel inner) : IXiaomiMediaChannel

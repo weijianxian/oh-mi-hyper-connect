@@ -58,22 +58,42 @@ internal sealed partial class XiaomiLyraClient
             Key = ByteString.CopyFrom(key),
         };
         var control = BuildChannelControl(2, request.ToByteArray());
-        var encrypted = logical.Auth!.Encrypt(control);
-        await SendSdkDataAsync(logical, encrypted, cancellationToken);
+        // 部分手机回复服务确认后仍在准备端口。参考 HyperClix 37d8b46 (MIT) 的
+        // schedule_sdk_retry，仅重发同一端口请求，业务消息在协商完成后才发送。
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        foreach (var seconds in new[] { 4, 8, 8 })
+        {
+            await SendSdkDataAsync(logical, logical.Auth!.Encrypt(control), timeout.Token);
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+            attempt.CancelAfter(TimeSpan.FromSeconds(seconds));
+            try
+            {
+                var port = await WaitForPortAsync(logical, sdkId, attempt.Token);
+                return (port.SdkId, (ushort)port.Port, key);
+            }
+            catch (OperationCanceledException) when (attempt.IsCancellationRequested && !timeout.IsCancellationRequested)
+            {
+            }
+        }
+        throw new TimeoutException("等待设备分配媒体端口超时。");
+    }
+
+    private static async Task<PeerPortResponse> WaitForPortAsync(
+        XiaomiLogical logical, uint sdkId, CancellationToken token)
+    {
         while (true)
         {
-            var packet = await logical.ReadAsync(timeout.Token);
+            var packet = await logical.ReadAsync(token);
             var decoded = DecodeDataPacket(packet);
-            if (decoded is null || decoded.Kind != 5) continue;
-            if (decoded.Value.Slot != logical.Local) continue;
-            if (!decoded.Value.Encrypted) continue;
-            var clear = logical.Auth.Decrypt(decoded.Value.Payload.AsSpan());
-            if (clear.Length < 16)
-            {
-                continue;
-            }
+            if (decoded is not { Kind: 5, Value: var frame } || frame.Slot != logical.Local ||
+                logical.Phase != 3 || logical.Auth is not { Complete: true } auth) continue;
+
+            // mi-hyperconnect-lite b3bfcd0 (MIT), session/actor/data.rs：部分 HyperOS
+            // 以明文回复已认证的互传端口请求。仅在此处等待本次请求的 PeerPortResponse。
+            if (!frame.Encrypted && logical.Service != XiaomiLyraProtocol.ShareTransferService) continue;
+            var clear = frame.Encrypted ? auth.Decrypt(frame.Payload) : frame.Payload;
+            if (clear.Length < 16 || clear[2] != 3) continue;
             XiaomiChannelControl response;
             try
             {
@@ -83,11 +103,11 @@ internal sealed partial class XiaomiLyraClient
             {
                 continue;
             }
-            if (response.Kind != 3 || response.Body is not PeerPortResponse port ||
+            if (response.Body is not PeerPortResponse port ||
                 port.RequestId != sdkId || port.SdkId == 0 ||
                 port.Port is 0 or > ushort.MaxValue)
                 continue;
-            return (port.SdkId, (ushort)port.Port, key);
+            return port;
         }
     }
 

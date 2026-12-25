@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Adapted 2026-12-25 from GeekFusion/nekodrop 90d1c6c (app/client).
+using System.Buffers;
 using System.Buffers.Binary;
-using System.IO;
-using System.Security.Cryptography;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
@@ -67,22 +66,61 @@ internal static class XiaomiLyraMedia
         return packet;
     }
 
-    internal static byte[] Decrypt(ReadOnlySpan<byte> key, ReadOnlySpan<byte> packet)
+    // 分片格式参考 HyperClix 37d8b46，限制参考 mi-hyperconnect-lite b3bfcd0 (MIT) 的 actor/sdk.rs。
+    // KCP 已保证按序交付。每个媒体通道独立重组，先验证每一片，再解析完整的 SDK 数据。
+    internal sealed class Reader
     {
-        if (packet.Length < 4)
-            throw new InvalidDataException("SDK media fragment is truncated");
-        var header = packet[1] & 15;
-        if (header < 4 || packet.Length < header)
-            throw new InvalidDataException("SDK media fragment header is invalid");
-        if (header == 8 && (BinaryPrimitives.ReadUInt16BigEndian(packet[4..]) != 0 ||
-                            BinaryPrimitives.ReadUInt16BigEndian(packet[6..]) != 1))
-            throw new InvalidDataException("Fragmented SDK media packets are unsupported");
-        return XiaomiLyraCrypto.Decrypt(key, packet[header..]);
+        private const int MaxFragments = 256; // 每片线长不超过 ushort.MaxValue，总计小于 16 MiB。
+        private ArrayBufferWriter<byte>? _pending;
+        private int _count;
+        private int _next;
+        private long _started;
+
+        internal XiaomiSdkPacket? Read(ReadOnlySpan<byte> key, ReadOnlySpan<byte> packet)
+        {
+            if (packet.StartsWith(Magic))
+            {
+                var association = Decode(packet);
+                if (association.Kind is not (0 or 4))
+                    throw new InvalidDataException("设备媒体数据未加密。");
+                return association;
+            }
+            if (packet.Length < 4 || BinaryPrimitives.ReadUInt16BigEndian(packet[2..]) != packet.Length)
+                throw new InvalidDataException("设备媒体分片长度无效。");
+            var header = packet[1] & 15;
+            if (header < 4 || packet.Length <= header + 28)
+                throw new InvalidDataException("设备媒体分片头无效。");
+            var index = header == 8 ? BinaryPrimitives.ReadUInt16BigEndian(packet[4..]) : 0;
+            var count = header == 8 ? BinaryPrimitives.ReadUInt16BigEndian(packet[6..]) : 1;
+            if (count is 0 or > MaxFragments || index >= count)
+                throw new InvalidDataException("设备媒体分片编号无效。");
+
+            var piece = XiaomiLyraCrypto.Decrypt(key, packet[header..]);
+            if (index == 0)
+            {
+                // 分片没有消息 ID，新的首片会替代上一条未完成的消息。
+                _pending = null;
+                if (count == 1) return Decode(piece);
+                _pending = new ArrayBufferWriter<byte>(piece.Length);
+                _started = Environment.TickCount64;
+                _next = 0;
+                _count = count;
+            }
+            if (_pending == null || index != _next || count != _count ||
+                Environment.TickCount64 - _started >= 15_000)
+                throw new InvalidDataException("设备媒体分片不连续或已超时。");
+            _pending.Write(piece);
+            if (++_next < count) return null;
+            var complete = _pending;
+            _pending = null;
+            return Decode(complete.WrittenSpan);
+        }
     }
 
     internal static XiaomiSdkPacket Decode(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 18 || !data[..4].SequenceEqual(Magic))
+        if (data.Length < 18 || !data[..4].SequenceEqual(Magic) ||
+            BinaryPrimitives.ReadUInt32BigEndian(data[4..]) != data.Length - 8)
             throw new InvalidDataException("Invalid SDK media packet");
         var kind = BinaryPrimitives.ReadUInt16BigEndian(data[8..]);
         var values = new Dictionary<ushort, byte[]>();

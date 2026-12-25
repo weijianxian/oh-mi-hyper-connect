@@ -65,13 +65,13 @@ internal static class MiExpressTransfer
         byte[] buffer, ProgressReporter progress, CancellationToken cancellationToken)
     {
         await using var source = file.OpenSource();
+        progress.Begin(file.Name);
         await control.SendRawAsync(XiaomiMiExpress.StreamSend(
             control.NextSerial(), streamId, file.Size, file.Name, file.Id), cancellationToken);
         var begin = await control.WaitAsync(XiaomiExpressEventKind.Begin, IdleTimeout, cancellationToken);
         if (begin.Id != streamId || begin.Value is not (1 or 2))
             throw new InvalidDataException("对端未正确确认文件传输通道。");
 
-        progress.Begin(file.Name);
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var parallel = begin.Value == 2;

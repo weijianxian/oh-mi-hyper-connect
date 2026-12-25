@@ -17,7 +17,7 @@ internal sealed class XiaomiMediaClient : IXiaomiMediaChannel
     readonly uint _sdkId;
     readonly byte[] _key;
     readonly SemaphoreSlim _send = new(1, 1);
-    bool _associated;
+    readonly XiaomiLyraMedia.Reader _reader = new();
 
     XiaomiMediaClient(XiaomiKcpLink link, uint sdkId, byte[] key)
     {
@@ -61,21 +61,8 @@ internal sealed class XiaomiMediaClient : IXiaomiMediaChannel
         while (true)
         {
             var packet = await _link.ReceiveAsync(cancellationToken);
-            if (packet.AsSpan().StartsWith(XiaomiLyraMedia.Magic))
-            {
-                var association = XiaomiLyraMedia.Decode(packet);
-                if (association.Kind is 0 or 4 && association.Id == _sdkId)
-                    _associated = true;
-                continue;
-            }
-            var clear = XiaomiLyraMedia.Decrypt(_key, packet);
-            var decoded = XiaomiLyraMedia.Decode(clear);
-            if (decoded.Kind is 0 or 4 && decoded.Id == _sdkId)
-            {
-                _associated = true;
-                continue;
-            }
-            if (decoded.Kind == 1 &&
+            var decoded = _reader.Read(_key, packet);
+            if (decoded?.Kind == 1 &&
                 decoded.Values.TryGetValue(0, out var data))
                 return data;
         }
@@ -85,20 +72,11 @@ internal sealed class XiaomiMediaClient : IXiaomiMediaChannel
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        while (!_associated)
+        while (true)
         {
             var packet = await _link.ReceiveAsync(timeout.Token);
-            if (packet.AsSpan().StartsWith(XiaomiLyraMedia.Magic))
-            {
-                var decoded = XiaomiLyraMedia.Decode(packet);
-                if (decoded.Kind is 0 or 4 && decoded.Id == _sdkId)
-                    _associated = true;
-                continue;
-            }
-            var clear = XiaomiLyraMedia.Decrypt(_key, packet);
-            var media = XiaomiLyraMedia.Decode(clear);
-            if (media.Kind is 0 or 4 && media.Id == _sdkId)
-                _associated = true;
+            var media = _reader.Read(_key, packet);
+            if (media is { Kind: 0 or 4 } && media.Id == _sdkId) return;
         }
     }
 
@@ -115,6 +93,7 @@ internal sealed class XiaomiMediaServer : IXiaomiMediaChannel
 
     readonly Socket _socket;
     readonly IPAddress _peerIp;
+    readonly XiaomiLyraMedia.Reader _reader = new();
     readonly uint _sdkId;
     readonly byte[] _key;
     readonly SemaphoreSlim _send = new(1, 1);
@@ -148,17 +127,8 @@ internal sealed class XiaomiMediaServer : IXiaomiMediaChannel
         while (true)
         {
             var packet = await _link.ReceiveAsync(cancellationToken);
-            XiaomiSdkPacket media;
-            if (packet.AsSpan().StartsWith(XiaomiLyraMedia.Magic))
-            {
-                media = XiaomiLyraMedia.Decode(packet);
-            }
-            else
-            {
-                var clear = XiaomiLyraMedia.Decrypt(_key, packet);
-                media = XiaomiLyraMedia.Decode(clear);
-            }
-            if (media.Kind is 0 or 4 && media.Id == _sdkId)
+            var media = _reader.Read(_key, packet);
+            if (media is { Kind: 0 or 4 } && media.Id == _sdkId)
             {
                 await _link.SendAsync(
                     XiaomiLyraMedia.ServerInfo(_sdkId),
@@ -193,11 +163,8 @@ internal sealed class XiaomiMediaServer : IXiaomiMediaChannel
         while (true)
         {
             var packet = await link.ReceiveAsync(cancellationToken);
-            if (packet.AsSpan().StartsWith(XiaomiLyraMedia.Magic))
-                continue;
-            var clear = XiaomiLyraMedia.Decrypt(_key, packet);
-            var media = XiaomiLyraMedia.Decode(clear);
-            if (media.Kind == 1 && media.Values.TryGetValue(0, out var data))
+            var media = _reader.Read(_key, packet);
+            if (media?.Kind == 1 && media.Values.TryGetValue(0, out var data))
                 return data;
         }
     }
