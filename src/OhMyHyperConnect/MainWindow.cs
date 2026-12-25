@@ -9,7 +9,6 @@ using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Dialogs;
 using OhMyHyperConnect.ViewModels;
 using OhMyHyperConnect.Views;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage;
 using Launcher = Windows.System.Launcher;
@@ -22,8 +21,6 @@ public sealed partial class MainWindow : Window
     private readonly SemaphoreSlim _dialogGate = new(1, 1);
     private readonly TaskScheduler _ui = TaskScheduler.FromCurrentSynchronizationContext();
     private Task _accountWork = Task.CompletedTask;
-    private bool? _dragContainsFiles;
-    private bool _dropHighlighted;
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, ITransferTransport transport,
@@ -36,16 +33,14 @@ public sealed partial class MainWindow : Window
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
         var history = new TransferHistory(ViewModel, OpenFolder_Click);
-        _devices = new DevicesPage(ViewModel, Account_Click, SendToDevice);
-        _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, ShowHistory_Click);
+        _refreshButton = DevicePicker.Refresh(ViewModel);
+        _devices = new DevicesPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
+        _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop, ShowHistory_Click);
         _history = history.All();
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click);
         _navigation = CreateNavigation();
         _root = BuildShell();
         _root.Loaded += Root_Loaded;
-        _root.DragOver += Root_DragOver;
-        _root.DragLeave += Root_DragLeave;
-        _root.Drop += Root_Drop;
         Content = _root;
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
@@ -128,9 +123,9 @@ public sealed partial class MainWindow : Window
 
             if (!_closing && signIn == ViewModel.IsSignedIn)
             {
-                var target = signIn ? _transfer.RefreshButton : _transfer.SignInButton;
+                var target = signIn ? _refreshButton : _transfer.SignInButton;
                 if (_settingsItem.IsSelected) target = signIn ? _settings.SignOutButton : _settings.SignInButton;
-                if (_devicesItem.IsSelected) target = signIn ? _devices.RefreshButton : _devices.SignInButton;
+                if (_devicesItem.IsSelected) target = signIn ? _refreshButton : _devices.SignInButton;
                 target.Focus(FocusState.Programmatic);
             }
         }
@@ -194,14 +189,18 @@ public sealed partial class MainWindow : Window
 
     private async void ChooseFiles_Click(object sender, RoutedEventArgs args)
     {
+        if (_closing || sender is not Button { Tag: DeviceViewModel device } || !device.Sender.CanEditFiles) return;
+        var sendImmediately = _devicesItem.IsSelected;
         try
         {
-            var picker = new FileOpenPicker(AppWindow.Id);
-            var files = await picker.PickMultipleFilesAsync().AsTask(_lifetime.Token);
-            if (files is { Count: > 0 } && !_closing)
+            var picker = new FileOpenPicker(AppWindow.Id)
             {
-                await ViewModel.AddFilesAsync(files.Select(file => file.Path), _lifetime.Token);
-            }
+                Title = $"发送到 {device.DeviceName}",
+                CommitButtonText = sendImmediately ? "发送" : "添加"
+            };
+            var files = await picker.PickMultipleFilesAsync().AsTask(_lifetime.Token);
+            if (files is { Count: > 0 } && CanUseTarget(device))
+                await device.Sender.SelectFilesAsync(files.Select(file => file.Path), sendImmediately, _lifetime.Token);
         }
         catch (OperationCanceledException)
         {
@@ -212,79 +211,49 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Root_DragOver(object sender, DragEventArgs args)
+    private bool CanUseTarget(DeviceViewModel device)
     {
-        // 拖动期间数据格式固定，窗口是否允许添加文件则可能变化。
-        _dragContainsFiles ??= args.DataView.Contains(StandardDataFormats.StorageItems);
-        bool allowed = _dragContainsFiles.Value && !_closing && ViewModel.CanEditFiles;
-        args.AcceptedOperation = allowed ? DataPackageOperation.Copy : DataPackageOperation.None;
-        args.Handled = true;
-        if (allowed == _dropHighlighted)
+        if (_closing || !ViewModel.IsSignedIn) return false;
+        if (!ViewModel.DeviceCards.Contains(device))
         {
-            return;
+            ViewModel.Error = "目标设备已断开，请重新选择。";
+            return false;
         }
-
-        _dropHighlighted = allowed;
-        _transfer.DropOutline.Opacity = allowed ? 1 : 0;
-        if (allowed && args.DragUIOverride is { } preview)
-        {
-            preview.Caption = "添加到待发送文件";
-        }
+        if (device.Sender.CanEditFiles) return true;
+        ViewModel.Error = "这台设备正在处理其他文件，请稍后重试。";
+        return false;
     }
 
-    private void Root_DragLeave(object sender, DragEventArgs args) => ClearDropFeedback();
-
-    private void ClearDropFeedback()
+    private async void Device_Drop(DeviceViewModel device, DragEventArgs args)
     {
-        _dragContainsFiles = null;
-        _dropHighlighted = false;
-        _transfer.DropOutline.Opacity = 0;
-    }
-
-    private async void Root_Drop(object sender, DragEventArgs args)
-    {
-        ClearDropFeedback();
-        args.Handled = true;
-        if (_closing || !ViewModel.CanEditFiles || !args.DataView.Contains(StandardDataFormats.StorageItems))
-        {
-            return;
-        }
-
+        if (!CanUseTarget(device)) return;
         try
         {
             var paths = await ReadDropPathsAsync(args, _lifetime.Token);
-            if (_closing || !ViewModel.CanEditFiles)
-            {
-                return;
-            }
+            if (!CanUseTarget(device)) return;
             if (paths.Length == 0)
             {
-                ViewModel.Error = "没有读到拖入的文件，请使用“添加文件”重新选择。";
+                ViewModel.Error = "没有读到拖入的文件，请使用文件选择器重试。";
                 return;
             }
-            var previousCount = ViewModel.Files.Count;
-            await ViewModel.AddFilesAsync(paths, _lifetime.Token);
-            if (!_closing && ViewModel.Files.Count > previousCount && !_transferItem.IsSelected)
-            {
-                NavigateTo(_transferItem, _transfer.ChooseFilesButton);
-            }
+            await device.Sender.SelectFilesAsync(paths, sendImmediately: true, _lifetime.Token);
         }
-        catch (OperationCanceledException) when (_closing)
+        catch (OperationCanceledException)
         {
         }
         catch (UnauthorizedAccessException)
         {
-            ViewModel.Error = "无法访问拖入的文件，请检查文件权限或使用“添加文件”。";
+            ViewModel.Error = "无法访问拖入的文件，请检查文件权限或使用文件选择器。";
         }
         catch (Exception)
         {
-            ViewModel.Error = "无法读取拖放的文件，请使用“添加文件”重新选择。";
+            ViewModel.Error = "无法读取拖放的文件，请使用文件选择器重试。";
         }
     }
 
     private static async Task<string[]> ReadDropPathsAsync(DragEventArgs args, CancellationToken token)
     {
-        // 只在取路径时占用拖放会话，后续磁盘访问和导航无需让资源管理器等待。
+        // 只在取路径时占用拖放会话，后续磁盘访问和发送无需让资源管理器等待。
         var deferral = args.GetDeferral();
         try
         {

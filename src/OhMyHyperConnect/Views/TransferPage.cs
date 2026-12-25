@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
@@ -7,110 +8,72 @@ namespace OhMyHyperConnect.Views;
 
 internal sealed class TransferPage
 {
-    private readonly MainViewModel _model;
-    private readonly StackPanel _deviceLabel = Inline(16, Glyph("\uE772", 22),
-        new TextBlock { Text = "发送到", Margin = new Thickness(0, 0, 12, 0) });
-
     internal ScrollViewer View { get; }
     internal Button SignInButton { get; }
-    internal Button RefreshButton { get; }
-    internal Button ChooseFilesButton { get; }
-    internal Border DropOutline { get; } = new Border
-    {
-        IsHitTestVisible = false,
-        Opacity = 0,
-        BorderThickness = new Thickness(2),
-        CornerRadius = (CornerRadius)Application.Current.Resources["OverlayCornerRadius"]
-    }.Themed(static outline => outline.BorderBrush = Brush("AccentFillColorDefaultBrush"));
 
     internal TransferPage(MainViewModel model, TransferHistory history, RoutedEventHandler signIn,
-        RoutedEventHandler chooseFiles, RoutedEventHandler showHistory)
+        RoutedEventHandler chooseFiles, Action<DeviceViewModel, DragEventArgs> drop, RoutedEventHandler showHistory)
     {
-        _model = model;
         SignInButton = AccountView.SignIn(signIn);
-        RefreshButton = DevicePicker.Refresh(model);
-        ChooseFilesButton = new Button
-        {
-            Content = Inline(8, Glyph("\uE710", 14), new TextBlock { Text = "添加文件" })
-        }.OnClick(chooseFiles).Bind(Control.IsEnabledProperty, model, nameof(model.CanEditFiles));
-
-        View = Page(Stack(24,
-            Target(),
-            Stack(8, Heading("待发送文件"), FileSelection(chooseFiles)),
-            history.Recent(showHistory)));
-    }
-
-    internal void SetNarrow(bool narrow) =>
-        _deviceLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
-
-    private Border Target()
-    {
-        var signIn = Columns(16, [Auto, Star, Auto],
-            Glyph("\uE77B", 22),
-            Stack(3,
-                new TextBlock { Text = "登录小米账号", TextWrapping = TextWrapping.Wrap },
-                Detail("两台设备需登录同一小米账号，并连接同一局域网。")).Centered(),
-            SignInButton);
-        var picker = Stack(10,
-            Columns(8, [Auto, Star, Auto], _deviceLabel, DevicePicker.Create(_model), RefreshButton),
-            DevicePicker.Status(_model));
-        return Card(new Grid
+        var devices = ItemList.Cards(8, model, nameof(model.DeviceCards), () => model.DeviceCards,
+            device => FileDropTarget.Create(DeviceRow(device, chooseFiles), () => device, drop));
+        var targets = new Grid
         {
             Children =
             {
-                AccountView.SigningIn(_model),
-                signIn.VisibleWhen(_model, nameof(_model.IsSignedOut)),
-                picker.VisibleWhen(_model, nameof(_model.IsSignedIn))
+                AccountView.SigningIn(model),
+                AccountView.ConnectionPrompt(SignInButton).VisibleWhen(model, nameof(model.IsSignedOut)),
+                Stack(12, DevicePicker.Status(model), devices).VisibleWhen(model, nameof(model.IsSignedIn))
             }
-        });
+        };
+        View = Page(Stack(24, targets, history.Recent(showHistory)));
     }
 
-    private Grid FileSelection(RoutedEventHandler chooseFiles)
+    private static Expander DeviceRow(DeviceViewModel device, RoutedEventHandler chooseFiles)
     {
-        var hint = new Button
+        var name = new TextBlock
+        {
+            Style = Style("BodyStrongTextBlockStyle"),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        }.Centered().Bind(TextBlock.TextProperty, device, nameof(device.DeviceName))
+            .Bind(ToolTipService.ToolTipProperty, device, nameof(device.DeviceName));
+        var summary = Detail().Bind(TextBlock.TextProperty, device.Sender, nameof(device.Sender.FileSummary))
+            .VisibleWhen(device.Sender, nameof(device.Sender.HasFiles));
+        var header = Columns(16, [Auto, Star],
+            Glyph("\uE772", 20).Centered(), Stack(2, name, summary).Centered());
+        header.MinHeight = 44;
+        return new Expander
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            MinHeight = 176,
-            Style = Style("SubtleButtonStyle"),
-            Content = Stack(14, Glyph("\uE898", 32), new TextBlock { Text = "将文件拖到这里" })
-        }.OnClick(chooseFiles).Named("选择要发送的文件")
-            .Themed(static button => button.Foreground = Brush("TextFillColorSecondaryBrush"))
-            .VisibleWhen(_model, nameof(_model.ShowDropHint))
-            .Bind(Control.IsEnabledProperty, _model, nameof(_model.CanEditFiles));
-        var files = ItemList.Files(_model.Files, "待发送文件", 228)
-            .VisibleWhen(_model, nameof(_model.HasFiles))
-            .Bind(Control.IsEnabledProperty, _model, nameof(_model.CanEditFiles));
-        files.Margin = new Thickness(16, 8, 16, 8);
-
-        var panel = Card(Rows([Auto, Auto, Auto],
-            new Grid { Children = { hint, files } },
-            new ProgressBar().Named("正在读取文件信息")
-                .Bind(ProgressBar.IsIndeterminateProperty, _model, nameof(_model.IsReadingFiles))
-                .VisibleWhen(_model, nameof(_model.IsReadingFiles)),
-            FileActions()));
-        panel.Padding = new Thickness(0);
-        return new Grid { Children = { panel, DropOutline } };
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Header = header,
+            Content = FileSelection(device, chooseFiles)
+        }.Bind(AutomationProperties.NameProperty, device, nameof(device.DeviceName));
     }
 
-    private Grid FileActions()
+    private static StackPanel FileSelection(DeviceViewModel device, RoutedEventHandler chooseFiles)
     {
-        var actions = Columns(12, [Auto, Star, Auto],
-            ChooseFilesButton,
-            Detail().Centered().Bind(TextBlock.TextProperty, _model, nameof(_model.FileSummary))
-                .VisibleWhen(_model, nameof(_model.HasFiles)),
-            new Button
-            {
-                Content = Inline(8, Glyph("\uE724", 16), new TextBlock { Text = "发送" }),
-                Style = Style("AccentButtonStyle"),
-                Command = _model.SendCommand,
-                MinWidth = 90
-            }.VisibleWhen(_model, nameof(_model.IsSignedIn)));
-        actions.Padding = new Thickness(16, 12, 16, 12);
-        actions.BorderThickness = new Thickness(0, 1, 0, 0);
-        return actions.Themed(static grid =>
+        var sender = device.Sender;
+        var files = ItemList.Files(sender.Files, "待发送文件", 228)
+            .VisibleWhen(sender, nameof(sender.HasFiles))
+            .Bind(Control.IsEnabledProperty, sender, nameof(sender.CanEditFiles));
+        var choose = new Button
         {
-            grid.Background = Brush("CardBackgroundFillColorSecondaryBrush");
-            grid.BorderBrush = Brush("DividerStrokeColorDefaultBrush");
-        });
+            Tag = device,
+            Content = Inline(8, Glyph("\uE710", 14), new TextBlock { Text = "添加文件" })
+        }.OnClick(chooseFiles).Bind(Control.IsEnabledProperty, sender, nameof(sender.CanEditFiles));
+        var send = new Button
+        {
+            Content = Inline(8, Glyph("\uE724", 16), new TextBlock { Text = "发送" }),
+            Style = Style("AccentButtonStyle"),
+            Command = sender.SendCommand,
+            MinWidth = 88
+        }.Bind(AutomationProperties.HelpTextProperty, device, nameof(device.DeviceName));
+        return Stack(12,
+            files,
+            new ProgressBar().Named("正在读取文件信息")
+                .Bind(ProgressBar.IsIndeterminateProperty, sender, nameof(sender.IsReadingFiles))
+                .VisibleWhen(sender, nameof(sender.IsReadingFiles)),
+            Columns(12, [Star, Auto], choose, send));
     }
 }

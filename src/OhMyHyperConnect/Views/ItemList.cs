@@ -62,38 +62,52 @@ internal static class ItemList
         var list = new ListView
         {
             MaxHeight = maxHeight,
-            SelectionMode = ListViewSelectionMode.None,
-            ItemsSource = items
+            SelectionMode = ListViewSelectionMode.None
         }.Named(name);
 
-        // 由 WinUI 虚拟化容器，仅为可见项创建视图。回收时断开旧行和命令的引用。
-        list.ContainerContentChanging += (_, args) =>
+        // 在 WinUI 准备默认数据模板前直接提供完整的 C# 行，滚动时沿用回收的容器。
+        list.ChoosingItemContainer += (_, args) =>
         {
-            var container = args.ItemContainer;
+            var container = args.ItemContainer ?? new ListViewItem();
+            var item = items[args.ItemIndex];
+            container.ContentTemplate = null;
             container.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             container.Padding = new Thickness(0, 4, 0, 4);
-            container.Content = args.InRecycleQueue ? null : render((T)args.Item);
+            container.DataContext = item;
+            container.Content = render(item);
+            args.ItemContainer = container;
+            args.IsContainerPrepared = true;
+        };
+        list.ContainerContentChanging += (_, args) =>
+        {
+            if (!args.InRecycleQueue) return;
+            args.ItemContainer.Content = null;
+            args.ItemContainer.ClearValue(FrameworkElement.DataContextProperty);
             args.Handled = true;
         };
+        list.ItemsSource = items;
         return list;
     }
 
     private static Grid Row(FileItem item)
     {
+        var icon = Glyph("\uE8A5", 16).Themed(static glyph => glyph.Foreground = Brush("TextFillColorSecondaryBrush"));
         var name = Columns(0, [Star, Auto],
             new TextBlock { Text = item.Name, TextTrimming = TextTrimming.CharacterEllipsis },
-            new TextBlock { Text = item.Extension }).Tip(item.Path);
+            new TextBlock { Text = item.Extension }).Tip(item.Path).Centered();
         name.HorizontalAlignment = HorizontalAlignment.Left;
-        return Columns(10, [Auto, Star, Auto, Auto],
-            Glyph("\uE8A5", 16).Themed(static icon => icon.Foreground = Brush("TextFillColorSecondaryBrush")),
-            name.Centered(),
-            Detail(item.SizeText).Centered(),
-            new Button
-            {
-                Command = item.RemoveCommand,
-                Visibility = item.CanRemove ? Visibility.Visible : Visibility.Collapsed,
-                Style = Style("SubtleButtonStyle"),
-                Content = Glyph("\uE711", 12)
-            }.Tip("移除").Named(item.RemoveLabel));
+        var size = Detail(item.SizeText).Centered();
+        if (!item.CanRemove)
+        {
+            return Columns(10, [Auto, Star, Auto], icon, name, size);
+        }
+
+        var remove = new Button
+        {
+            Command = item.RemoveCommand,
+            Style = Style("SubtleButtonStyle"),
+            Content = Glyph("\uE711", 12)
+        }.Tip("移除").Named(item.RemoveLabel);
+        return Columns(10, [Auto, Star, Auto, Auto], icon, name, size, remove);
     }
 }

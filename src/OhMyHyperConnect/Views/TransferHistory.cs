@@ -28,6 +28,9 @@ internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler op
         };
     }
 
+    internal StackPanel ForCurrentDevice() =>
+        ItemList.Cards(8, model, nameof(model.DeviceTransfers), () => model.DeviceTransfers, TransferCard);
+
     internal StackPanel Recent(RoutedEventHandler showHistory) =>
         Stack(8,
             Columns(0, [Star, Auto],

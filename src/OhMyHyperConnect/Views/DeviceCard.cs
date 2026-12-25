@@ -2,7 +2,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
-using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Devices;
 using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
@@ -11,9 +10,9 @@ namespace OhMyHyperConnect.Views;
 
 internal static class DeviceCard
 {
-    internal static Border Create(DeviceViewModel? model, Action<TransferDevice> send)
+    internal static Border Create(DeviceViewModel? model, RoutedEventHandler chooseFiles)
     {
-        var files = new Button { Content = "发送文件", IsEnabled = model != null };
+        var files = new Button { Tag = model, Content = "发送文件", IsEnabled = model != null };
         var screen = new Button { Content = "开始投屏", IsEnabled = model != null };
         var clipboard = new ToggleSwitch
         {
@@ -21,7 +20,7 @@ internal static class DeviceCard
         }.Named("剪贴板互通");
         if (model != null)
         {
-            files.OnClick((_, _) => send(model.Device));
+            files.OnClick(chooseFiles).Bind(Control.IsEnabledProperty, model.Sender, nameof(model.Sender.CanEditFiles));
             screen.Bind(ContentControl.ContentProperty, model, nameof(model.ScreenAction))
                 .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
                 .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleScreen))

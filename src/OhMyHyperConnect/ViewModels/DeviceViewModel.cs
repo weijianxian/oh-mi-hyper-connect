@@ -6,8 +6,12 @@ namespace OhMyHyperConnect.ViewModels;
 
 internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
 
-[WinRT.GeneratedBindableCustomProperty]
-public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session)
+[WinRT.GeneratedBindableCustomProperty([
+    nameof(DeviceName), nameof(ClipboardEnabled), nameof(ClipboardStatus), nameof(CanToggleClipboard),
+    nameof(ScreenStatus), nameof(ScreenAction), nameof(CanToggleScreen), nameof(IsScreenConnecting)
+], [])]
+public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session,
+    FileSendViewModel sender)
     : ObservableObject, IAsyncDisposable
 {
     private const string ClipboardDescription = "在两台设备间同步新复制的文本";
@@ -22,6 +26,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     public partial TransferDevice Device { get; internal set; } = device;
 
     public string DeviceName => Device.Name;
+    internal FileSendViewModel Sender { get; } = sender;
 
     [ObservableProperty]
     public partial string ClipboardStatus { get; private set; } = ClipboardDescription;

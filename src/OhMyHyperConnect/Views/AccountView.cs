@@ -24,6 +24,16 @@ internal static class AccountView
             Detail().Bind(TextBlock.TextProperty, model, nameof(model.AccountStatus))
                 .VisibleWhen(model, nameof(model.ShowAccountStatus))).Centered();
 
+    internal static Border ConnectionPrompt(Button signIn) =>
+        Card(Columns(16, [Auto, Star, Auto],
+            Glyph("\uE77B", 22),
+            new TextBlock
+            {
+                Text = "登录小米账号，连接同一局域网内的设备。",
+                TextWrapping = TextWrapping.Wrap
+            }.Centered(),
+            signIn));
+
     internal static Button SignIn(RoutedEventHandler click) =>
         new Button { Content = "扫码登录", Style = Style("AccentButtonStyle") }.OnClick(click);
 

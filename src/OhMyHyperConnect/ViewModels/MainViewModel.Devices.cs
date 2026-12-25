@@ -11,6 +11,11 @@ public sealed partial class MainViewModel
     internal IReadOnlyList<RememberedDevice> DeviceChoices => _catalog.Choices;
     internal string? CurrentDeviceId => _catalog.Selected?.StableId;
     internal DeviceViewModel? CurrentDevice { get; private set; }
+    internal IReadOnlyList<TransferItemViewModel> DeviceTransfers => Transfers
+        .Where(item => item.DeviceId == CurrentDeviceId)
+        .Where((item, index) => index < 2 || item.IsActive)
+        .ToArray();
+
     public string DeviceTitle => _catalog.Selected?.Name ?? "我的设备";
     public bool HasDeviceTitle => _catalog.Selected != null;
     public bool HasNoDeviceTitle => !HasDeviceTitle;
@@ -46,6 +51,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(HasDeviceTitle));
         OnPropertyChanged(nameof(HasNoDeviceTitle));
         OnPropertyChanged(nameof(CurrentDevice));
+        OnPropertyChanged(nameof(DeviceTransfers));
         OnPropertyChanged(nameof(ShowCachedDevice));
         OnPropertyChanged(nameof(IsDeviceConnected));
         OnPropertyChanged(nameof(IsDeviceConnecting));

@@ -14,7 +14,6 @@ namespace OhMyHyperConnect.ViewModels;
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
     nameof(IsDeviceConnected), nameof(IsDeviceConnecting), nameof(IsDeviceOffline), nameof(DeviceConnectionStatus),
-    nameof(CanEditFiles), nameof(ShowDropHint), nameof(HasFiles), nameof(IsReadingFiles), nameof(FileSummary),
     nameof(HasTransfers), nameof(HasNoTransfers), nameof(HasError), nameof(Error)
 ], [])]
 public sealed partial class MainViewModel(
@@ -26,8 +25,8 @@ public sealed partial class MainViewModel(
     Func<TransferSnapshot, CancellationToken, Task<bool>> confirm,
     Action<Action> dispatch) : ObservableObject, IAsyncDisposable
 {
-    private const int MaxFileCount = 1000;
     private readonly Dictionary<Guid, TransferItemViewModel> _transfersById = [];
+    private readonly Dictionary<string, FileSendViewModel> _senders = new(StringComparer.Ordinal);
     private readonly List<Task> _disconnecting = [];
     private TransferSession? _session;
     private CancellationTokenSource? _profileCancellation;
@@ -35,7 +34,6 @@ public sealed partial class MainViewModel(
     private int _updateQueued;
 
     public string Destination { get; } = destination;
-    public ObservableCollection<FileItem> Files { get; } = [];
     public ObservableCollection<TransferItemViewModel> Transfers { get; } = [];
 
     [ObservableProperty]
@@ -44,7 +42,7 @@ public sealed partial class MainViewModel(
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSignedOut), nameof(AccountStatus), nameof(ShowAccountStatus))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(RefreshCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshCommand))]
     public partial bool IsSignedIn { get; private set; }
 
     [ObservableProperty]
@@ -57,10 +55,6 @@ public sealed partial class MainViewModel(
 
     [ObservableProperty]
     public partial BitmapImage? AccountAvatar { get; private set; }
-
-    [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
-    public partial TransferDevice? SelectedDevice { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasDevices), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress))]
@@ -82,16 +76,6 @@ public sealed partial class MainViewModel(
     [NotifyPropertyChangedFor(nameof(HasError))]
     public partial string? Error { get; set; }
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
-    public partial bool IsSending { get; private set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
-    public partial bool IsReadingFiles { get; private set; }
-
     public bool IsSignedOut => !IsSignedIn && !IsChangingAccount;
     public string AccountDisplayName => AccountNickname.Length == 0 ? "小米账号" : AccountNickname;
     public string AccountButtonName => AccountNickname.Length == 0 ? "小米账号设置" : $"{AccountNickname} 的小米账号设置";
@@ -107,12 +91,8 @@ public sealed partial class MainViewModel(
 
     public bool HasError => !string.IsNullOrEmpty(Error);
     public bool HasDevices => Devices.Count > 0;
-    public bool HasFiles => Files.Count > 0;
-    public bool ShowDropHint => Files.Count == 0;
     public bool HasTransfers => Transfers.Count > 0;
     public bool HasNoTransfers => !HasTransfers;
-    public bool CanEditFiles => !IsSending && !IsReadingFiles;
-    public string FileSummary => FileItem.Summary(Files);
     public bool ShowDiscoveryProgress => IsDiscovering && !HasDevices;
     public bool ShowDiscoveryHint => !IsDiscovering && (DiscoveryError is not null || !HasDevices);
     public string DiscoveryHint => DiscoveryError ?? "暂未发现设备。请确认两端已登录同一小米账号并连接同一局域网。";
@@ -255,9 +235,7 @@ public sealed partial class MainViewModel(
         var devices = _session.Devices;
         if (!Devices.SequenceEqual(devices))
         {
-            var id = SelectedDevice?.Id;
             Devices = devices;
-            SelectedDevice = devices.FirstOrDefault(device => device.Id == id);
             UpdateDeviceCards(devices);
             UpdateDeviceSelection();
         }
@@ -289,6 +267,7 @@ public sealed partial class MainViewModel(
             return;
         }
 
+        OnPropertyChanged(nameof(DeviceTransfers));
         // 互传页保留最近两条和全部进行中的任务，进度变化只更新原有卡片。
         var recent = Transfers.Where((item, index) => index < 2 || item.IsActive).ToArray();
         if (!RecentTransfers.SequenceEqual(recent))
@@ -302,16 +281,40 @@ public sealed partial class MainViewModel(
         // 设备列表刷新或改名时保留每台设备的会话。仅完整身份匹配时才沿用开关。
         var previous = DeviceCards.ToDictionary(card => card.Device.Id, StringComparer.Ordinal);
         var current = new List<DeviceViewModel>(devices.Count);
-        foreach (var device in devices)
+        foreach (var device in devices.DistinctBy(item => item.StableId, StringComparer.Ordinal))
         {
             if (previous.Remove(device.Id, out var card)) card.Device = device;
-            else card = new DeviceViewModel(device, openDevice(device));
+            else card = CreateDeviceCard(device);
+            card.Sender.Target = device;
             current.Add(card);
         }
         _disconnecting.RemoveAll(task => task.IsCompletedSuccessfully);
         foreach (var removed in previous.Values)
+        {
+            // 地址变化时新卡已绑定同一个发送清单，旧卡退出不能解除新连接。
+            var sender = removed.Sender;
+            if (sender.Target?.Id == removed.Device.Id)
+            {
+                sender.Target = null;
+                if (!sender.HasFiles && !sender.IsSending) _senders.Remove(removed.Device.StableId);
+            }
             _disconnecting.Add(removed.DisposeAsync().AsTask());
+        }
         DeviceCards = current;
+    }
+
+    private DeviceViewModel CreateDeviceCard(TransferDevice device)
+    {
+        if (!_senders.TryGetValue(device.StableId, out var sender))
+        {
+            var session = _session!;
+            sender = new FileSendViewModel(session, message =>
+            {
+                if (_session == session) Error = message;
+            });
+            _senders.Add(device.StableId, sender);
+        }
+        return new DeviceViewModel(device, openDevice(device), sender);
     }
 
     [RelayCommand(CanExecute = nameof(IsSignedIn))]
@@ -321,111 +324,6 @@ public sealed partial class MainViewModel(
         DiscoveryError = null;
         _cacheWrite = SaveDevicesAsync(_cacheWrite);
         _session?.Refresh();
-    }
-
-    public async Task AddFilesAsync(IEnumerable<string> paths, CancellationToken token)
-    {
-        if (!CanEditFiles)
-        {
-            return;
-        }
-
-        IsReadingFiles = true;
-        try
-        {
-            var known = Files.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var newPaths = paths.Where(known.Add).ToArray();
-            var additions = newPaths.Where(Path.IsPathFullyQualified).ToArray();
-            if (Files.Count + additions.Length > MaxFileCount)
-            {
-                Error = $"每次最多发送 {MaxFileCount} 个文件，请分批选择。";
-                return;
-            }
-            var files = await Task.Run(() => ReadFiles(additions, token), token);
-            token.ThrowIfCancellationRequested();
-            foreach (var file in files)
-            {
-                Files.Add(file);
-            }
-            FilesChanged();
-            Error = files.Count != newPaths.Length
-                ? "已跳过文件夹或无法读取的项目，请选择可访问的文件。"
-                : null;
-        }
-        finally
-        {
-            IsReadingFiles = false;
-        }
-    }
-
-    private List<FileItem> ReadFiles(string[] paths, CancellationToken token)
-    {
-        var files = new List<FileItem>();
-        foreach (var path in paths)
-        {
-            token.ThrowIfCancellationRequested();
-            try
-            {
-                var info = new FileInfo(path);
-                files.Add(new FileItem(new TransferFile(info.Name, info.Length), info.FullName, RemoveFile));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-            {
-                // 拖放时可能同时包含目录、失效的快捷方式或不可访问的文件。
-            }
-        }
-        return files;
-    }
-
-    private void RemoveFile(FileItem file)
-    {
-        if (CanEditFiles && Files.Remove(file))
-        {
-            FilesChanged();
-        }
-    }
-
-    private void FilesChanged()
-    {
-        OnPropertyChanged(nameof(HasFiles));
-        OnPropertyChanged(nameof(ShowDropHint));
-        OnPropertyChanged(nameof(FileSummary));
-        SendCommand.NotifyCanExecuteChanged();
-    }
-
-    private bool CanSend => IsSignedIn && SelectedDevice is not null && HasFiles && CanEditFiles;
-
-    [RelayCommand(CanExecute = nameof(CanSend))]
-    private async Task SendAsync(CancellationToken token)
-    {
-        if (!CanSend || _session is null || SelectedDevice is null)
-        {
-            return;
-        }
-
-        IsSending = true;
-        Error = null;
-        try
-        {
-            var paths = Files.Select(file => file.Path).ToArray();
-            var result = await _session.SendAsync(SelectedDevice, paths, token);
-            if (result.Progress.Phase == TransferPhase.Completed)
-            {
-                Files.Clear();
-                FilesChanged();
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-        catch (Exception)
-        {
-            Error = "无法发送，请检查文件和设备连接后重试。";
-        }
-        finally
-        {
-            IsSending = false;
-        }
     }
 
     private async Task StopSessionAsync()
@@ -443,8 +341,8 @@ public sealed partial class MainViewModel(
         AccountNickname = string.Empty;
         AccountAvatar = null;
         IsSignedIn = false;
-        SendCommand.Cancel();
         UpdateDeviceCards([]);
+        _senders.Clear();
         Devices = [];
         _catalog = new DeviceCatalog();
         UpdateDeviceSelection();
@@ -458,9 +356,6 @@ public sealed partial class MainViewModel(
             _cacheWrite = Task.FromResult<DeviceCacheSnapshot?>(null);
             _disconnecting.Clear();
             _profileWork = Task.CompletedTask;
-            if (SendCommand.ExecutionTask is { } sending)
-                await sending;
-            SelectedDevice = null;
             _transfersById.Clear();
             Transfers.Clear();
             RecentTransfers = [];
