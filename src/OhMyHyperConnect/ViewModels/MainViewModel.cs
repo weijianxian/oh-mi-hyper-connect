@@ -11,6 +11,7 @@ namespace OhMyHyperConnect.ViewModels;
 [WinRT.GeneratedBindableCustomProperty([
     nameof(AccountNickname), nameof(AccountAvatar), nameof(AccountDisplayName), nameof(AccountButtonName),
     nameof(AccountStatus), nameof(ShowAccountStatus), nameof(IsChangingAccount), nameof(IsSignedIn), nameof(IsSignedOut),
+    nameof(Destination), nameof(CanUseReceiveFolder), nameof(AutoReceive), nameof(CanChangeAutoReceive),
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
     nameof(RememberedClipboardEnabled),
@@ -20,6 +21,7 @@ namespace OhMyHyperConnect.ViewModels;
 public sealed partial class MainViewModel(
     ITransferAccount account,
     IDeviceCache deviceCache,
+    IReceiveSettingsStore receiveSettings,
     ITransferTransport transport,
     Func<TransferDevice, DeviceSession> openDevice,
     string destination,
@@ -34,7 +36,6 @@ public sealed partial class MainViewModel(
     private Task _profileWork = Task.CompletedTask;
     private int _updateQueued;
 
-    public string Destination { get; } = destination;
     public ObservableCollection<TransferItemViewModel> Transfers { get; } = [];
 
     [ObservableProperty]
@@ -102,6 +103,8 @@ public sealed partial class MainViewModel(
     {
         try
         {
+            Destination = await Task.Run(() => receiveSettings.LoadReceiveFolderAsync(token), token) ?? Destination;
+            CanUseReceiveFolder = true;
             if (await Task.Run(() => account.RestoreAsync(token), token))
             {
                 token.ThrowIfCancellationRequested();
@@ -131,10 +134,12 @@ public sealed partial class MainViewModel(
     private async Task StartSessionAsync(CancellationToken token)
     {
         var cached = await LoadDevicesAsync(token);
+        var autoReceive = await Task.Run(() => receiveSettings.LoadAutoReceiveAsync(token), token);
         token.ThrowIfCancellationRequested();
         try
         {
-            _session = new TransferSession(transport, Destination, confirm);
+            _session = new TransferSession(transport, Destination, confirm) { AutoReceive = autoReceive };
+            AutoReceive = autoReceive;
             _catalog = new DeviceCatalog(cached);
             UpdateDeviceSelection();
             ReadSnapshot();
@@ -143,6 +148,7 @@ public sealed partial class MainViewModel(
             _session.Start();
             IsSignedIn = true;
             Error = null;
+            CanChangeAutoReceive = true;
             // 扫码框关闭会取消它的令牌，账号资料应跟随整个登录会话。
             _profileCancellation = new CancellationTokenSource();
             _profileWork = LoadProfileAsync(_profileCancellation.Token);
@@ -150,7 +156,7 @@ public sealed partial class MainViewModel(
         catch (Exception)
         {
             await StopSessionAsync();
-            Error = "无法启动互传，请检查下载目录与网络连接后重新登录。";
+            Error = "无法启动互传，请检查接收位置与网络连接后重新登录。";
         }
     }
 
@@ -342,6 +348,8 @@ public sealed partial class MainViewModel(
         using var profileCancellation = _profileCancellation;
         _profileCancellation = null;
         var cancelProfile = profileCancellation?.CancelAsync() ?? Task.CompletedTask;
+        CanChangeAutoReceive = false;
+        AutoReceive = false;
         AccountNickname = string.Empty;
         AccountAvatar = null;
         IsSignedIn = false;
@@ -352,7 +360,7 @@ public sealed partial class MainViewModel(
         UpdateDeviceSelection();
         try
         {
-            await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork,
+            await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork, _autoReceiveWrite,
                 SaveDevicesAsync(_cacheWrite), Task.WhenAll(_disconnecting));
         }
         finally
@@ -360,6 +368,7 @@ public sealed partial class MainViewModel(
             _cacheWrite = Task.FromResult<DeviceCacheSnapshot?>(null);
             _disconnecting.Clear();
             _profileWork = Task.CompletedTask;
+            _autoReceiveWrite = Task.CompletedTask;
             _transfersById.Clear();
             Transfers.Clear();
             RecentTransfers = [];

@@ -63,7 +63,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
         var transport = new XiaomiTransferTransport(account);
         var clipboard = new WindowsTextClipboard(dispatcher);
         var cloud = new CloudBridge(new XiaomiCloudDrive(), new WindowsCloudFiles(), new CloudLocationStore());
-        _window = new MainWindow(account, account, transport,
+        _window = new MainWindow(account, deviceCache: account, receiveSettings: account, transport,
             device => new DeviceSession(device, transport, clipboard), cloud);
         _window.Closed += (_, _) =>
         {

@@ -41,8 +41,8 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
     }
 
     public async Task<IReadOnlyList<string>> ReceiveAsync(
-        TransferDevice device, string destination, Action<TransferDevice> authenticated,
-        Func<IReadOnlyList<TransferFile>, Task<bool>> confirm, Action<TransferProgress> report,
+        TransferDevice device, Action<TransferDevice> authenticated,
+        Func<IReadOnlyList<TransferFile>, Task<string?>> confirm, Action<TransferProgress> report,
         CancellationToken cancellationToken)
     {
         try
@@ -57,7 +57,7 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
             {
                 StableId = client.PeerFullId
             });
-            return await client.ReceiveFilesAsync(destination, confirm, report, cancellationToken);
+            return await client.ReceiveFilesAsync(confirm, report, cancellationToken);
         }
         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {

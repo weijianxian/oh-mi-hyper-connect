@@ -9,8 +9,9 @@ namespace OhMyHyperConnect.Dialogs;
 
 public sealed partial class ReceiveDialog : ContentDialog
 {
-    public ReceiveDialog(TransferSnapshot offer, string destination)
+    public ReceiveDialog(TransferSnapshot offer)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(offer.Destination);
         var files = offer.Files.Select(file => new FileItem(file)).ToArray();
         Style = Ui.Style("DefaultContentDialogStyle");
         Title = "接收文件？";
@@ -25,6 +26,6 @@ public sealed partial class ReceiveDialog : ContentDialog
             ItemList.Files(files, "对方发送的文件", 220),
             Stack(4,
                 Heading("保存到"),
-                new TextBlock { Text = destination, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true }));
+                new TextBlock { Text = offer.Destination, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true }));
     }
 }

@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media.Imaging;
 using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
@@ -12,7 +13,8 @@ internal sealed class SettingsPage
     internal Button SignInButton { get; }
     internal Button SignOutButton { get; }
 
-    internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder)
+    internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder,
+        RoutedEventHandler changeFolder)
     {
         SignInButton = AccountView.SignIn(account).VisibleWhen(model, nameof(model.IsSignedOut));
         SignOutButton = new Button { Content = "退出登录" }.OnClick(account)
@@ -23,11 +25,30 @@ internal sealed class SettingsPage
             new Grid { Children = { SignInButton, SignOutButton } }.Centered()));
         var computer = Card(Columns(16, [Auto, Star],
             Glyph("\uE7F4", 22),
-            Setting("本机名称", Environment.MachineName)));
-        var folder = Card(Columns(16, [Auto, Star, Auto],
+            Setting("本机名称", Detail(Environment.MachineName))));
+        var path = Detail()
+            .Bind(TextBlock.TextProperty, model, nameof(model.Destination))
+            .Bind(ToolTipService.ToolTipProperty, model, nameof(model.Destination));
+        path.MaxLines = 2;
+        path.TextTrimming = TextTrimming.CharacterEllipsis;
+        var folder = Card(Columns(16, [Auto, Star],
             Glyph("\uE8B7", 22),
-            Setting("接收位置", model.Destination).Tip(model.Destination),
-            new Button { Content = "打开文件夹" }.OnClick(openFolder)));
+            Stack(8, Setting("接收位置", path),
+                Inline(8,
+                    new Button { Content = "更改位置" }.OnClick(changeFolder)
+                        .Bind(Control.IsEnabledProperty, model, nameof(model.CanUseReceiveFolder)),
+                    new Button { Content = "打开文件夹" }.OnClick(openFolder)
+                        .Bind(Control.IsEnabledProperty, model, nameof(model.CanUseReceiveFolder))
+                        .Bind(ToolTipService.ToolTipProperty, model, nameof(model.Destination))))));
+        const string autoReceiveLabel = "自动接收同账号设备的文件";
+        var autoReceive = Card(Columns(16, [Auto, Star, Auto],
+            Glyph("\uE896", 22),
+            Stack(3,
+                new TextBlock { Text = autoReceiveLabel, TextWrapping = TextWrapping.Wrap },
+                Detail("登录小米账号后可开启").VisibleWhen(model, nameof(model.IsSignedOut))).Centered(),
+            new ToggleSwitch { MinWidth = 0, OnContent = "", OffContent = "" }.Named(autoReceiveLabel)
+                .Bind(Control.IsEnabledProperty, model, nameof(model.CanChangeAutoReceive))
+                .Bind(ToggleSwitch.IsOnProperty, model, nameof(model.AutoReceive), BindingMode.TwoWay)));
         var about = Card(Columns(16, [Auto, Star],
             new Image
             {
@@ -35,17 +56,16 @@ internal sealed class SettingsPage
                 Width = 44,
                 Height = 44
             },
-            Setting("Oh My Hyper Connect", $"版本 {typeof(App).Assembly.GetName().Version?.ToString(3)}")));
+            Setting("Oh My Hyper Connect", Detail($"版本 {typeof(App).Assembly.GetName().Version?.ToString(3)}"))));
 
         View = Page(Stack(24,
             Stack(8, Heading("账号和设备"), Stack(4, identity, computer)),
-            Stack(8, Heading("文件互传"), folder),
+            Stack(8, Heading("文件互传"), Stack(4, folder, autoReceive)),
             Stack(8, Heading("关于"), about)));
     }
 
-    private static StackPanel Setting(string name, string value)
+    private static StackPanel Setting(string name, TextBlock detail)
     {
-        var detail = Detail(value);
         detail.IsTextSelectionEnabled = true;
         return Stack(3, new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap }, detail).Centered();
     }

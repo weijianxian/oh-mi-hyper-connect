@@ -98,8 +98,8 @@ internal static class MiExpressTransfer
     }
 
     internal static async Task<IReadOnlyList<string>> ReceiveAsync(
-        IXiaomiMediaChannel media, IPAddress localIp, IPAddress peerIp, string destination,
-        Func<IReadOnlyList<TransferFile>, Task<bool>> confirm, Action<TransferProgress> report,
+        IXiaomiMediaChannel media, IPAddress localIp, IPAddress peerIp,
+        Func<IReadOnlyList<TransferFile>, Task<string?>> confirm, Action<TransferProgress> report,
         CancellationToken cancellationToken)
     {
         var saved = new List<string>();
@@ -117,7 +117,8 @@ internal static class MiExpressTransfer
             var remaining = ParseManifest(offer);
             var files = remaining.Values.Select(item => item.FileInfo).ToArray();
             var total = files.Sum(file => file.Size);
-            if (!await confirm(files).WaitAsync(token))
+            var destination = await confirm(files).WaitAsync(token);
+            if (destination is null)
             {
                 await control.SendBytesAsync(
                     XiaomiLyraProtocol.EncodeFileRequestResponse(offer.RequestId, accept: false), token);

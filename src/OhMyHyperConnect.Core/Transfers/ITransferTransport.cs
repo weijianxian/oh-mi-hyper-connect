@@ -12,12 +12,14 @@ public interface ITransferTransport
         Action<TransferProgress> report,
         CancellationToken cancellationToken);
 
-    /// <summary>完成同账号认证后，通过 authenticated 提供可用于发送的设备身份。</summary>
+    /// <summary>
+    /// 完成同账号认证后，通过 authenticated 提供可用于发送的设备身份。
+    /// 收到清单后调用 confirm，返回本次确认的保存目录，返回 null 表示拒收。
+    /// </summary>
     Task<IReadOnlyList<string>> ReceiveAsync(
         TransferDevice device,
-        string destination,
         Action<TransferDevice> authenticated,
-        Func<IReadOnlyList<TransferFile>, Task<bool>> confirm,
+        Func<IReadOnlyList<TransferFile>, Task<string?>> confirm,
         Action<TransferProgress> report,
         CancellationToken cancellationToken);
 }

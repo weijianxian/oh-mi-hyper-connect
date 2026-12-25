@@ -11,6 +11,8 @@ public sealed class TransferSession : IAsyncDisposable
 {
     private readonly ITransferTransport _transport;
     private readonly Func<TransferSnapshot, CancellationToken, Task<bool>> _confirm;
+    private string _destination;
+    private bool _autoReceive;
     private readonly Lock _gate = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _refresh = new(0, 1);
@@ -31,13 +33,28 @@ public sealed class TransferSession : IAsyncDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(destination);
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _confirm = confirm ?? throw new ArgumentNullException(nameof(confirm));
-        Destination = destination;
+        _destination = destination;
     }
 
     internal TimeSpan ConfirmationTimeout { get; init; } = TimeSpan.FromSeconds(45);
     internal TimeSpan DiscoveryInterval { get; init; } = TimeSpan.FromSeconds(10);
     internal TimeSpan InitialRetryDelay { get; init; } = TimeSpan.FromSeconds(5);
-    public string Destination { get; }
+    public string Destination
+    {
+        get { lock (_gate) return _destination; }
+        set
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(value);
+            lock (_gate) _destination = value;
+        }
+    }
+
+    public bool AutoReceive
+    {
+        get { lock (_gate) return _autoReceive; }
+        set { lock (_gate) _autoReceive = value; }
+    }
+
     public IReadOnlyList<TransferDevice> Devices { get { lock (_gate) return _devices; } }
     public bool IsAuthenticating
     {
@@ -236,26 +253,32 @@ public sealed class TransferSession : IAsyncDisposable
             Changed?.Invoke();
         }
 
-        Task<bool> OfferAsync(IReadOnlyList<TransferFile> files)
+        Task<string?> OfferAsync(IReadOnlyList<TransferFile> files)
         {
+            TransferSnapshot offer;
             lock (_gate)
             {
                 if (requestToken.IsCancellationRequested || transfer != null ||
                     !receiver.Connected || receiver.AuthenticatedDevice is not { } peer)
-                    return Task.FromResult(false);
-                var progress = new TransferProgress(TransferPhase.WaitingForConfirmation, 0, files.Sum(f => f.Size));
-                var snapshot = new TransferSnapshot(Guid.NewGuid(), TransferDirection.Receive,
-                    peer, [.. files], progress, Destination);
-                transfer = new Transfer(snapshot, request);
+                    return Task.FromResult<string?>(null);
+                // 监听可能早于设置变更。收到已认证设备的清单时固定确认方式和整批文件的目录。
+                var phase = _autoReceive ? TransferPhase.Transferring : TransferPhase.WaitingForConfirmation;
+                offer = new TransferSnapshot(Guid.NewGuid(), TransferDirection.Receive,
+                    peer, [.. files], new TransferProgress(phase, 0, files.Sum(f => f.Size)), _destination);
+                transfer = new Transfer(offer, request);
                 _transfers.Add(transfer);
             }
-            return ConfirmAsync(transfer, requestToken);
+            if (offer.Progress.Phase == TransferPhase.WaitingForConfirmation)
+                return ConfirmAsync(transfer, requestToken);
+
+            Changed?.Invoke();
+            return Task.FromResult(requestToken.IsCancellationRequested ? null : offer.Destination);
         }
 
         Exception? failure = null;
         try
         {
-            await _transport.ReceiveAsync(device, Destination, Authenticated, OfferAsync,
+            await _transport.ReceiveAsync(device, Authenticated, OfferAsync,
                 progress => { if (transfer != null) Report(transfer, progress); }, requestToken);
         }
         catch (Exception error)
@@ -274,13 +297,13 @@ public sealed class TransferSession : IAsyncDisposable
         return result.Progress.Phase;
     }
 
-    private async Task<bool> ConfirmAsync(Transfer transfer, CancellationToken token)
+    private async Task<string?> ConfirmAsync(Transfer transfer, CancellationToken token)
     {
         var offer = transfer.Snapshot;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(ConfirmationTimeout);
         Changed?.Invoke();
-        if (token.IsCancellationRequested) return false;
+        if (token.IsCancellationRequested) return null;
         bool accepted = false;
         try
         {
@@ -288,19 +311,20 @@ public sealed class TransferSession : IAsyncDisposable
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
 
-        if (token.IsCancellationRequested) return false;
+        if (token.IsCancellationRequested) return null;
         if (timeout.IsCancellationRequested)
         {
             Finish(transfer, new TimeoutException(), false);
-            return false;
+            return null;
         }
         if (!accepted)
         {
             Finish(transfer, new TransferDeclinedException(), false);
-            return false;
+            return null;
         }
 
-        return Report(transfer, offer.Progress with { Phase = TransferPhase.Transferring });
+        return Report(transfer, offer.Progress with { Phase = TransferPhase.Transferring })
+            ? offer.Destination : null;
     }
 
     public Task<TransferSnapshot> SendAsync(TransferDevice device, IReadOnlyList<string> paths,

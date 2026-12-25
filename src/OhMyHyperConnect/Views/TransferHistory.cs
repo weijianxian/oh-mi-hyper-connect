@@ -58,7 +58,8 @@ internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler op
             {
                 new Button { Content = "取消", Command = item.CancelCommand }
                     .VisibleWhen(item, nameof(item.IsActive)),
-                new Button { Content = "打开文件夹" }.OnClick(openFolder)
+                new Button { Content = "打开文件夹", Tag = item.Destination }.OnClick(openFolder)
+                    .Tip(item.Destination ?? string.Empty)
                     .VisibleWhen(item, nameof(item.Received))
             }
         };

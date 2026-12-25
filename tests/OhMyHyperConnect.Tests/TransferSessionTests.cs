@@ -94,7 +94,7 @@ public sealed class TransferSessionTests
         };
         var call = await ListenAsync(session, transport);
         call.Connected();
-        Assert.IsTrue(await call.Confirm([new("file", 10)]));
+        Assert.AreEqual(Destination, await call.Confirm([new("file", 10)]));
         call.Reply.SetException(new EndOfStreamException());
         await UntilAsync(session, () => session.Devices.Count == 0 && !session.IsAuthenticating);
         Assert.AreEqual(TransferPhase.Failed, session.Transfers.Single().Progress.Phase);
@@ -255,7 +255,7 @@ public sealed class TransferSessionTests
         var first = await ListenAsync(session, transport);
         first.Connected();
         Assert.IsEmpty(session.Transfers);
-        Assert.IsFalse(await first.Confirm([new("拒收.txt", 1)]));
+        Assert.IsNull(await first.Confirm([new("拒收.txt", 1)]));
         first.Reply.SetException(new TransferDeclinedException());
         var second = await NextAsync(transport.Receives);
         var declined = session.Transfers.Single();
@@ -264,13 +264,12 @@ public sealed class TransferSessionTests
         first.Report(new(TransferPhase.Transferring, 1, 1));
         second.Connected();
         TransferFile[] files = [new("empty", 0), new("data", 17)];
-        Assert.IsTrue(await second.Confirm(files));
+        Assert.AreEqual(Destination, await second.Confirm(files));
         files[0] = new TransferFile("changed", 1);
         var offer = offers[1];
         Assert.AreEqual(TransferPhase.WaitingForConfirmation, offer.Progress.Phase);
         Assert.AreEqual(TransferDirection.Receive, offer.Direction);
         Assert.AreEqual(Phone, offer.Device);
-        Assert.AreEqual(Destination, second.Destination);
         Assert.AreEqual(Destination, offer.Destination);
         Assert.AreEqual("empty", offer.Files[0].Name);
         Assert.AreEqual(17L, offer.Progress.TotalBytes);
@@ -281,6 +280,123 @@ public sealed class TransferSessionTests
         await NextAsync(transport.Receives);
         Assert.AreEqual(TransferPhase.Completed, session.Transfers.Single(item => item.Id == offer.Id).Progress.Phase);
         Assert.AreSame(declined, session.Transfers.Single(item => item.Id == declined.Id));
+    }
+
+    [TestMethod]
+    public async Task ConcurrentReceivesKeepTheDirectoryShownForEachOffer()
+    {
+        var transport = new FakeTransport();
+        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var offers = new List<TransferSnapshot>();
+        await using var session = new TransferSession(transport, Destination, (offer, _) =>
+        {
+            offers.Add(offer);
+            return offers.Count == 1 ? answer.Task : Task.FromResult(true);
+        });
+        session.Start();
+        (await NextAsync(transport.Scans)).SetResult([Phone, new("tablet", "平板")]);
+        var first = await NextAsync(transport.Receives);
+        var second = await NextAsync(transport.Receives);
+        first.Connected();
+        second.Connected();
+
+        var pending = first.Confirm([new("A.txt", 2)]);
+        const string next = @"C:\fake\第二个目录";
+        session.Destination = next;
+        Assert.AreEqual(next, await second.Confirm([new("B.txt", 3)]));
+        answer.SetResult(true);
+        Assert.AreEqual(Destination, await pending.WaitAsync(Limit));
+        Assert.AreEqual(Destination, offers[0].Destination);
+        Assert.AreEqual(next, offers[1].Destination);
+
+        const string last = @"C:\fake\第三个目录";
+        session.Destination = last;
+        first.Report(new(TransferPhase.Verifying, 2, 2));
+        second.Report(new(TransferPhase.Transferring, 1, 3));
+        first.Reply.SetResult([Path.Combine(Destination, "A.txt")]);
+        second.Reply.SetResult([Path.Combine(next, "B.txt")]);
+        var listener = await NextAsync(transport.Receives);
+        await NextAsync(transport.Receives);
+        foreach (var offer in offers)
+        {
+            var saved = session.Transfers.Single(item => item.Id == offer.Id);
+            Assert.AreEqual(TransferPhase.Completed, saved.Progress.Phase);
+            Assert.AreEqual(offer.Destination, saved.Destination);
+        }
+        listener.Connected();
+        Assert.AreEqual(last, await listener.Confirm([new("C.txt", 1)]));
+    }
+
+    [TestMethod]
+    public async Task AutoReceiveOnlySkipsConfirmationForNewAuthenticatedOffers()
+    {
+        var transport = new FakeTransport();
+        var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int prompts = 0;
+        await using var session = new TransferSession(transport, Destination, (_, _) =>
+        {
+            prompts++;
+            return decision.Task;
+        });
+        Assert.IsFalse(session.AutoReceive);
+        var first = await ListenAsync(session, transport);
+        first.Connected();
+        var pending = first.Confirm([new("拒收.txt", 1)]);
+        session.AutoReceive = true;
+        Assert.AreEqual(TransferPhase.WaitingForConfirmation, session.Transfers.Single().Progress.Phase);
+        decision.SetResult(false);
+        Assert.IsNull(await pending.WaitAsync(Limit));
+        first.Reply.SetException(new TransferDeclinedException());
+
+        var next = await NextAsync(transport.Receives);
+        Assert.AreEqual(TransferPhase.Declined, session.Transfers.Single().Progress.Phase);
+        Assert.IsNull(await next.Confirm([new("未经认证.txt", 1)]));
+        Assert.HasCount(1, session.Transfers);
+        var peer = Phone with { Id = "verified" };
+        next.Authenticate(peer);
+        Assert.AreEqual(Destination, await next.Confirm([new("已认证.txt", 3)]));
+        Assert.IsNull(await next.Confirm([new("重复.txt", 1)]));
+        Assert.AreEqual(1, prompts);
+        var active = session.Transfers.Last();
+        Assert.AreEqual(peer, active.Device);
+        Assert.AreEqual(TransferPhase.Transferring, active.Progress.Phase);
+        session.AutoReceive = false;
+        next.Report(new(TransferPhase.Verifying, 3, 3));
+        Assert.IsFalse(session.Transfers.Last().IsFinished);
+        next.Reply.SetResult(["已认证.txt"]);
+
+        var manual = await NextAsync(transport.Receives);
+        Assert.AreEqual(TransferPhase.Completed, session.Transfers.Last().Progress.Phase);
+        manual.Connected();
+        Assert.IsNull(await manual.Confirm([new("再次确认.txt", 2)]));
+        Assert.AreEqual(2, prompts);
+    }
+
+    [TestMethod]
+    public async Task AutoReceiveCanBeCancelledBeforeOrDuringWriting()
+    {
+        var transport = new FakeTransport();
+        await using var session = new TransferSession(transport, Destination,
+            (_, _) => throw new AssertFailedException("自动接收不应弹出确认框。")) { AutoReceive = true };
+        var first = await ListenAsync(session, transport);
+        first.Connected();
+        void CancelImmediately()
+        {
+            if (session.Transfers.LastOrDefault() is { IsFinished: false } transfer)
+                session.Cancel(transfer.Id);
+        }
+        session.Changed += CancelImmediately;
+        Assert.IsNull(await first.Confirm([new("取消.txt", 1)]));
+        session.Changed -= CancelImmediately;
+        var second = await NextAsync(transport.Receives);
+        Assert.AreEqual(TransferPhase.Cancelled, session.Transfers.Single().Progress.Phase);
+        second.Connected();
+        Assert.AreEqual(Destination, await second.Confirm([new("进行中.txt", 5)]));
+        second.Report(new(TransferPhase.Transferring, 3, 5));
+        session.Cancel(session.Transfers.Last().Id);
+        await NextAsync(transport.Receives);
+        Assert.AreEqual(TransferPhase.Cancelled, session.Transfers.Last().Progress.Phase);
+        Assert.AreEqual(3L, session.Transfers.Last().Progress.BytesTransferred);
     }
 
     [TestMethod]
@@ -318,8 +434,8 @@ public sealed class TransferSessionTests
         var newDecision = next.Confirm([new("next", 0)]);
         Assert.IsFalse(dialog.IsCancellationRequested);
         answer.SetResult(true);
-        Assert.IsFalse(await decision.WaitAsync(Limit));
-        Assert.IsTrue(await newDecision.WaitAsync(Limit));
+        Assert.IsNull(await decision.WaitAsync(Limit));
+        Assert.AreEqual(Destination, await newDecision.WaitAsync(Limit));
         first.Report(new(TransferPhase.Transferring, 8, 8));
         Assert.AreSame(finished, session.Transfers.Single(item => item.Id == id));
         Assert.AreEqual(TransferPhase.Transferring, session.Transfers.Single(item => item.Id != id).Progress.Phase);
@@ -342,8 +458,8 @@ public sealed class TransferSessionTests
         session.Cancel(offer.Id);
         var replacement = await NextAsync(transport.Receives);
         dialog.SetResult(true);
-        Assert.IsFalse(await decision.WaitAsync(Limit));
-        Assert.IsFalse(await incoming.Confirm([new("late", 1)]));
+        Assert.IsNull(await decision.WaitAsync(Limit));
+        Assert.IsNull(await incoming.Confirm([new("late", 1)]));
         Assert.AreEqual(TransferPhase.Cancelled, session.Transfers.Single(item => item.Id == offer.Id).Progress.Phase);
         Assert.IsFalse(replacement.Token.IsCancellationRequested);
         Assert.IsFalse(outgoing.Token.IsCancellationRequested);
@@ -353,7 +469,7 @@ public sealed class TransferSessionTests
     }
 
     [TestMethod]
-    public async Task ConfirmationDeadlineReturnsFalseAndPreservesTimeoutAfterProtocolDecline()
+    public async Task ConfirmationDeadlineReturnsNoDirectoryAndPreservesTimeoutAfterProtocolDecline()
     {
         var transport = new FakeTransport();
         CancellationToken dialog = default;
@@ -369,7 +485,7 @@ public sealed class TransferSessionTests
         };
         var call = await ListenAsync(session, transport);
         call.Connected();
-        Assert.IsFalse(await call.Confirm([new("file", 3)]).WaitAsync(Limit));
+        Assert.IsNull(await call.Confirm([new("file", 3)]).WaitAsync(Limit));
         Assert.IsTrue(dialog.IsCancellationRequested);
         call.Reply.SetException(new TransferDeclinedException());
         answer.SetResult(true);
@@ -409,7 +525,7 @@ public sealed class TransferSessionTests
             var stopping = session.DisposeAsync().AsTask();
             var stoppingAgain = session.DisposeAsync().AsTask();
             await Task.WhenAll(close.Task, sendCancelled.Task).WaitAsync(Limit);
-            Assert.IsFalse(await decision.WaitAsync(Limit));
+            Assert.IsNull(await decision.WaitAsync(Limit));
             Assert.IsTrue(receive.Token.IsCancellationRequested);
             Assert.IsTrue(send.Token.IsCancellationRequested);
             Assert.IsFalse(stopping.IsCompleted);
@@ -428,8 +544,9 @@ public sealed class TransferSessionTests
 
         await using var replacement = new TransferSession(transport, "other", Accept);
         var fresh = await ListenAsync(replacement, transport);
-        Assert.AreEqual("other", fresh.Destination);
         Assert.IsEmpty(replacement.Transfers);
+        fresh.Connected();
+        Assert.AreEqual("other", await fresh.Confirm([new("another", 1)]));
     }
 
     private static Task<bool> Accept(TransferSnapshot _, CancellationToken token) => Task.FromResult(true);
@@ -467,8 +584,8 @@ public sealed class TransferSessionTests
         public TaskCompletionSource Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private sealed record Incoming(TransferDevice Device, string Destination, Action<TransferDevice> Authenticate,
-        Func<IReadOnlyList<TransferFile>, Task<bool>> Confirm, Action<TransferProgress> Report, CancellationToken Token)
+    private sealed record Incoming(TransferDevice Device, Action<TransferDevice> Authenticate,
+        Func<IReadOnlyList<TransferFile>, Task<string?>> Confirm, Action<TransferProgress> Report, CancellationToken Token)
     {
         public void Connected() => Authenticate(Device);
         public TaskCompletionSource<IReadOnlyList<string>> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -498,11 +615,11 @@ public sealed class TransferSessionTests
             finally { await Drain; }
         }
 
-        public async Task<IReadOnlyList<string>> ReceiveAsync(TransferDevice device, string destination,
-            Action<TransferDevice> authenticated, Func<IReadOnlyList<TransferFile>, Task<bool>> confirm,
+        public async Task<IReadOnlyList<string>> ReceiveAsync(TransferDevice device,
+            Action<TransferDevice> authenticated, Func<IReadOnlyList<TransferFile>, Task<string?>> confirm,
             Action<TransferProgress> report, CancellationToken cancellationToken)
         {
-            var call = new Incoming(device, destination, authenticated, confirm, report, cancellationToken);
+            var call = new Incoming(device, authenticated, confirm, report, cancellationToken);
             Receives.Writer.TryWrite(call);
             try { return await call.Reply.Task.WaitAsync(cancellationToken); }
             finally { await Drain; }

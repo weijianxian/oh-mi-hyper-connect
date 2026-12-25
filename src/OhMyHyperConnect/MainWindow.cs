@@ -24,12 +24,12 @@ public sealed partial class MainWindow : Window
     private Task _accountWork = Task.CompletedTask;
     private bool _closing;
 
-    public MainWindow(ITransferAccount account, IDeviceCache deviceCache, ITransferTransport transport,
-        Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud)
+    public MainWindow(ITransferAccount account, IDeviceCache deviceCache, IReceiveSettingsStore receiveSettings,
+        ITransferTransport transport, Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud)
     {
         var dispatcher = DispatcherQueue;
-        var destination = UserDataPaths.GetDefault().Downloads;
-        ViewModel = new MainViewModel(account, deviceCache, transport, openDevice, destination, ConfirmAsync,
+        var destination = UserDataPaths.GetDefault().Documents;
+        ViewModel = new MainViewModel(account, deviceCache, receiveSettings, transport, openDevice, destination, ConfirmAsync,
             action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
@@ -39,7 +39,7 @@ public sealed partial class MainWindow : Window
         _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop, ShowHistory_Click);
         _history = history.All();
         _cloudPage = CreateCloudPage(cloud);
-        _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click);
+        _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click);
         _navigation = CreateNavigation();
         _root = BuildShell();
         _root.Loaded += Root_Loaded;
@@ -157,7 +157,7 @@ public sealed partial class MainWindow : Window
         using var request = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
         try
         {
-            var dialog = new ReceiveDialog(offer, offer.Destination ?? ViewModel.Destination);
+            var dialog = new ReceiveDialog(offer);
             var result = await ShowDialogAsync(dialog, request.Token);
             return !_closing && result == ContentDialogResult.Primary && !request.IsCancellationRequested;
         }
@@ -271,13 +271,42 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OpenFolder_Click(object sender, RoutedEventArgs args)
+    private async void ChangeFolder_Click(object sender, RoutedEventArgs args)
     {
+        if (_closing || !ViewModel.CanUseReceiveFolder || !_dialogGate.Wait(0)) return;
         try
         {
             var token = _lifetime.Token;
-            await Task.Run(() => Directory.CreateDirectory(ViewModel.Destination), token);
-            var folder = await StorageFolder.GetFolderFromPathAsync(ViewModel.Destination).AsTask(token);
+            var picker = new FolderPicker(AppWindow.Id)
+            {
+                Title = "选择文件互传接收位置",
+                CommitButtonText = "选择文件夹"
+            };
+            var folder = await picker.PickSingleFolderAsync().AsTask(token);
+            if (folder != null) await ViewModel.ChangeReceiveFolderAsync(folder.Path, token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+            ViewModel.Error = MainViewModel.ReceiveFolderError;
+        }
+        finally
+        {
+            _dialogGate.Release();
+        }
+    }
+
+    private async void OpenFolder_Click(object sender, RoutedEventArgs args)
+    {
+        if (_closing) return;
+        var destination = sender is Button { Tag: string path } ? path : ViewModel.Destination;
+        try
+        {
+            var token = _lifetime.Token;
+            await Task.Run(() => Directory.CreateDirectory(destination), token);
+            var folder = await StorageFolder.GetFolderFromPathAsync(destination).AsTask(token);
             if (!await Launcher.LaunchFolderAsync(folder).AsTask(token))
             {
                 ViewModel.Error = "无法打开接收目录，请在文件资源管理器中查看。";
@@ -288,7 +317,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception)
         {
-            ViewModel.Error = "无法打开接收目录，请检查下载文件夹的访问权限。";
+            ViewModel.Error = "无法打开接收目录，请检查文件夹位置和访问权限。";
         }
     }
 

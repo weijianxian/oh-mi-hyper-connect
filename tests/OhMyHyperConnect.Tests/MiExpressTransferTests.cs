@@ -14,7 +14,7 @@ public sealed class MiExpressTransferTests : IDisposable
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("omhc-loopback-");
     private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(20));
     private CancellationToken Token => _deadline.Token;
-    private string Destination => Path.Combine(_directory.FullName, "下载");
+    private string Destination => Path.Combine(_directory.FullName, "接收");
 
     public void Dispose()
     {
@@ -35,13 +35,13 @@ public sealed class MiExpressTransferTests : IDisposable
 
         await WithMediaAsync(async (client, server) =>
         {
-            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback, Destination,
+            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback,
                 offered =>
                 {
                     confirmations++;
                     CollectionAssert.AreEqual(files.Select(f => new TransferFile(f.Name, f.Size)).ToArray(),
                         offered.ToArray());
-                    return Task.FromResult(true);
+                    return Task.FromResult<string?>(Destination);
                 }, receiving.Add, Token);
             var send = MiExpressTransfer.SendAsync(client, Loopback, Loopback, "电脑", files, sending.Add, Token);
             await Task.WhenAll(send, receive);
@@ -73,13 +73,34 @@ public sealed class MiExpressTransferTests : IDisposable
     }
 
     [TestMethod]
+    public async Task UnsafeManifestIsRejectedBeforeAutomaticAcceptance()
+    {
+        var file = (await PrepareAsync(("原件.txt", 32))).Single() with { Name = "name:stream" };
+        var offered = false;
+        await WithMediaAsync(async (client, server) =>
+        {
+            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback, _ =>
+            {
+                offered = true;
+                return Task.FromResult<string?>(Destination);
+            }, _ => { }, Token);
+            var send = MiExpressTransfer.SendAsync(client, Loopback, Loopback, "PC", [file], _ => { }, Token);
+            await Task.WhenAll(
+                Assert.ThrowsExactlyAsync<InvalidDataException>(() => receive),
+                Assert.ThrowsExactlyAsync<RemoteCancelledException>(() => send));
+        });
+        Assert.IsFalse(offered);
+        Assert.IsFalse(Directory.Exists(Destination));
+    }
+
+    [TestMethod]
     public async Task DecliningAnOfferStopsBothPeersBeforeDiskAccess()
     {
         var files = await PrepareAsync(("拒收.bin", 1024));
         await WithMediaAsync(async (client, server) =>
         {
-            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback, Destination,
-                _ => Task.FromResult(false), _ => { }, Token);
+            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback,
+                _ => Task.FromResult<string?>(null), _ => { }, Token);
             var send = MiExpressTransfer.SendAsync(client, Loopback, Loopback, "PC", files, _ => { }, Token);
             await Task.WhenAll(
                 Assert.ThrowsExactlyAsync<TransferDeclinedException>(() => receive),
@@ -93,10 +114,10 @@ public sealed class MiExpressTransferTests : IDisposable
     {
         using var sender = CancellationTokenSource.CreateLinkedTokenSource(Token);
         var files = await PrepareAsync(("取消.bin", 512));
-        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         await WithMediaAsync(async (client, server) =>
         {
-            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback, Destination, _ =>
+            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback, _ =>
             {
                 sender.Cancel();
                 return pending.Task;
@@ -106,7 +127,7 @@ public sealed class MiExpressTransferTests : IDisposable
                 Assert.ThrowsExactlyAsync<RemoteCancelledException>(() => receive),
                 Assert.ThrowsAsync<OperationCanceledException>(() => send));
         });
-        pending.SetResult(true);
+        pending.SetResult(Destination);
         Assert.IsFalse(Directory.Exists(Destination));
     }
 
@@ -117,8 +138,8 @@ public sealed class MiExpressTransferTests : IDisposable
         var files = await PrepareAsync(("完成.bin", 153), ("中止.bin", 2 * 1024 * 1024));
         await WithMediaAsync(async (client, server) =>
         {
-            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback, Destination,
-                _ => Task.FromResult(true),
+            var receive = MiExpressTransfer.ReceiveAsync(server, Loopback, Loopback,
+                _ => Task.FromResult<string?>(Destination),
                 row =>
                 {
                     if (row.CurrentFile == files[1].Name && row.BytesTransferred > files[0].Size)
@@ -156,7 +177,7 @@ public sealed class MiExpressTransferTests : IDisposable
         await WithMediaAsync(async (client, server) =>
         {
             var receive = MiExpressTransfer.ReceiveAsync(new WrongReceiptChannel(server), Loopback, Loopback,
-                Destination, _ => Task.FromResult(true), _ => { }, Token);
+                _ => Task.FromResult<string?>(Destination), _ => { }, Token);
             var send = MiExpressTransfer.SendAsync(client, Loopback, Loopback, "PC", files, _ => { }, Token);
             await Task.WhenAll(receive, Assert.ThrowsExactlyAsync<InvalidDataException>(() => send));
         });

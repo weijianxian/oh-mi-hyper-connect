@@ -93,7 +93,9 @@ public sealed partial class MainWindow
     private Grid PageLayout()
     {
         _openFolderButton.Content = Inline(8, Glyph("\uE8B7", 16), _folderLabel);
-        _openFolderButton.OnClick(OpenFolder_Click).Tip(ViewModel.Destination).Named("打开接收文件夹");
+        _openFolderButton.OnClick(OpenFolder_Click).Named("打开接收文件夹")
+            .Bind(Control.IsEnabledProperty, ViewModel, nameof(ViewModel.CanUseReceiveFolder))
+            .Bind(ToolTipService.ToolTipProperty, ViewModel, nameof(ViewModel.Destination));
         var refresh = new Grid { Children = { _refreshButton } }
             .VisibleWhen(ViewModel, nameof(ViewModel.IsSignedIn));
         var header = Columns(12, [Star, Auto], new Grid { Children = { _pageTitle, _devices.Title } },

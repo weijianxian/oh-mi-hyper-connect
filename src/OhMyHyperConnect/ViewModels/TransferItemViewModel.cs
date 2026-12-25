@@ -18,6 +18,7 @@ public sealed partial class TransferItemViewModel : ObservableObject
     private TransferProgress Progress => _snapshot.Progress;
     private bool Sending => _snapshot.Direction == TransferDirection.Send;
     internal string DeviceId => _snapshot.Device.StableId;
+    internal string? Destination => _snapshot.Destination;
     public Guid Id => _snapshot.Id;
     public IRelayCommand CancelCommand { get; }
     public string Title => Sending ? $"发送到 {_snapshot.Device.Name}" : $"来自 {_snapshot.Device.Name}";

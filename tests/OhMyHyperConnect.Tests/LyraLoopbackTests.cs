@@ -48,7 +48,7 @@ public sealed class LyraLoopbackTests : IDisposable
         using var fromSender = Bind();
         using var fromReceiver = Bind();
         var connected = false;
-        var receive = transport.ReceiveAsync(Device(fromReceiver), destination,
+        var receive = transport.ReceiveAsync(Device(fromReceiver),
             verified =>
             {
                 Assert.AreEqual($"{fromReceiver.LocalEndPoint}/{sender.FullId}", verified.Id);
@@ -60,7 +60,7 @@ public sealed class LyraLoopbackTests : IDisposable
                 Assert.IsTrue(connected);
                 Assert.IsFalse(Directory.Exists(destination));
                 Assert.AreEqual(new TransferFile(Path.GetFileName(source), data.Length), files.Single());
-                return Task.FromResult(true);
+                return Task.FromResult<string?>(destination);
             }, _ => { }, token);
         var target = new TransferDevice($"{fromSender.LocalEndPoint}/{receiver.FullId}", "测试设备");
         var send = transport.SendAsync(target, [source], _ => { }, token);
@@ -130,7 +130,7 @@ public sealed class LyraLoopbackTests : IDisposable
         await ReplyAsync(request.Id, sdkId, (uint)media.Port);
         await media.AcceptAssociationAsync(token);
         var receive = MiExpressTransfer.ReceiveAsync(media, IPAddress.Loopback, IPAddress.Loopback,
-            Path.Combine(_directory.FullName, "接收"), _ => Task.FromResult(true), _ => { }, token);
+            _ => Task.FromResult<string?>(Path.Combine(_directory.FullName, "接收")), _ => { }, token);
         await Task.WhenAll(send, receive);
         Assert.AreEqual("手机端口协商", await File.ReadAllTextAsync((await receive).Single(), token));
     }
@@ -149,6 +149,7 @@ public sealed class LyraLoopbackTests : IDisposable
         var transport = new XiaomiTransferTransport(account);
         var target = new TransferDevice($"{fromSender.LocalEndPoint}/{receiver.FullId}", "手机");
         var destination = Path.Combine(_directory.FullName, "接收");
+        var otherDestination = Path.Combine(_directory.FullName, "另一接收位置");
         var first = Path.Combine(_directory.FullName, "A.txt");
         var second = Path.Combine(_directory.FullName, "B.txt");
         await File.WriteAllTextAsync(first, "第一个通道", token);
@@ -158,24 +159,27 @@ public sealed class LyraLoopbackTests : IDisposable
         var bridge = BridgeAsync(fromSender, fromReceiver, sender, receiver, token);
         var sendFirst = transport.SendAsync(target, [first], _ => { }, token);
         var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var accept = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accept = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             await using var peer = await XiaomiLyraClient.ConnectAsync(receiver,
                 (IPEndPoint)fromReceiver.LocalEndPoint!, "手机", token, publishReceive: true);
-            var receiveFirst = peer.ReceiveFilesAsync(destination, _ =>
+            var receiveFirst = peer.ReceiveFilesAsync(_ =>
             {
                 pending.SetResult();
                 return accept.Task.WaitAsync(token);
             }, _ => { }, token);
             await pending.Task.WaitAsync(token);
-            var receiveSecond = peer.ReceiveFilesAsync(destination, _ => Task.FromResult(true), _ => { }, token);
+            var receiveSecond = peer.ReceiveFilesAsync(_ => Task.FromResult<string?>(otherDestination), _ => { }, token);
             var sendSecond = transport.SendAsync(target, [second], _ => { }, token);
             await Task.WhenAll(sendSecond, receiveSecond);
             Assert.IsFalse(sendFirst.IsCompleted);
+            Assert.IsFalse(Directory.Exists(destination));
+            Assert.AreEqual(Path.Combine(otherDestination, "B.txt"), (await receiveSecond).Single());
             Assert.AreEqual("第二个通道", await File.ReadAllTextAsync((await receiveSecond).Single(), token));
-            accept.SetResult(true);
+            accept.SetResult(destination);
             await Task.WhenAll(sendFirst, receiveFirst);
+            Assert.AreEqual(Path.Combine(destination, "A.txt"), (await receiveFirst).Single());
             Assert.AreEqual("第一个通道", await File.ReadAllTextAsync((await receiveFirst).Single(), token));
         }
         finally
