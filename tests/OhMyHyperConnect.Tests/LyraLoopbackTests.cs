@@ -80,6 +80,57 @@ public sealed class LyraLoopbackTests : IDisposable
         CollectionAssert.AreEqual(receiver.Cert3.RawData, peer.RawData);
     }
 
+    [TestMethod]
+    public async Task IndependentChannelsShareOneAuthenticatedConnection()
+    {
+        var token = _deadline.Token;
+        using var issuer = new AccountTests.OfflineXiaomi();
+        var account = new XiaomiAccountService(_directory.FullName, issuer.CreateHandler);
+        await account.SignInAsync(_ => Task.CompletedTask, token);
+        using var sender = await account.OpenAsync(false, token);
+        using var receiver = await account.OpenAsync(true, token);
+        using var fromSender = Bind();
+        using var fromReceiver = Bind();
+        var transport = new XiaomiTransferTransport(account);
+        var target = new TransferDevice($"{fromSender.LocalEndPoint}/{receiver.FullId}", "手机");
+        var destination = Path.Combine(_directory.FullName, "接收");
+        var first = Path.Combine(_directory.FullName, "A.txt");
+        var second = Path.Combine(_directory.FullName, "B.txt");
+        await File.WriteAllTextAsync(first, "第一个通道", token);
+        await File.WriteAllTextAsync(second, "第二个通道", token);
+
+        // 桥只接受一次主连接。第一条通道等待确认时，第二条通道须能独立认证、传输、关闭。
+        var bridge = BridgeAsync(fromSender, fromReceiver, sender, receiver, token);
+        var sendFirst = transport.SendAsync(target, [first], _ => { }, token);
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accept = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await using var peer = await XiaomiLyraClient.ConnectAsync(receiver,
+                (IPEndPoint)fromReceiver.LocalEndPoint!, "手机", token, publishReceive: true);
+            var receiveFirst = peer.ReceiveFilesAsync(destination, _ =>
+            {
+                pending.SetResult();
+                return accept.Task.WaitAsync(token);
+            }, _ => { }, token);
+            await pending.Task.WaitAsync(token);
+            var receiveSecond = peer.ReceiveFilesAsync(destination, _ => Task.FromResult(true), _ => { }, token);
+            var sendSecond = transport.SendAsync(target, [second], _ => { }, token);
+            await Task.WhenAll(sendSecond, receiveSecond);
+            Assert.IsFalse(sendFirst.IsCompleted);
+            Assert.AreEqual("第二个通道", await File.ReadAllTextAsync((await receiveSecond).Single(), token));
+            accept.SetResult(true);
+            await Task.WhenAll(sendFirst, receiveFirst);
+            Assert.AreEqual("第一个通道", await File.ReadAllTextAsync((await receiveFirst).Single(), token));
+        }
+        finally
+        {
+            await _deadline.CancelAsync();
+            try { await bridge; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        }
+    }
+
     private static Socket Bind()
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);

@@ -5,7 +5,7 @@ using OhMyHyperConnect.Transfer.Protocol;
 
 namespace OhMyHyperConnect.Transfer;
 
-public sealed class XiaomiTransferTransport(XiaomiAccountService account) : ITransferTransport
+public sealed partial class XiaomiTransferTransport(XiaomiAccountService account) : ITransferTransport
 {
     public async Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken)
     {
@@ -19,17 +19,9 @@ public sealed class XiaomiTransferTransport(XiaomiAccountService account) : ITra
     {
         try
         {
-            var separator = device.Id.IndexOf('/');
-            if (separator <= 0) throw new TransferDeviceUnavailableException();
-            var endpoint = GetEndpoint(device.Id[..separator]);
-            var expectedId = device.Id[(separator + 1)..];
-            using var identity = await account.OpenAsync(receive: false, cancellationToken);
             var files = await XiaomiOutgoingFile.PrepareAsync(paths, report, cancellationToken);
-            await using var client = await XiaomiLyraClient.ConnectAsync(
-                identity, endpoint, Environment.MachineName, cancellationToken);
-            // 局域网地址可能重新分配，发送文件清单前再次核对证书中的完整设备身份。
-            if (client.PeerFullId != expectedId) throw new TransferDeviceUnavailableException();
-            await client.SendFilesAsync(files, report, cancellationToken);
+            await UseDeviceAsync(device, (client, token) => client.SendFilesAsync(files, report, token),
+                cancellationToken);
         }
         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {

@@ -16,23 +16,30 @@ internal sealed partial class XiaomiLyraClient
         IReadOnlyList<XiaomiOutgoingFile> files, Action<TransferProgress> report,
         CancellationToken cancellationToken)
     {
-        var logical = await OpenLogicalAsync(
+        await using var media = await OpenMediaAsync(
             XiaomiLyraProtocol.ShareTransferService, XiaomiLyraProtocol.MishareTrust,
             Encoding.UTF8.GetBytes(XiaomiMiExpress.InitialLink()), cancellationToken);
+        await MiExpressTransfer.SendAsync(
+            media, _localIp, _endpoint.Address, _deviceName, files, report, cancellationToken);
+    }
+
+    async Task<IXiaomiMediaChannel> OpenMediaAsync(
+        string service, uint trust, byte[] userData, CancellationToken cancellationToken)
+    {
+        var logical = await OpenLogicalAsync(service, trust, userData, cancellationToken);
         try
         {
-            using var setup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var setup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, logical.Closed);
             setup.CancelAfter(TimeSpan.FromSeconds(35));
             var (sdkId, port, key) = await StartSdkAsync(logical, setup.Token);
-            var peerIp = _endpoint.Address;
-            await using var media = await XiaomiMediaClient.ConnectAsync(
-                _localIp, peerIp, port, sdkId, key, setup.Token);
-            await MiExpressTransfer.SendAsync(
-                media, _localIp, peerIp, _deviceName, files, report, cancellationToken);
+            var media = await XiaomiMediaClient.ConnectAsync(
+                _localIp, _endpoint.Address, port, sdkId, key, setup.Token);
+            return new ServiceChannel(this, logical, media);
         }
-        finally
+        catch
         {
             await TryCloseLogicalAsync(logical);
+            throw;
         }
     }
 
@@ -57,13 +64,12 @@ internal sealed partial class XiaomiLyraClient
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         while (true)
         {
-            var packet = await ReceiveControlPacketAsync(timeout.Token);
+            var packet = await logical.ReadAsync(timeout.Token);
             var decoded = DecodeDataPacket(packet);
             if (decoded is null || decoded.Kind != 5) continue;
             if (decoded.Value.Slot != logical.Local) continue;
-            var clear = decoded.Value.Encrypted
-                ? logical.Auth.Decrypt(decoded.Value.Payload.AsSpan())
-                : decoded.Value.Payload;
+            if (!decoded.Value.Encrypted) continue;
+            var clear = logical.Auth.Decrypt(decoded.Value.Payload.AsSpan());
             if (clear.Length < 16)
             {
                 continue;
@@ -89,7 +95,7 @@ internal sealed partial class XiaomiLyraClient
         XiaomiLogical logical, byte[] encrypted, CancellationToken cancellationToken)
     {
         var wrapper = XiaomiLyraProtocol.EncodeSdkData(
-            logical.PeerLocal, true, encrypted);
+            logical.PeerLocal != 0 ? logical.PeerLocal : logical.Remote, true, encrypted);
         await _primary.SendAsync(wrapper, cancellationToken);
     }
 
