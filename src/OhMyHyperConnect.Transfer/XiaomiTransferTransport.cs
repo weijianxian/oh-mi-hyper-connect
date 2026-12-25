@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Channels;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Transfer.Protocol;
@@ -14,8 +15,8 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
             cancellationToken);
 
     public Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
-        CancellationToken cancellationToken) =>
-        UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token), cancellationToken);
+        CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null) =>
+        UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token, input), cancellationToken);
 
     public async Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken)
     {

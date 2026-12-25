@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.Core.Devices;
@@ -8,9 +9,9 @@ public interface IDeviceTransport
     Task SyncClipboardAsync(TransferDevice device, IAsyncEnumerable<string> outgoing,
         Func<string, CancellationToken, Task> received, Action ready, CancellationToken cancellationToken);
 
-    /// <summary>接收手机桌面。MPEG-TS 数据只在回调期间有效。</summary>
+    /// <summary>接收手机桌面，并在本次会话内发送输入。MPEG-TS 数据只在回调期间有效。</summary>
     Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null);
 }
 
 public sealed class ClipboardUnavailableException()

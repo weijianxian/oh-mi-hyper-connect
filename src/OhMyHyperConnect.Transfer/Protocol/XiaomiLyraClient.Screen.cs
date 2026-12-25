@@ -1,18 +1,20 @@
 using System.Net.Sockets;
+using System.Threading.Channels;
 using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal sealed partial class XiaomiLyraClient
 {
-    internal async Task MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display, CancellationToken token)
+    internal async Task MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display, CancellationToken token,
+        ChannelReader<ScreenInput>? input = null)
     {
         var opened = false;
         try
         {
             await using var channel = await OpenCastChannelAsync(token);
             opened = true;
-            var session = new XiaomiCastSession(channel);
+            var session = new XiaomiCastSession(channel, input);
             // 投屏控制仅能指定端口。RTSP、RTP 和 RTCP 都绑定本次认证连接的两端地址。
             await session.RunAsync((port, stop) =>
                 WfdReceiver.RunAsync(_localIp, _endpoint.Address, port, display, stop), token);

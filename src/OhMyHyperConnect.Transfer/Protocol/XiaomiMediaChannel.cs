@@ -7,7 +7,8 @@ namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal interface IXiaomiMediaChannel : IAsyncDisposable
 {
-    Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken);
+    // CAST 输入只需按顺序加入可靠发送队列，其余操作仍等到对端确认。
+    Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken, bool waitForAck = true);
     Task<byte[]> ReceiveAsync(CancellationToken cancellationToken);
 }
 
@@ -47,12 +48,12 @@ internal sealed class XiaomiMediaClient : IXiaomiMediaChannel
     }
 
     public async Task SendAsync(
-        ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> data, CancellationToken cancellationToken, bool waitForAck = true)
     {
         var application = XiaomiLyraMedia.ApplicationData(data.Span);
         var encrypted = XiaomiLyraMedia.Encrypt(_key, application);
         await _send.WaitAsync(cancellationToken);
-        try { await _link.SendAsync(encrypted, cancellationToken); }
+        try { await _link.SendAsync(encrypted, cancellationToken, waitForAck); }
         finally { _send.Release(); }
     }
 
@@ -145,14 +146,14 @@ internal sealed class XiaomiMediaServer : IXiaomiMediaChannel
     }
 
     public async Task SendAsync(
-        ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> data, CancellationToken cancellationToken, bool waitForAck = true)
     {
         var link = _link
             ?? throw new InvalidOperationException("Xiaomi media is not associated");
         var plain = XiaomiLyraMedia.ApplicationData(data.Span);
         var packet = XiaomiLyraMedia.Encrypt(_key, plain);
         await _send.WaitAsync(cancellationToken);
-        try { await link.SendAsync(packet, cancellationToken); }
+        try { await link.SendAsync(packet, cancellationToken, waitForAck); }
         finally { _send.Release(); }
     }
 

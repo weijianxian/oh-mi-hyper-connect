@@ -2,17 +2,89 @@
 using System.Buffers.Binary;
 using Google.Protobuf;
 using Hyperclix.Proto.Mirror;
+using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal sealed class XiaomiCastProtocol(IXiaomiMediaChannel channel)
 {
+    private const byte Mouse = 3;
+    private const byte Input = 4;
     private const byte Screen = 5;
     private const byte Command = 12;
     private const int MaxPayload = 16 * 1024 * 1024;
     private ReadOnlyMemory<byte> _remaining;
 
     internal static byte[] Open() => Frame(Command, new ScreenCommandMsg { Command = 4 });
+
+    // 主桌面的 screen_id 为零。HyperOS 的 proto2 约定省略零值和按键抬起的 down。
+    internal static byte[] Key(ulong sessionId, ScreenKey key, bool down)
+    {
+        var data = new KeyData
+        {
+            Code = key switch
+            {
+                ScreenKey.Home => 3,
+                ScreenKey.Back => 4,
+                ScreenKey.Up => 19,
+                ScreenKey.Down => 20,
+                ScreenKey.Left => 21,
+                ScreenKey.Right => 22,
+                ScreenKey.VolumeUp => 24,
+                ScreenKey.VolumeDown => 25,
+                ScreenKey.Power => 26,
+                ScreenKey.Enter => 66,
+                ScreenKey.Backspace => 67,
+                ScreenKey.Delete => 112,
+                ScreenKey.RecentApps => 187,
+                _ => throw new ArgumentOutOfRangeException(nameof(key))
+            }
+        };
+        if (down) data.Down = true;
+        var message = new InputMsg { Kind = 1, Key = data };
+        if (sessionId != 0) message.SessionId = sessionId;
+        return Frame(Input, message);
+    }
+
+    internal static byte[] Text(ulong sessionId, string text)
+    {
+        var message = new InputMsg { Text = text };
+        if (sessionId != 0) message.SessionId = sessionId;
+        return Frame(Input, message);
+    }
+
+    internal static byte[] Pointer(ulong sessionId, ScreenPointerAction action, ScreenPoint position)
+    {
+        var message = new MouseInputMsg();
+        if (sessionId != 0) message.SessionId = sessionId;
+        if (position.X != 0) message.X = position.X;
+        if (position.Y != 0) message.Y = position.Y;
+        switch (action)
+        {
+            case ScreenPointerAction.Press:
+                message.State = 1;
+                break;
+            case ScreenPointerAction.Drag:
+                message.Action = 5;
+                message.State = 1;
+                break;
+            case ScreenPointerAction.Release:
+                message.Action = 1;
+                break;
+            default:
+                message.Action = action switch
+                {
+                    ScreenPointerAction.ScrollUp => 6,
+                    ScreenPointerAction.ScrollDown => 7,
+                    ScreenPointerAction.ScrollLeft => 8,
+                    ScreenPointerAction.ScrollRight => 9,
+                    _ => throw new ArgumentOutOfRangeException(nameof(action))
+                };
+                message.Scroll = 1;
+                break;
+        }
+        return Frame(Mouse, message);
+    }
 
     internal static byte[] Acknowledge(ulong sessionId)
     {

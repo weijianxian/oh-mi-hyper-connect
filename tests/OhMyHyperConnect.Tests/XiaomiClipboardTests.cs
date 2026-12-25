@@ -254,7 +254,7 @@ public sealed class XiaomiClipboardTests
         internal readonly TaskCompletionSource Closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task DisposeBarrier { get; set; } = Task.CompletedTask;
 
-        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken) =>
+        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken, bool waitForAck = true) =>
             Sent.Writer.WriteAsync(data.ToArray(), cancellationToken).AsTask();
 
         public Task<byte[]> ReceiveAsync(CancellationToken cancellationToken) =>

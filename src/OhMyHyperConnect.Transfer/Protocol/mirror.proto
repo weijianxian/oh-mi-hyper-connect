@@ -1,5 +1,5 @@
 // HyperClix 37d8b46 (MIT), copyright (c) 2026 linglitel.
-// 仅保留桌面投屏所需的字段，原始定义见 hyperclix-proto/proto/mirror.proto。
+// 仅保留桌面投屏及输入所需的字段，原始定义见 hyperclix-proto/proto/mirror.proto。
 syntax = "proto2";
 
 package hyperclix.proto.mirror;
@@ -10,6 +10,9 @@ message ScreenUpdate {
   optional uint32 configuration = 3;
   optional uint64 update_flag = 4;
   optional uint32 port = 5;
+  optional uint32 width = 6;
+  optional uint32 height = 7;
+  optional bool landscape = 14;
 }
 
 message ScreenCommandMsg {
@@ -20,4 +23,28 @@ message ScreenCommandMsg {
 message ScreenAckMsg {
   optional uint64 session_id = 1;
   optional uint64 update_flag = 4;
+}
+
+message MouseInputMsg {
+  optional uint64 session_id = 1;
+  optional uint32 screen_id = 2;
+  optional uint32 action = 3;
+  optional uint32 state = 4;
+  optional int32 x = 5;
+  optional int32 y = 6;
+  optional int32 scroll = 7;
+}
+
+message KeyData {
+  optional uint32 code = 1;
+  optional uint32 meta = 2;
+  optional bool down = 3;
+}
+
+message InputMsg {
+  optional uint64 session_id = 1;
+  optional uint32 screen_id = 2;
+  optional KeyData key = 3;
+  optional string text = 4;
+  optional uint32 kind = 5;
 }

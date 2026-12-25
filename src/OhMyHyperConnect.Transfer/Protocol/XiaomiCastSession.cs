@@ -1,15 +1,19 @@
 // 参考 HyperClix 37d8b46 (MIT) features/desktop/screen.rs 和 session/actor/sdk.rs。
 // 仅管理桌面屏幕。控制通道由调用方持有，画面流与心跳随本次投屏退出。
+using System.Threading.Channels;
 using Hyperclix.Proto.Mirror;
 using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
-internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel)
+internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel, ChannelReader<ScreenInput>? input = null)
 {
     private readonly XiaomiCastProtocol _protocol = new(channel);
     private ulong _sessionId;
     private bool _assigned;
+    private ScreenPoint? _pressed;
+    private bool? _landscape;
+    private int _beforeResize;
 
     internal async Task RunAsync(Func<int, CancellationToken, Task> receive, CancellationToken cancellationToken)
     {
@@ -22,16 +26,30 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel)
         // 本机停止后仍需在同一个读取任务上等手机确认关闭，保留已读的半个帧。
         using var reading = new CancellationTokenSource();
         Task<ScreenUpdate>? update = null;
+        Task<bool>? inputReady = null;
         var heartbeat = HeartbeatAsync(channel, token);
         Task? video = null;
         try
         {
             while (true)
             {
-                update = _protocol.ReadDesktopAsync(reading.Token);
-                var completed = video == null
-                    ? await Task.WhenAny(update, heartbeat)
-                    : await Task.WhenAny(update, heartbeat, video);
+                // 等待输入时保留唯一的读包任务。桌面更新优先，按键对与尺寸确认串行发送。
+                update ??= _protocol.ReadDesktopAsync(reading.Token);
+                Task completed;
+                if (video == null) completed = await Task.WhenAny(update, heartbeat);
+                else if (inputReady == null) completed = await Task.WhenAny(update, heartbeat, video);
+                else completed = await Task.WhenAny(update, heartbeat, video, inputReady);
+                if (completed == inputReady && input != null)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (await inputReady)
+                    {
+                        await SendNextInputAsync(input, token);
+                        inputReady = input.WaitToReadAsync(token).AsTask();
+                    }
+                    else inputReady = null;
+                    continue;
+                }
                 if (completed != update)
                 {
                     await completed;
@@ -58,6 +76,7 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel)
                 {
                     active.CancelAfter(Timeout.InfiniteTimeSpan);
                     video = receive((int)change.Port, token);
+                    inputReady = input?.WaitToReadAsync(token).AsTask();
                 }
             }
         }
@@ -81,11 +100,73 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel)
     {
         if (change.Port > ushort.MaxValue)
             throw new InvalidDataException("手机返回的投屏端口无效。");
-        if (change.SessionId != 0) _sessionId = change.SessionId;
+        var newSession = change.SessionId != 0 && change.SessionId != _sessionId;
+        if (newSession || change.Configuration == 1)
+        {
+            if (_assigned)
+            {
+                // 先在原桌面结束拖动。记录队列边界，切换前的指针坐标只对旧画面有效。
+                _beforeResize = input is { CanCount: true } ? input.Count : 0;
+                await ReleasePointerAsync(token);
+            }
+            _landscape = null;
+        }
+        if (change.HasLandscape) _landscape = change.Landscape;
+        else if (change.Width > 0 && change.Height > 0) _landscape = change.Width > change.Height;
+        if (newSession) _sessionId = change.SessionId;
         if (change.Port != 0) _assigned = true;
         token.ThrowIfCancellationRequested();
         if (change.Configuration == 1)
             await channel.SendAsync(XiaomiCastProtocol.Acknowledge(_sessionId), token);
+    }
+
+    private async Task SendNextInputAsync(ChannelReader<ScreenInput> commands, CancellationToken token)
+    {
+        if (!commands.TryRead(out var inputEvent)) return;
+        if (_beforeResize > 0)
+        {
+            _beforeResize--;
+            if (inputEvent is ScreenInput.Pointer) return;
+        }
+        switch (inputEvent)
+        {
+            case ScreenInput.Key key:
+                try
+                {
+                    await channel.SendAsync(XiaomiCastProtocol.Key(_sessionId, key.Code, true), token, waitForAck: false);
+                }
+                finally
+                {
+                    // 取消可能发生在按下已入队、发送方法尚未返回时。仍需独立尝试抬起电源等按键。
+                    using var release = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    await channel.SendAsync(XiaomiCastProtocol.Key(_sessionId, key.Code, false), release.Token,
+                        waitForAck: false);
+                }
+                break;
+            case ScreenInput.Text text:
+                await channel.SendAsync(XiaomiCastProtocol.Text(_sessionId, text.Value), token, waitForAck: false);
+                break;
+            case ScreenInput.Pointer(var action, var position, var landscape):
+                if (_landscape.HasValue && landscape.HasValue && landscape != _landscape) return;
+                if (action is ScreenPointerAction.Drag or ScreenPointerAction.Release && _pressed == null) return;
+                // 保留相邻移动的最新位置，按下、抬起和按键仍按原顺序发送。
+                while (action == ScreenPointerAction.Drag && commands.TryPeek(out var next) &&
+                       next is ScreenInput.Pointer { Action: ScreenPointerAction.Drag } move &&
+                       move.Landscape == landscape && commands.TryRead(out _))
+                    position = move.Position;
+                if (action is ScreenPointerAction.Press or ScreenPointerAction.Drag) _pressed = position;
+                await channel.SendAsync(XiaomiCastProtocol.Pointer(_sessionId, action, position), token, waitForAck: false);
+                if (action == ScreenPointerAction.Release) _pressed = null;
+                break;
+        }
+    }
+
+    private async Task ReleasePointerAsync(CancellationToken token)
+    {
+        if (_pressed is not { } point) return;
+        await channel.SendAsync(XiaomiCastProtocol.Pointer(_sessionId, ScreenPointerAction.Release, point),
+            token, waitForAck: false);
+        _pressed = null;
     }
 
     internal static async Task HeartbeatAsync(IXiaomiMediaChannel channel, CancellationToken token)
@@ -102,6 +183,7 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel)
         try
         {
             if (update is { IsCompletedSuccessfully: true } && update.Result.Configuration == 3) return;
+            await ReleasePointerAsync(reading.Token);
             await channel.SendAsync(XiaomiCastProtocol.Close(_sessionId), reading.Token);
             // CLOSE_SCREEN 是异步请求。手机在 ON_HIDE 前仍可能要求确认尺寸变化。
             while (true)

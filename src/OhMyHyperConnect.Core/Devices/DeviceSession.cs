@@ -11,6 +11,8 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
     private CancellationTokenSource? _clipboardStop;
     private Task<string?> _clipboardTask = Task.FromResult<string?>(null);
     private CancellationTokenSource? _screenStop;
+    private const int InputCapacity = 64;
+    private Channel<ScreenInput>? _screenInput;
     private Task<string?> _screenTask = Task.FromResult<string?>(null);
     private Task? _shutdown;
 
@@ -88,8 +90,25 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
             ObjectDisposedException.ThrowIf(_shutdown != null, this);
             if (_screenStop != null && !_screenTask.IsCompleted) return _screenTask;
             _screenStop?.Dispose();
+            _screenInput = null;
             _screenStop = new CancellationTokenSource();
-            return _screenTask = MirrorScreenAsync(display, _screenStop.Token, _screenTask);
+            return _screenTask = MirrorScreenAsync(display, _screenStop, _screenTask);
+        }
+    }
+
+    public bool TrySendScreenInput(ScreenInput input)
+    {
+        if (input is ScreenInput.Text { Value: null or { Length: 0 or > ScreenInput.Text.MaxLength } })
+            return false;
+        lock (_gate)
+        {
+            if (_screenInput is null || _screenTask.IsCompleted) return false;
+            // 弱网时先丢中间移动点。为当前指针的抬起始终保留一个位置。
+            var pending = _screenInput.Reader.Count;
+            if (pending >= 4 && input is ScreenInput.Pointer { Action: ScreenPointerAction.Drag }) return false;
+            if (pending >= InputCapacity - 1 && input is not ScreenInput.Pointer { Action: ScreenPointerAction.Release })
+                return false;
+            return _screenInput.Writer.TryWrite(input);
         }
     }
 
@@ -98,16 +117,29 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
         lock (_gate)
         {
             if (_screenStop == null) return;
+            _screenInput = null;
             _screenTask = CancelAsync(_screenStop, _screenTask);
             _screenStop = null;
         }
     }
 
     private async Task<string?> MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display,
-        CancellationToken token, Task previous)
+        CancellationTokenSource stop, Task previous)
     {
+        var token = stop.Token;
+        var input = Channel.CreateBounded<ScreenInput>(InputCapacity);
+        var receiving = false;
         void ShowFrame(ReadOnlyMemory<byte> data)
         {
+            if (!receiving)
+            {
+                lock (_gate)
+                {
+                    if (_screenStop != stop || token.IsCancellationRequested) return;
+                    _screenInput = input;
+                    receiving = true;
+                }
+            }
             if (!token.IsCancellationRequested) display(data);
         }
 
@@ -115,7 +147,8 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
         {
             // 取消后立即重开也要等上一条 CAST 通道关闭，避免占用两路手机投屏。
             await previous.ConfigureAwait(false);
-            await Task.Run(() => transport.MirrorScreenAsync(device, ShowFrame, token), token).ConfigureAwait(false);
+            await Task.Run(() => transport.MirrorScreenAsync(device, ShowFrame, token, input.Reader), token)
+                .ConfigureAwait(false);
             return null;
         }
         catch (Exception) when (token.IsCancellationRequested) { return null; }
@@ -125,6 +158,16 @@ public sealed class DeviceSession(TransferDevice device, IDeviceTransport transp
         catch (TimeoutException) { return "连接手机超时，请刷新设备后重试。"; }
         catch (OperationCanceledException) { return "与手机的连接已中断，请刷新设备后重试。"; }
         catch (Exception) { return "无法投屏，请检查手机的互联互通设置和网络连接。"; }
+        finally
+        {
+            // 对端主动结束时也让旧画面回调失效，避免重连后交付上一条流的剩余数据。
+            await stop.CancelAsync().ConfigureAwait(false);
+            input.Writer.TryComplete();
+            lock (_gate)
+            {
+                if (_screenInput == input) _screenInput = null;
+            }
+        }
     }
 
     private static async Task<string?> CancelAsync(CancellationTokenSource stop, Task<string?> work)

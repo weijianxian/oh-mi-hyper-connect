@@ -10,6 +10,138 @@ public sealed class XiaomiCastTests
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(8);
 
     [TestMethod]
+    [DataRow(ScreenKey.Back, "040A000000082A1A04080418012801", "0408000000082A1A0208042801")]
+    [DataRow(ScreenKey.Home, "040A000000082A1A04080318012801", "0408000000082A1A0208032801")]
+    [DataRow(ScreenKey.RecentApps, "040B000000082A1A0508BB0118012801", "0409000000082A1A0308BB012801")]
+    [DataRow(ScreenKey.VolumeUp, "040A000000082A1A04081818012801", "0408000000082A1A0208182801")]
+    [DataRow(ScreenKey.VolumeDown, "040A000000082A1A04081918012801", "0408000000082A1A0208192801")]
+    [DataRow(ScreenKey.Power, "040A000000082A1A04081A18012801", "0408000000082A1A02081A2801")]
+    public void KeysUseAndroidCodesWithAnImplicitKeyUp(ScreenKey key, string down, string up)
+    {
+        Assert.AreEqual(down, Convert.ToHexString(XiaomiCastProtocol.Key(42, key, true)));
+        Assert.AreEqual(up, Convert.ToHexString(XiaomiCastProtocol.Key(42, key, false)));
+    }
+
+    [TestMethod]
+    public void MouseAndTextUseCanvasPixelsAndUtf8()
+    {
+        string Frame(ScreenPointerAction action, int x, int y) =>
+            Convert.ToHexString(XiaomiCastProtocol.Pointer(42, action, new ScreenPoint(x, y)));
+
+        Assert.AreEqual("0304000000082A2001", Frame(ScreenPointerAction.Press, 0, 0));
+        Assert.AreEqual("0309000000082A2001286430C801", Frame(ScreenPointerAction.Press, 100, 200));
+        Assert.AreEqual("030B000000082A18052001287830D201", Frame(ScreenPointerAction.Drag, 120, 210));
+        Assert.AreEqual("0309000000082A1801287830D201", Frame(ScreenPointerAction.Release, 120, 210));
+        Assert.AreEqual("0306000000082A18063801", Frame(ScreenPointerAction.ScrollUp, 0, 0));
+        Assert.AreEqual("0306000000082A18073801", Frame(ScreenPointerAction.ScrollDown, 0, 0));
+        Assert.AreEqual("0407000000082A2203E4B8AD", Convert.ToHexString(XiaomiCastProtocol.Text(42, "中")));
+        Assert.AreEqual("0403000000220141", Convert.ToHexString(XiaomiCastProtocol.Text(0, "A")));
+    }
+
+    [TestMethod]
+    public async Task InputRespectsRotationAndReleasesThePointerBeforeClose()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var token = deadline.Token;
+        await using var channel = new TestChannel();
+        var playback = new Playback();
+        var input = Channel.CreateUnbounded<ScreenInput>();
+        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync(playback.ReceiveAsync, stop.Token);
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push("0505000000082A28C438050400");
+        await playback.Port.Task.WaitAsync(token);
+        await input.Writer.WriteAsync(new ScreenInput.Key(ScreenKey.Back), token);
+        await channel.ExpectAsync("040A000000082A1A04080418012801", token);
+        await channel.ExpectAsync("0408000000082A1A0208042801", token);
+        // 输入穿插在拆开的尺寸更新中间，旧的读任务仍需继续消费后半帧。
+        channel.Push("0000082B1801");
+        await channel.ExpectAsync("0504000000082B2001", token);
+        await input.Writer.WriteAsync(new ScreenInput.Pointer(ScreenPointerAction.Press, new(0, 0)), token);
+        await channel.ExpectAsync("0304000000082B2001", token);
+        await stop.CancelAsync();
+        await channel.ExpectAsync("0304000000082B1801", token);
+        await channel.ExpectAsync("0C02000000082B", token);
+        channel.Push("05020000001803");
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cast.WaitAsync(token));
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    public async Task StoppingDuringPowerPressStillSendsKeyUpBeforeClose()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        await using var channel = new TestChannel();
+        var playback = new Playback();
+        var input = Channel.CreateUnbounded<ScreenInput>();
+        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync(playback.ReceiveAsync, stop.Token);
+        await channel.ExpectAsync("0C020000001804", deadline.Token);
+        channel.Push("0505000000082A28C438");
+        await playback.Port.Task.WaitAsync(deadline.Token);
+        channel.AfterNextSend = stop.Cancel;
+        await input.Writer.WriteAsync(new ScreenInput.Key(ScreenKey.Power), deadline.Token);
+        await channel.ExpectAsync("040A000000082A1A04081A18012801", deadline.Token);
+        await channel.ExpectAsync("0408000000082A1A02081A2801", deadline.Token);
+        await channel.ExpectAsync("0C02000000082A", deadline.Token);
+        channel.Push("05020000001803");
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cast.WaitAsync(deadline.Token));
+    }
+
+    [TestMethod]
+    public async Task RotationReleasesOldPointerAndRejectsQueuedOrUnrenderedCoordinatesButKeepsKeys()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        await using var channel = new TestChannel();
+        var input = Channel.CreateBounded<ScreenInput>(16);
+        var playback = new Playback();
+        var portrait = new ScreenInput.Pointer(ScreenPointerAction.Press, new(50, 2000), false);
+        var landscape = new ScreenInput.Pointer(ScreenPointerAction.Press, new(5, 6), true);
+        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync((port, stop) =>
+        {
+            input.Writer.TryWrite(portrait);
+            input.Writer.TryWrite(new ScreenInput.Key(ScreenKey.Back));
+            return playback.ReceiveAsync(port, stop);
+        }, token);
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push("0505000000082A28C438" + "0506000000082B18017001");
+        await channel.ExpectAsync("0504000000082B2001", token);
+        await channel.ExpectAsync("040A000000082B1A04080418012801", token);
+        await channel.ExpectAsync("0408000000082B1A0208042801", token);
+        await input.Writer.WriteAsync(portrait, token);
+        await input.Writer.WriteAsync(landscape, token);
+        await channel.ExpectAsync("0308000000082B200128053006", token);
+        channel.Push("0506000000082C18017000");
+        await channel.ExpectAsync("0308000000082B180128053006", token);
+        await channel.ExpectAsync("0504000000082C2001", token);
+        channel.Push("05020000001803");
+        await cast.WaitAsync(token);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    public async Task BurstCoalescesOnlyConsecutiveDragPoints()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        await using var channel = new TestChannel();
+        var input = Channel.CreateBounded<ScreenInput>(16);
+        input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Press, new(0, 0)));
+        input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Drag, new(1, 2)));
+        input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Drag, new(3, 4)));
+        input.Writer.TryWrite(new ScreenInput.Pointer(ScreenPointerAction.Release, new(5, 6)));
+        var cast = new XiaomiCastSession(channel, input.Reader).RunAsync(new Playback().ReceiveAsync, token);
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push("0505000000082A28C438");
+        await channel.ExpectAsync("0304000000082A2001", token);
+        await channel.ExpectAsync("030A000000082A1805200128033004", token);
+        await channel.ExpectAsync("0308000000082A180128053006", token);
+        channel.Push("05020000001803");
+        await cast.WaitAsync(token);
+    }
+
+    [TestMethod]
     public void CastUserInfoOmitsTheEmptyOptionalPayloadAndPreservesTheWindowsPlatform()
     {
         const string header = "080212106F72672E78636F6E6E6563742E6C6162";
@@ -210,14 +342,21 @@ public sealed class XiaomiCastTests
         private readonly Channel<byte[]> _incoming = Channel.CreateUnbounded<byte[]>();
         private readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>();
         internal bool HasMore => _outgoing.Reader.TryPeek(out _);
+        internal Action? AfterNextSend { get; set; }
 
         internal void Push(string hex) => _incoming.Writer.TryWrite(Convert.FromHexString(hex));
 
         internal async Task ExpectAsync(string hex, CancellationToken token) =>
             Assert.AreEqual(hex, Convert.ToHexString(await _outgoing.Reader.ReadAsync(token)));
 
-        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken token) =>
-            _outgoing.Writer.WriteAsync(data.ToArray(), token).AsTask();
+        public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken token, bool waitForAck = true)
+        {
+            await _outgoing.Writer.WriteAsync(data.ToArray(), token);
+            var sent = AfterNextSend;
+            AfterNextSend = null;
+            sent?.Invoke();
+            token.ThrowIfCancellationRequested();
+        }
 
         public Task<byte[]> ReceiveAsync(CancellationToken token) => _incoming.Reader.ReadAsync(token).AsTask();
 

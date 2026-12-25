@@ -219,7 +219,7 @@ public sealed class MiExpressTransferTests : IDisposable
             return Task.FromResult(XiaomiMiExpress.Bytes(1, XiaomiLyraProtocol.EncodeCompleteResponse(42)));
         }
 
-        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken) =>
+        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken, bool waitForAck = true) =>
             throw new InvalidOperationException();
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -227,13 +227,13 @@ public sealed class MiExpressTransferTests : IDisposable
 
     private sealed class WrongReceiptChannel(IXiaomiMediaChannel inner) : IXiaomiMediaChannel
     {
-        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken, bool waitForAck = true)
         {
             var message = XiaomiMiExpress.Decode(data.Span);
             if (message.Kind == XiaomiExpressEventKind.Bytes &&
                 FileSendEnvelope.Parser.ParseFrom(message.Data).Tag == XiaomiLyraProtocol.CompleteResponseTag)
                 data = XiaomiMiExpress.Bytes(message.Serial, XiaomiLyraProtocol.EncodeCompleteResponse(-1));
-            return inner.SendAsync(data, cancellationToken);
+            return inner.SendAsync(data, cancellationToken, waitForAck);
         }
 
         public Task<byte[]> ReceiveAsync(CancellationToken cancellationToken) =>

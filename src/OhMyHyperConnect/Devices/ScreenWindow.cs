@@ -14,6 +14,7 @@ namespace OhMyHyperConnect.Devices;
 internal sealed partial class ScreenWindow : Window
 {
     private readonly DeviceViewModel _model;
+    private readonly ScreenControls _controls;
     private readonly DispatcherTimer _firstFrame = new() { Interval = TimeSpan.FromSeconds(60) };
     private ScreenPlayer? _player;
     private bool _closed;
@@ -22,6 +23,8 @@ internal sealed partial class ScreenWindow : Window
     private ScreenWindow(DeviceViewModel model)
     {
         _model = model;
+        _controls = new ScreenControls(model.SendScreenInput);
+        Activated += OnActivated;
         Closed += OnClosed;
     }
 
@@ -46,14 +49,15 @@ internal sealed partial class ScreenWindow : Window
         if (AppWindowTitleBar.IsCustomizationSupported())
             AppWindow.TitleBar.PreferredTheme = TitleBarTheme.Dark;
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
-        var video = new MediaPlayerElement { AreTransportControlsEnabled = false, Stretch = Stretch.Uniform }
-            .Named($"{_model.DeviceName} 的屏幕");
-        var root = new Grid
+        var video = new MediaPlayerElement
         {
-            Background = new SolidColorBrush(Colors.Black),
-            RequestedTheme = ElementTheme.Dark,
-            Children = { video, ConnectingView() }
-        };
+            AreTransportControlsEnabled = false, Stretch = Stretch.Uniform, IsHitTestVisible = false, IsTabStop = false
+        }
+            .Named($"{_model.DeviceName} 的屏幕");
+        var viewport = new Grid { Children = { video, _controls.Surface, ConnectingView() } };
+        var root = Rows([Star, Auto], viewport, _controls.Toolbar);
+        root.Background = new SolidColorBrush(Colors.Black);
+        root.RequestedTheme = ElementTheme.Dark;
         root.Loaded += OnLoaded;
         Content = root;
 
@@ -83,8 +87,14 @@ internal sealed partial class ScreenWindow : Window
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
         ((Grid)sender).Loaded -= OnLoaded;
-        if (_closed || _landscape.HasValue) return;
-        ResizeForScreen(9, 18, center: true);
+        if (_closed) return;
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            var scale = Content.XamlRoot.RasterizationScale;
+            presenter.PreferredMinimumWidth = (int)(288 * scale);
+            presenter.PreferredMinimumHeight = (int)(212 * scale);
+        }
+        if (!_landscape.HasValue) ResizeForScreen(9, 18, center: true);
     }
 
     private void ResizeForScreen(int videoWidth, int videoHeight, bool center)
@@ -94,11 +104,12 @@ internal sealed partial class ScreenWindow : Window
         var scale = Content.XamlRoot.RasterizationScale;
         var frameWidth = AppWindow.Size.Width - AppWindow.ClientSize.Width;
         var frameHeight = AppWindow.Size.Height - AppWindow.ClientSize.Height;
+        var controlsHeight = (int)Math.Ceiling(ScreenControls.Height * scale);
         var maxWidth = Math.Min((videoWidth > videoHeight ? 1040 : 460) * scale, area.Width * 0.9 - frameWidth);
-        var maxHeight = Math.Min(860 * scale, area.Height * 0.9 - frameHeight);
+        var maxHeight = Math.Max(1, Math.Min(860 * scale, area.Height * 0.9 - frameHeight - controlsHeight));
         var ratio = Math.Min(maxWidth / videoWidth, maxHeight / videoHeight);
-        var width = Math.Clamp((int)(videoWidth * ratio) + frameWidth, 1, area.Width);
-        var height = Math.Clamp((int)(videoHeight * ratio) + frameHeight, 1, area.Height);
+        var width = Math.Clamp((int)Math.Max(272 * scale, videoWidth * ratio) + frameWidth, 1, area.Width);
+        var height = Math.Clamp((int)(videoHeight * ratio) + frameHeight + controlsHeight, 1, area.Height);
         var x = center ? area.X + (area.Width - width) / 2 : AppWindow.Position.X + (AppWindow.Size.Width - width) / 2;
         var y = center ? area.Y + (area.Height - height) / 2 : AppWindow.Position.Y + (AppWindow.Size.Height - height) / 2;
         AppWindow.MoveAndResize(new RectInt32(Math.Clamp(x, area.X, area.X + area.Width - width),
@@ -110,10 +121,16 @@ internal sealed partial class ScreenWindow : Window
         if (_closed) return;
         _firstFrame.Stop();
         _model.ScreenPlaying();
+        _controls.Show(width, height);
         // 只在首帧和横竖屏切换时调整比例，普通分辨率变化保留用户选择的窗口尺寸。
         if (_landscape == (width > height)) return;
         _landscape = width > height;
         ResizeForScreen(width, height, center: false);
+    }
+
+    private void OnActivated(object sender, WindowActivatedEventArgs args)
+    {
+        _controls.SetActive(args.WindowActivationState != WindowActivationState.Deactivated);
     }
 
     private void OnTimeout(object? sender, object args)
@@ -138,6 +155,8 @@ internal sealed partial class ScreenWindow : Window
     private void OnClosed(object sender, WindowEventArgs args)
     {
         _closed = true;
+        Activated -= OnActivated;
+        _controls.SetActive(false);
         _firstFrame.Stop();
         _firstFrame.Tick -= OnTimeout;
         _model.PropertyChanged -= OnDeviceChanged;

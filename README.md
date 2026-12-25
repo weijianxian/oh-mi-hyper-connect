@@ -16,7 +16,8 @@
 电脑和手机接入同一局域网后，在「我的设备」扫码登录手机使用的小米账号。点击右侧页头的设备名切换设备。下次启动会直接打开「我的设备」，显示上次选择的设备，重新认证后即可使用各项功能。退出账号会清除本机设备缓存。
 
 - **发送文件**　把文件拖入右侧内容区即可发送到当前设备，也可以点击「发送文件」，在系统选择器里选好文件后点「发送」。
-- **投屏**　在设备卡上点击「开始投屏」，按手机提示确认。手机画面会在独立窗口中显示，窗口随手机横竖屏切换。点击「结束投屏」或关闭窗口即可停止。当前仅支持观看 H.264 画面，音频和键鼠控制暂未接入。
+- **投屏**　在设备卡上点击「开始投屏」，按手机提示确认。独立窗口播放 H.264 画面，随手机横竖屏切换。点击「结束投屏」或关闭窗口即可停止。
+- **控制手机**　点击或拖动画面模拟触控，滚轮滚动，右键或 Esc 返回。点击画面后可用键盘输入文字、方向键、回车和退格。中文输入可用底部键盘按钮，确认后发送。底栏还提供返回、主屏幕、最近任务、音量加减和电源短按。音量和电源发送 Android 按键事件，实际响应取决于手机系统。
 - **剪贴板互通**　在手机的「互联互通」里开启剪贴板同步，再打开对应设备卡上的开关。连接后在任一端复制文本，即可在另一端粘贴。新设备默认关闭。每台设备会记住自己的开关，重启或断线重连后，通过同账号认证就会恢复同步。手动关闭后保持关闭，退出账号时清除偏好。
 
 剪贴板只同步开启后新复制的纯文本，每条最多 60 KiB（按 UTF-8 计算）。会跳过文件、图片和带有禁止共享标记的内容。为响应手机的全文请求，电脑在内存中最多保留最近 3 条已发送文本，请求有效期为 60 秒。
@@ -58,7 +59,7 @@ git push origin v1.0.0
 
 - [Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite) 提供小米互联协议、账号资料、设备发现、双向传输和 Windows 剪贴板的实现参考，采用 [MIT 许可](src/OhMyHyperConnect.Transfer/Protocol/LICENSE.mi-hyperconnect-lite.txt)。
 - [GeekFusion/nekodrop](https://github.com/GeekFusion/nekodrop) 提供 C# 版 Lyra 和 MiExpress 互传实现。改编自该项目的代码沿用 [GPL-2.0-only](src/OhMyHyperConnect.Transfer/Protocol/LICENSE.nekodrop.txt)。
-- [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 提供 Lyra、认证、文件互传、剪贴板和手机投屏的协议定义与实现参考，采用 [MIT 许可](src/OhMyHyperConnect.Transfer/Protocol/LICENSE.hyperclix.txt)。
+- [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 提供 Lyra、认证、文件互传、剪贴板、手机投屏和键鼠控制的协议定义与实现参考，采用 [MIT 许可](src/OhMyHyperConnect.Transfer/Protocol/LICENSE.hyperclix.txt)。
 - [yyckn/mi-cloud-drive](https://github.com/yyckn/mi-cloud-drive) 提供小米云盘与 Windows 资源管理器集成的设计参考。
 - [Guyuepp/xiaomi-drive-go](https://github.com/Guyuepp/xiaomi-drive-go) 整理了小米云盘接口与文件传输流程。
 - [mirrorpulse/cfsharp](https://github.com/mirrorpulse/cfsharp) 提供 Windows Cloud Files API 的 C# 封装和按需同步示例。

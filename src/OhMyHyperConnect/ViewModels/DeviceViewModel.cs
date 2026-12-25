@@ -86,7 +86,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         ScreenPhase.Connecting => "正在连接，请留意手机上的确认提示",
         ScreenPhase.Playing => "正在投屏",
         ScreenPhase.Stopping => "正在结束…",
-        _ => _screenError ?? "在电脑上查看手机画面"
+        _ => _screenError ?? "在电脑上查看和控制手机"
     };
 
     internal void StartScreen(Action<ReadOnlyMemory<byte>> display)
@@ -110,6 +110,9 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     {
         if (IsScreenConnecting) Screen = ScreenPhase.Playing;
     }
+
+    internal bool SendScreenInput(ScreenInput input) =>
+        !_disposed && Screen == ScreenPhase.Playing && session.TrySendScreenInput(input);
 
     internal void ScreenFailed(string message)
     {

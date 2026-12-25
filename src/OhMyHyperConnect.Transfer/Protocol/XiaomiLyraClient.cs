@@ -457,10 +457,10 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
     sealed class ServiceChannel(
         XiaomiLyraClient owner, XiaomiLogical logical, IXiaomiMediaChannel media) : IXiaomiMediaChannel
     {
-        public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken token)
+        public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken token, bool waitForAck = true)
         {
             using var request = CancellationTokenSource.CreateLinkedTokenSource(token, logical.Closed);
-            await media.SendAsync(data, request.Token);
+            await media.SendAsync(data, request.Token, waitForAck);
         }
 
         public async Task<byte[]> ReceiveAsync(CancellationToken token)

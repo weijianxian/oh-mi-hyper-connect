@@ -48,14 +48,14 @@ internal sealed class XiaomiKcpLink : IAsyncDisposable
     internal int LocalPort { get; }
 
     internal async Task SendAsync(
-        ReadOnlyMemory<byte> packet, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> packet, CancellationToken cancellationToken, bool waitForAck = true)
     {
         await _send.WaitAsync(cancellationToken);
         try
         {
             if (!await _conversation.SendAsync(packet, cancellationToken))
                 throw new IOException("KCP transport is closed");
-            if (!await _conversation.FlushAsync(cancellationToken))
+            if (waitForAck && !await _conversation.FlushAsync(cancellationToken))
                 throw new IOException("KCP transport is closed");
         }
         finally { _send.Release(); }
@@ -148,13 +148,13 @@ internal sealed class XiaomiKcpServerLink : IAsyncDisposable
     }
 
     internal async Task SendAsync(
-        ReadOnlyMemory<byte> packet, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> packet, CancellationToken cancellationToken, bool waitForAck = true)
     {
         await _send.WaitAsync(cancellationToken);
         try
         {
             if (!await _conversation.SendAsync(packet, cancellationToken) ||
-                !await _conversation.FlushAsync(cancellationToken))
+                waitForAck && !await _conversation.FlushAsync(cancellationToken))
                 throw new IOException("Xiaomi media KCP transport is closed");
         }
         finally { _send.Release(); }

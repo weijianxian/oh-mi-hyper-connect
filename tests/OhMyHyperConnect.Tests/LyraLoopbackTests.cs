@@ -309,10 +309,17 @@ public sealed class LyraLoopbackTests : IDisposable
             Assert.IsTrue(frame.IsKeyFrame);
             Assert.AreEqual((1280, 720), (frame.Width, frame.Height));
 
+            async Task<byte[]> NextControlAsync()
+            {
+                byte[] data;
+                do { data = await media.ReceiveAsync(token); } while (data is [0, 0, 0, 0, 0]);
+                return data;
+            }
+            Assert.IsTrue(session.TrySendScreenInput(new ScreenInput.Key(ScreenKey.RecentApps)));
+            Assert.AreEqual("040B000000082A1A0508BB0118012801", Convert.ToHexString(await NextControlAsync()));
+            Assert.AreEqual("0409000000082A1A0308BB012801", Convert.ToHexString(await NextControlAsync()));
             session.StopScreen();
-            // 协商和首帧等待期间可能已排入 CAST 心跳，只跳过完整的五字节全零帧。
-            var close = await media.ReceiveAsync(token);
-            while (close is [0, 0, 0, 0, 0]) close = await media.ReceiveAsync(token);
+            var close = await NextControlAsync();
             Assert.AreEqual("0C02000000082A", Convert.ToHexString(close));
             await media.SendAsync(Convert.FromHexString("05020000001803"), token);
             var teardown = await wire.ReadAsync(token);
