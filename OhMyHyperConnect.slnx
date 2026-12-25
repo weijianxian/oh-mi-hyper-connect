@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OhMyHyperConnect/OhMyHyperConnect.csproj" />
+    <Project Path="src/OhMyHyperConnect.Core/OhMyHyperConnect.Core.csproj" />
+    <Project Path="src/OhMyHyperConnect.Transfer/OhMyHyperConnect.Transfer.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OhMyHyperConnect.Tests/OhMyHyperConnect.Tests.csproj" />
+  </Folder>
+</Solution>

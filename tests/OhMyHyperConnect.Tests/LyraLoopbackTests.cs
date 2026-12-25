@@ -1,0 +1,180 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using Google.Protobuf;
+using Hyperclix.Proto.Lyra;
+using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Transfer;
+using OhMyHyperConnect.Transfer.Protocol;
+
+namespace OhMyHyperConnect.Tests;
+
+[TestClass]
+public sealed class LyraLoopbackTests : IDisposable
+{
+    private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("omhc-lyra-");
+    private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(20));
+
+    public void Dispose()
+    {
+        _deadline.Dispose();
+        _directory.Delete(recursive: true);
+    }
+
+    [TestMethod]
+    public async Task AccountRegistrationThroughTransportAndVerifiedSave()
+    {
+        var token = _deadline.Token;
+        using var issuer = new AccountTests.OfflineXiaomi();
+        var account = new XiaomiAccountService(_directory.FullName, issuer.CreateHandler);
+        await account.SignInAsync(_ => Task.CompletedTask, token);
+        using var sender = await account.OpenAsync(receive: false, token);
+        using var receiver = await account.OpenAsync(receive: true, token);
+        var transport = new XiaomiTransferTransport(account);
+        var source = Path.Combine(_directory.FullName, "演示文件.bin");
+        var destination = Path.Combine(_directory.FullName, "接收");
+        var data = RandomNumberGenerator.GetBytes(512 * 1024 + 37);
+        await File.WriteAllBytesAsync(source, data, token);
+
+        // Each desktop initiates its own Lyra networking connection to the peer.
+        // After networking sync, forward the share service frames unchanged. Both
+        // production clients perform a second authentication and open media directly.
+        using var fromSender = Bind();
+        using var fromReceiver = Bind();
+        var connected = false;
+        var receive = transport.ReceiveAsync(Device(fromReceiver), destination,
+            verified =>
+            {
+                Assert.AreEqual($"{fromReceiver.LocalEndPoint}/{sender.FullId}", verified.Id);
+                connected = true;
+            },
+            files =>
+            {
+                Assert.IsTrue(connected);
+                Assert.IsFalse(Directory.Exists(destination));
+                Assert.AreEqual(new TransferFile(Path.GetFileName(source), data.Length), files.Single());
+                return Task.FromResult(true);
+            }, _ => { }, token);
+        var target = new TransferDevice($"{fromSender.LocalEndPoint}/{receiver.FullId}", "测试设备");
+        var send = transport.SendAsync(target, [source], _ => { }, token);
+        var transfer = Task.WhenAll(send, receive);
+        var bridge = BridgeAsync(fromSender, fromReceiver, sender, receiver, token);
+        try
+        {
+            var first = await Task.WhenAny(transfer, bridge);
+            await first;
+            await transfer;
+        }
+        finally
+        {
+            await _deadline.CancelAsync();
+            try { await bridge; }
+            catch (OperationCanceledException) when (transfer.IsCompleted) { }
+        }
+
+        var saved = (await receive).Single();
+        Assert.AreEqual(Path.Combine(destination, Path.GetFileName(source)), saved);
+        CollectionAssert.AreEqual(data, await File.ReadAllBytesAsync(saved));
+        using var peer = XiaomiLyraAuth.TryLoadCachedCertificate(sender, receiver.DeviceType, receiver.ShortId);
+        Assert.IsNotNull(peer);
+        CollectionAssert.AreEqual(receiver.Cert3.RawData, peer.RawData);
+    }
+
+    private static Socket Bind()
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        return socket;
+    }
+
+    private static TransferDevice Device(Socket socket) => new(socket.LocalEndPoint!.ToString()!, "测试设备");
+
+    private static async Task BridgeAsync(Socket fromSender, Socket fromReceiver,
+        XiaomiLyraAccount sender, XiaomiLyraAccount receiver, CancellationToken token)
+    {
+        await using var left = await XiaomiKcpServerLink.StartAsync(fromSender, IPAddress.Loopback, token);
+        await using var right = await XiaomiKcpServerLink.StartAsync(fromReceiver, IPAddress.Loopback, token);
+        await Task.WhenAll(
+            NegotiateAsync(left, sender, receiver, published: false, token),
+            NegotiateAsync(right, receiver, sender, published: true, token));
+
+        async Task ForwardAsync(XiaomiKcpServerLink source, XiaomiKcpServerLink target)
+        {
+            try
+            {
+                while (true)
+                {
+                    var packet = await source.ReceiveAsync(token);
+                    await target.SendAsync(packet, token);
+                }
+            }
+            catch (IOException)
+            {
+                // A client closes its UDP endpoint as soon as its transfer returns.
+                // The test waits for both public transport calls and checks their result.
+            }
+        }
+        await Task.WhenAll(ForwardAsync(left, right), ForwardAsync(right, left));
+    }
+
+    private static async Task NegotiateAsync(XiaomiKcpServerLink link, XiaomiLyraAccount client,
+        XiaomiLyraAccount peer, bool published, CancellationToken token)
+    {
+        const byte slot = 128;
+        var request = XiaomiLyraProtocol.DecodePhysical(await link.ReceiveAsync(token)).SyncRequest!;
+        Assert.AreEqual(client.ShortId, request.Device.ShortId.ToStringUtf8());
+        var physical = new PhysicalFrameInner
+        {
+            Kind = 2,
+            SyncReply = new PhysicalSyncReply
+            {
+                Medium = XiaomiLyraProtocol.MediumLan,
+                Device = new PhysicalDevice
+                {
+                    ShortId = ByteString.CopyFromUtf8(peer.ShortId),
+                    DeviceType = (ulong)peer.DeviceType,
+                },
+            },
+        };
+        await link.SendAsync(XiaomiLyraProtocol.Mesh(1, new PhysicalOuter
+        {
+            Envelope = new PhysicalEnvelope { Frame = physical },
+        }.ToByteArray()), token);
+
+        var sync = XiaomiLyraProtocol.DecodeLogical(await link.ReceiveAsync(token));
+        Assert.AreEqual(XiaomiLyraProtocol.NetworkingService, LogicalInner.Parser.ParseFrom(sync.Body.Span).Sync.Service);
+        await link.SendAsync(XiaomiLyraProtocol.EncodeServiceSyncReply(
+            slot, sync.Local, sync.Full, XiaomiLyraProtocol.NetworkingService, peer.Uid), token);
+
+        using var auth = XiaomiLyraAuth.CreateServer(peer, client.DeviceType, client.ShortId);
+        while (!auth.Complete)
+        {
+            var frame = XiaomiLyraProtocol.DecodeLogical(await link.ReceiveAsync(token));
+            var data = LogicalInner.Parser.ParseFrom(frame.Body.Span).Auth.Payload;
+            var reply = auth.HandleServer(data.Span)!;
+            await link.SendAsync(XiaomiLyraProtocol.EncodeAuthExchange(slot, sync.Local, sync.Full, reply), token);
+        }
+
+        var service = XiaomiLyraProtocol.DecodeLogical(await link.ReceiveAsync(token));
+        var clear = LogicalInner.Parser.ParseFrom(auth.Decrypt(service.Body.Span));
+        Assert.AreEqual(XiaomiLyraProtocol.NetworkingService, clear.ServiceRequest.Service);
+        var accepted = new LogicalInner { Kind = 2, ServiceResponse = new ServiceResponse { Status = 0 } };
+        await link.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
+            slot, sync.Local, sync.Full, true, auth.Encrypt(accepted.ToByteArray())), token);
+        var ack = XiaomiLyraProtocol.DecodeLogical(await link.ReceiveAsync(token));
+        Assert.AreEqual(3UL, LogicalInner.Parser.ParseFrom(auth.Decrypt(ack.Body.Span)).Kind);
+
+        var (kind, body) = XiaomiLyraProtocol.Unmesh(await link.ReceiveAsync(token));
+        Assert.AreEqual((byte)4, kind);
+        var device = NetworkingEnvelope.Parser.ParseFrom(auth.Decrypt(body.AsSpan(1)).AsSpan(1)).Sync.Device;
+        Assert.AreEqual(published, device.Services.Any(item => item.Name == "miLyraShare"));
+        Assert.AreEqual(client.FullId, device.FullId.ToStringUtf8());
+        var networking = XiaomiLyraProtocol.EncodeNetworkingReply(0, 1, new NetworkDevice
+        {
+            ShortId = peer.ShortId,
+            DeviceType = (ulong)peer.DeviceType
+        });
+        await link.SendAsync(XiaomiLyraProtocol.EncodeNetworkingData(
+            sync.Local, true, auth.Encrypt([0, .. networking])), token);
+    }
+}
