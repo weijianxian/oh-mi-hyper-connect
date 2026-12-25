@@ -26,12 +26,12 @@ public sealed partial class MainWindow : Window
     private bool _dropHighlighted;
     private bool _closing;
 
-    public MainWindow(ITransferAccount account, ITransferTransport transport,
+    public MainWindow(ITransferAccount account, IDeviceCache deviceCache, ITransferTransport transport,
         Func<TransferDevice, DeviceSession> openDevice)
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Downloads;
-        ViewModel = new MainViewModel(account, transport, openDevice, destination, ConfirmAsync,
+        ViewModel = new MainViewModel(account, deviceCache, transport, openDevice, destination, ConfirmAsync,
             action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
@@ -55,7 +55,7 @@ public sealed partial class MainWindow : Window
 
     public MainViewModel ViewModel { get; }
 
-    private void Root_Loaded(object sender, RoutedEventArgs args)
+    private async void Root_Loaded(object sender, RoutedEventArgs args)
     {
         _root.Loaded -= Root_Loaded;
         var scale = _root.XamlRoot.RasterizationScale;
@@ -69,7 +69,21 @@ public sealed partial class MainWindow : Window
         int height = Math.Min((int)(760 * scale), area.Height);
         AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - width) / 2,
             area.Y + (area.Height - height) / 2, width, height));
-        _accountWork = ViewModel.RestoreAsync(_lifetime.Token);
+        // 本地恢复期间用户可能已经点过导航项，不能再把他带回设备页。
+        var navigated = false;
+        void OnInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args) => navigated = true;
+        _navigation.ItemInvoked += OnInvoked;
+        try
+        {
+            _accountWork = ViewModel.RestoreAsync(_lifetime.Token);
+            await _accountWork;
+            if (!_closing && !navigated && _transferItem.IsSelected && ViewModel.HasDeviceTitle)
+                _navigation.SelectedItem = _devicesItem;
+        }
+        finally
+        {
+            _navigation.ItemInvoked -= OnInvoked;
+        }
     }
 
     private void Account_Click(object sender, RoutedEventArgs args)
@@ -101,7 +115,7 @@ public sealed partial class MainWindow : Window
                 var dialog = new ContentDialog
                 {
                     Title = "退出小米账号？",
-                    Content = "将结束投屏和剪贴板同步，取消进行中的传输，并清除本机登录信息。",
+                    Content = "将结束投屏和剪贴板同步，取消进行中的传输，并清除本机登录信息和设备缓存。",
                     PrimaryButtonText = "退出登录",
                     CloseButtonText = "取消",
                     DefaultButton = ContentDialogButton.Close

@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Web;
+using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Transfer;
 using OhMyHyperConnect.Transfer.Protocol;
 
@@ -71,6 +72,213 @@ public sealed class AccountTests : IDisposable
         Assert.IsFalse(await restored.RestoreAsync(default));
         await Assert.ThrowsAsync<InvalidOperationException>(() => restored.OpenAsync(false, default));
         Assert.IsEmpty(_directory.GetFiles());
+    }
+
+    [TestMethod]
+    public async Task DeviceCacheRestoresOrderedOpaqueIdsAndSelectionIndependentlyOfSession()
+    {
+        var service = CreateService();
+        IDeviceCache cache = service;
+        RememberedDevice[] devices =
+        [
+            new("phone-B", "我的手机"),
+            new(new string('Z', 64), "平板"),
+            new("phone-b", "我的手机")
+        ];
+        var snapshot = new DeviceCacheSnapshot(devices, devices[1].StableId);
+        Assert.IsNull(await cache.LoadDevicesAsync(default));
+        await cache.SaveDevicesAsync(snapshot, default);
+        Assert.IsEmpty(_directory.GetFiles());
+
+        await service.SignInAsync(DisplayAsync, default);
+        Assert.IsNull(await cache.LoadDevicesAsync(default));
+        var sessionPath = Path.Combine(_directory.FullName, "session.dpapi");
+        var originalSession = await File.ReadAllBytesAsync(sessionPath);
+        await cache.SaveDevicesAsync(snapshot, default);
+        CollectionAssert.AreEqual(originalSession, await File.ReadAllBytesAsync(sessionPath));
+        var encrypted = await File.ReadAllBytesAsync(Path.Combine(_directory.FullName, "devices.dpapi"));
+        Assert.AreEqual(-1, encrypted.AsSpan().IndexOf("phone-B"u8));
+        var clear = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+        using var document = JsonDocument.Parse(clear);
+        Assert.AreEqual("123456", document.RootElement.GetProperty("Uid").GetString());
+
+        var restored = new XiaomiAccountService(_directory.FullName,
+            _ => throw new AssertFailedException("设备缓存只能在本地读写。"));
+        Assert.IsNull(await restored.LoadDevicesAsync(default));
+        Assert.IsTrue(await restored.RestoreAsync(default));
+        var loaded = await restored.LoadDevicesAsync(default);
+        Assert.IsNotNull(loaded);
+        CollectionAssert.AreEqual(devices, loaded.Devices.ToArray());
+        Assert.AreEqual(snapshot.SelectedId, loaded.SelectedId);
+
+        await restored.SaveDevicesAsync(new([], null), default);
+        var empty = await restored.LoadDevicesAsync(default);
+        Assert.IsNotNull(empty);
+        Assert.IsEmpty(empty.Devices);
+        Assert.IsNull(empty.SelectedId);
+        restored.SignOut();
+        restored.SignOut();
+        await restored.SaveDevicesAsync(snapshot, default);
+        Assert.IsNull(await restored.LoadDevicesAsync(default));
+        Assert.IsEmpty(_directory.GetFiles());
+    }
+
+    [TestMethod]
+    public async Task DeviceCacheRejectsAnotherXiaomiAccountUnderTheSameWindowsUser()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        await service.SaveDevicesAsync(new([new("first", "手机")], "first"), default);
+
+        _server.UserId = 987654;
+        await service.SignInAsync(DisplayAsync, default);
+        Assert.IsNull(await service.LoadDevicesAsync(default));
+        await service.SaveDevicesAsync(new([new("second", "平板")], "second"), default);
+        var restored = CreateService();
+        Assert.IsTrue(await restored.RestoreAsync(default));
+        Assert.AreEqual("second", (await restored.LoadDevicesAsync(default))?.SelectedId);
+    }
+
+    [TestMethod]
+    public async Task CorruptDeviceCacheDoesNotBlockRestoreOrReplacement()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        var path = Path.Combine(_directory.FullName, "devices.dpapi");
+        static byte[] Protect(RememberedDevice?[]? devices, string? selectedId = null) =>
+            XiaomiSessionProtection.Protect(new { Uid = "123456", Devices = devices, SelectedId = selectedId });
+
+        var devices = Enumerable.Range(1, 20).Select(i => new RememberedDevice($"id-{i}", $"手机 {i}")).ToArray();
+        byte[][] badFiles =
+        [
+            [],
+            [1, 2, 3],
+            XiaomiSessionProtection.Protect(new { Uid = "123456" }),
+            Protect(null),
+            Protect([null]),
+            Protect([devices[0], devices[0]]),
+            Protect([devices[0]], "missing"),
+            Protect([.. devices, new("extra", "平板")])
+        ];
+        foreach (var invalid in badFiles)
+        {
+            await File.WriteAllBytesAsync(path, invalid);
+            Assert.IsTrue(await service.RestoreAsync(default));
+            Assert.IsNull(await service.LoadDevicesAsync(default));
+        }
+
+        await service.SaveDevicesAsync(new(devices, null), default);
+        var recovered = await service.LoadDevicesAsync(default);
+        Assert.IsNotNull(recovered);
+        CollectionAssert.AreEqual(devices, recovered.Devices.ToArray());
+        using var account = await service.OpenAsync(false, default);
+        Assert.AreEqual("123456", account.Uid);
+    }
+
+    [TestMethod]
+    public async Task CancelledOrInvalidDeviceUpdatePreservesThePreviousSnapshot()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        await service.SaveDevicesAsync(new([new("phone", "手机")], "phone"), default);
+        var replacement = new DeviceCacheSnapshot([new("tablet", "平板")], "tablet");
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => service.LoadDevicesAsync(cancelled.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => service.SaveDevicesAsync(replacement, cancelled.Token));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.SaveDevicesAsync(replacement with { SelectedId = "missing" }, default));
+        Assert.AreEqual("phone", (await service.LoadDevicesAsync(default))?.SelectedId);
+        Assert.IsEmpty(_directory.GetFiles("*.tmp"));
+    }
+
+    [TestMethod]
+    public async Task FailedDeviceCacheReplacementPreservesTheFileAndAllowsRetry()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        await service.SaveDevicesAsync(new([new("phone", "手机")], "phone"), default);
+        var path = Path.Combine(_directory.FullName, "devices.dpapi");
+        var original = await File.ReadAllBytesAsync(path);
+        var replacement = new DeviceCacheSnapshot([new("tablet", "平板")], "tablet");
+
+        // Windows 上保留只共享读取的句柄，禁止替换目标文件。
+        using (File.OpenRead(path))
+        {
+            try
+            {
+                await service.SaveDevicesAsync(replacement, default);
+                Assert.Fail("目标文件被占用时，保存应报告失败。");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                CollectionAssert.AreEqual(original, await File.ReadAllBytesAsync(path));
+            }
+        }
+        Assert.IsEmpty(_directory.GetFiles("*.tmp"));
+        await service.SaveDevicesAsync(replacement, default);
+        Assert.AreEqual("tablet", (await service.LoadDevicesAsync(default))?.SelectedId);
+    }
+
+    [TestMethod]
+    public async Task LateDeviceSaveCannotOverwriteANewerSaveOrSurviveSameAccountSignIn()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        await DuringDeviceSaveAsync(service, () =>
+            service.SaveDevicesAsync(new([new("new", "新手机")], "new"), default));
+        Assert.AreEqual("new", (await service.LoadDevicesAsync(default))?.SelectedId);
+
+        await DuringDeviceSaveAsync(service, async () =>
+        {
+            service.SignOut();
+            await service.SignInAsync(DisplayAsync, default);
+        });
+        Assert.IsNull(await service.LoadDevicesAsync(default));
+        Assert.IsFalse(File.Exists(Path.Combine(_directory.FullName, "devices.dpapi")));
+        Assert.IsEmpty(_directory.GetFiles("*.tmp"));
+    }
+
+    // 在保存取得账号和写入序号之后暂停枚举，固定两次提交的先后顺序。
+    private static async Task DuringDeviceSaveAsync(XiaomiAccountService service, Func<Task> action)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var snapshot = new DeviceCacheSnapshot(new PausedDeviceList(started, resume), "old");
+        var pending = Task.Run(() => service.SaveDevicesAsync(snapshot, default));
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await action();
+        }
+        finally
+        {
+            resume.Set();
+            await pending;
+        }
+    }
+
+    private sealed class PausedDeviceList(TaskCompletionSource started, ManualResetEventSlim resume)
+        : IReadOnlyList<RememberedDevice>
+    {
+        public int Count => 1;
+        public RememberedDevice this[int index]
+        {
+            get
+            {
+                started.TrySetResult();
+                if (!resume.Wait(TimeSpan.FromSeconds(10)))
+                    throw new AssertFailedException("等待并发账号操作超时。");
+                return new("old", "旧手机");
+            }
+        }
+
+        public IEnumerator<RememberedDevice> GetEnumerator()
+        {
+            yield return this[0];
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     [TestMethod]
@@ -240,6 +448,7 @@ public sealed class AccountTests : IDisposable
         internal TestXiaomiAuthority Authority { get; } = new();
         internal List<int> RegisteredTypes { get; } = [];
         internal Func<CancellationToken, Task>? BeforeReceive { get; set; }
+        internal int UserId { get; set; } = 123456;
         internal string? ReceiverUid { get; set; }
         internal int Requests => Volatile.Read(ref _requests);
 
@@ -261,7 +470,7 @@ public sealed class AccountTests : IDisposable
                     case "/qr":
                         return new HttpResponseMessage { Content = new ByteArrayContent("offline-qr"u8.ToArray()) };
                     case "/poll":
-                        return Json(new { code = 0, location = "https://offline.invalid/done", userId = 123456,
+                        return Json(new { code = 0, location = "https://offline.invalid/done", userId = server.UserId,
                             cUserId = "masked", ssecurity = Convert.ToBase64String(Security) });
                     case "/done":
                         cookies!.Add(uri, new Cookie("miconnect_serviceToken", "offline-token"));

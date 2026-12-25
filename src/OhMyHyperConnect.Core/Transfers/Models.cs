@@ -1,6 +1,10 @@
 namespace OhMyHyperConnect.Core.Transfers;
 
-public sealed record TransferDevice(string Id, string Name);
+public sealed record TransferDevice(string Id, string Name)
+{
+    // 连接标识 Id 可以随网络变化。认证适配器单独提供跨端点的设备身份。
+    public string StableId { get; init; } = Id;
+}
 public sealed record TransferFile(string Name, long Size);
 
 public enum TransferDirection { Send, Receive }

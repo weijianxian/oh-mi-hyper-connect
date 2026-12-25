@@ -11,27 +11,28 @@ namespace OhMyHyperConnect.Views;
 
 internal static class DeviceCard
 {
-    internal static Border Create(DeviceViewModel model, Action<TransferDevice> send)
+    internal static Border Create(DeviceViewModel? model, Action<TransferDevice> send)
     {
-        var name = Heading(model.DeviceName)
-            .Bind(TextBlock.TextProperty, model, nameof(model.DeviceName))
-            .Bind(ToolTipService.ToolTipProperty, model, nameof(model.DeviceName));
-        name.TextTrimming = TextTrimming.CharacterEllipsis;
-        name.TextWrapping = TextWrapping.NoWrap;
-        var header = Row("\uE772", Stack(2, name, Detail("在线")),
-            new Button { Content = "发送文件" }.OnClick((_, _) => send(model.Device)));
-        header.Padding = new Thickness(20, 16, 20, 16);
+        var files = new Button { Content = "发送文件", IsEnabled = model != null };
+        var screen = new Button { Content = "开始投屏", IsEnabled = model != null };
+        var clipboard = new ToggleSwitch
+        {
+            MinWidth = 0, OffContent = "", OnContent = "", IsEnabled = model != null
+        }.Named("剪贴板互通");
+        if (model != null)
+        {
+            files.OnClick((_, _) => send(model.Device));
+            screen.Bind(ContentControl.ContentProperty, model, nameof(model.ScreenAction))
+                .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+                .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleScreen))
+                .OnClick((_, _) => ToggleScreen(model));
+            clipboard.Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+                .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleClipboard))
+                .Bind(ToggleSwitch.IsOnProperty, model, nameof(model.ClipboardEnabled), BindingMode.TwoWay);
+        }
 
-        var screen = new Button()
-            .Bind(ContentControl.ContentProperty, model, nameof(model.ScreenAction))
-            .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
-            .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleScreen))
-            .OnClick((_, _) => ToggleScreen(model));
-        var clipboard = new ToggleSwitch { MinWidth = 0, OffContent = "", OnContent = "" }
-            .Named("剪贴板互通")
-            .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
-            .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleClipboard))
-            .Bind(ToggleSwitch.IsOnProperty, model, nameof(model.ClipboardEnabled), BindingMode.TwoWay);
+        var header = Row("\uE8AB", new TextBlock { Text = "文件互传" }, files);
+        header.Padding = new Thickness(20, 16, 20, 16);
 
         var card = Card(Stack(0,
             header,
@@ -52,13 +53,14 @@ internal static class DeviceCard
         Columns(16, [new GridLength(28), Star, Auto],
             Glyph(glyph, 20), label.Centered(), action.Centered());
 
-    private static Border Feature(string glyph, string title, DeviceViewModel model, string status, Control action) =>
+    private static Border Feature(string glyph, string title, DeviceViewModel? model, string status, Control action) =>
         new Border
         {
             BorderThickness = new Thickness(0, 1, 0, 0),
             Padding = new Thickness(20, 12, 20, 12),
             Child = Row(glyph, Stack(2,
                 new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap },
-                Detail().Live().Bind(TextBlock.TextProperty, model, status)), action)
+                model == null ? new TextBlock { Visibility = Visibility.Collapsed }
+                    : Detail().Live().Bind(TextBlock.TextProperty, model, status)), action)
         }.Themed(static row => row.BorderBrush = Brush("DividerStrokeColorDefaultBrush"));
 }

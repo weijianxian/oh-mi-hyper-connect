@@ -11,12 +11,15 @@ namespace OhMyHyperConnect.ViewModels;
 [WinRT.GeneratedBindableCustomProperty([
     nameof(AccountNickname), nameof(AccountAvatar), nameof(AccountDisplayName), nameof(AccountButtonName),
     nameof(AccountStatus), nameof(ShowAccountStatus), nameof(IsChangingAccount), nameof(IsSignedIn), nameof(IsSignedOut),
-    nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint),
+    nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
+    nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
+    nameof(IsDeviceConnected), nameof(IsDeviceConnecting), nameof(IsDeviceOffline), nameof(DeviceConnectionStatus),
     nameof(CanEditFiles), nameof(ShowDropHint), nameof(HasFiles), nameof(IsReadingFiles), nameof(FileSummary),
     nameof(HasTransfers), nameof(HasNoTransfers), nameof(HasError), nameof(Error)
 ], [])]
 public sealed partial class MainViewModel(
     ITransferAccount account,
+    IDeviceCache deviceCache,
     ITransferTransport transport,
     Func<TransferDevice, DeviceSession> openDevice,
     string destination,
@@ -60,18 +63,19 @@ public sealed partial class MainViewModel(
     public partial TransferDevice? SelectedDevice { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasDevices), nameof(ShowDiscoveryHint))]
+    [NotifyPropertyChangedFor(nameof(HasDevices), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress))]
     public partial IReadOnlyList<TransferDevice> Devices { get; private set; } = [];
 
     [ObservableProperty]
     public partial IReadOnlyList<DeviceViewModel> DeviceCards { get; private set; } = [];
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowDiscoveryHint))]
+    [NotifyPropertyChangedFor(nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress))]
+    [NotifyPropertyChangedFor(nameof(IsDeviceConnecting), nameof(IsDeviceOffline), nameof(DeviceConnectionStatus))]
     public partial bool IsDiscovering { get; private set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DiscoveryHint), nameof(ShowDiscoveryHint))]
+    [NotifyPropertyChangedFor(nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(DeviceConnectionStatus))]
     public partial string? DiscoveryError { get; private set; }
 
     [ObservableProperty]
@@ -109,6 +113,7 @@ public sealed partial class MainViewModel(
     public bool HasNoTransfers => !HasTransfers;
     public bool CanEditFiles => !IsSending && !IsReadingFiles;
     public string FileSummary => FileItem.Summary(Files);
+    public bool ShowDiscoveryProgress => IsDiscovering && !HasDevices;
     public bool ShowDiscoveryHint => !IsDiscovering && (DiscoveryError is not null || !HasDevices);
     public string DiscoveryHint => DiscoveryError ?? "暂未发现设备。请确认两端已登录同一小米账号并连接同一局域网。";
 
@@ -119,7 +124,7 @@ public sealed partial class MainViewModel(
             if (await Task.Run(() => account.RestoreAsync(token), token))
             {
                 token.ThrowIfCancellationRequested();
-                await StartSessionAsync();
+                await StartSessionAsync(token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -139,14 +144,18 @@ public sealed partial class MainViewModel(
     {
         await Task.Run(() => account.SignInAsync(showQrCode, token), token);
         token.ThrowIfCancellationRequested();
-        await StartSessionAsync();
+        await StartSessionAsync(token);
     }
 
-    private async Task StartSessionAsync()
+    private async Task StartSessionAsync(CancellationToken token)
     {
+        var cached = await LoadDevicesAsync(token);
+        token.ThrowIfCancellationRequested();
         try
         {
             _session = new TransferSession(transport, Destination, confirm);
+            _catalog = new DeviceCatalog(cached);
+            UpdateDeviceSelection();
             ReadSnapshot();
             _session.Changed += OnSessionChanged;
             IsDiscovering = true;
@@ -201,8 +210,14 @@ public sealed partial class MainViewModel(
         IsChangingAccount = true;
         try
         {
-            await StopSessionAsync();
-            await Task.Run(account.SignOut);
+            try
+            {
+                await StopSessionAsync();
+            }
+            finally
+            {
+                await Task.Run(account.SignOut);
+            }
             Error = null;
         }
         catch (Exception)
@@ -244,6 +259,7 @@ public sealed partial class MainViewModel(
             Devices = devices;
             SelectedDevice = devices.FirstOrDefault(device => device.Id == id);
             UpdateDeviceCards(devices);
+            UpdateDeviceSelection();
         }
 
         // 会话按创建顺序追加任务，终态记录一直保留到退出登录。
@@ -303,6 +319,7 @@ public sealed partial class MainViewModel(
     {
         IsDiscovering = true;
         DiscoveryError = null;
+        _cacheWrite = SaveDevicesAsync(_cacheWrite);
         _session?.Refresh();
     }
 
@@ -428,18 +445,26 @@ public sealed partial class MainViewModel(
         IsSignedIn = false;
         SendCommand.Cancel();
         UpdateDeviceCards([]);
-        await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork, Task.WhenAll(_disconnecting));
-        _disconnecting.Clear();
-        _profileWork = Task.CompletedTask;
-        if (SendCommand.ExecutionTask is { } sending)
-        {
-            await sending;
-        }
-        SelectedDevice = null;
         Devices = [];
-        _transfersById.Clear();
-        Transfers.Clear();
-        RecentTransfers = [];
+        _catalog = new DeviceCatalog();
+        UpdateDeviceSelection();
+        try
+        {
+            await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork,
+                SaveDevicesAsync(_cacheWrite), Task.WhenAll(_disconnecting));
+        }
+        finally
+        {
+            _cacheWrite = Task.FromResult<DeviceCacheSnapshot?>(null);
+            _disconnecting.Clear();
+            _profileWork = Task.CompletedTask;
+            if (SendCommand.ExecutionTask is { } sending)
+                await sending;
+            SelectedDevice = null;
+            _transfersById.Clear();
+            Transfers.Clear();
+            RecentTransfers = [];
+        }
     }
 
     public async ValueTask DisposeAsync() => await StopSessionAsync();

@@ -60,7 +60,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
         var account = new XiaomiAccountService();
         var transport = new XiaomiTransferTransport(account);
         var clipboard = new WindowsTextClipboard(dispatcher);
-        _window = new MainWindow(account, transport, device => new DeviceSession(device, transport, clipboard));
+        _window = new MainWindow(account, account, transport, device => new DeviceSession(device, transport, clipboard));
         _window.Closed += (_, _) =>
         {
             instance.Activated -= OnActivated;

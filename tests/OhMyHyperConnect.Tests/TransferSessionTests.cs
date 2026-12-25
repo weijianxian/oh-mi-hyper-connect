@@ -66,6 +66,49 @@ public sealed class TransferSessionTests
     }
 
     [TestMethod]
+    public async Task OneOnlineDeviceDoesNotHideAnotherPendingAuthentication()
+    {
+        var transport = new FakeTransport();
+        await using var session = new TransferSession(transport, Destination, Accept);
+        session.Start();
+        var scan = await NextAsync(transport.Scans);
+        Assert.IsTrue(session.IsAuthenticating);
+        scan.SetResult([Phone, new("tablet", "平板")]);
+        var first = await NextAsync(transport.Receives);
+        var second = await NextAsync(transport.Receives);
+        first.Connected();
+        Assert.AreEqual(first.Device, session.Devices.Single());
+        Assert.IsTrue(session.IsAuthenticating);
+        second.Connected();
+        await UntilAsync(session, () => !session.IsAuthenticating);
+        Assert.HasCount(2, session.Devices);
+    }
+
+    [TestMethod]
+    public async Task InterruptedReceiveRequiresReauthenticationBeforeTheDeviceIsAvailableAgain()
+    {
+        var transport = new FakeTransport();
+        await using var session = new TransferSession(transport, Destination, Accept)
+        {
+            InitialRetryDelay = TimeSpan.FromMinutes(1)
+        };
+        var call = await ListenAsync(session, transport);
+        call.Connected();
+        Assert.IsTrue(await call.Confirm([new("file", 10)]));
+        call.Reply.SetException(new EndOfStreamException());
+        await UntilAsync(session, () => session.Devices.Count == 0 && !session.IsAuthenticating);
+        Assert.AreEqual(TransferPhase.Failed, session.Transfers.Single().Progress.Phase);
+
+        session.Refresh();
+        (await NextAsync(transport.Scans)).SetResult([Phone]);
+        var retry = await NextAsync(transport.Receives);
+        Assert.IsEmpty(session.Devices);
+        Assert.IsTrue(session.IsAuthenticating);
+        retry.Connected();
+        Assert.AreEqual(Phone, session.Devices.Single());
+    }
+
+    [TestMethod]
     public async Task DiscoveryRunsPeriodicallyAndBacksOffAfterFailedConnection()
     {
         var transport = new FakeTransport();

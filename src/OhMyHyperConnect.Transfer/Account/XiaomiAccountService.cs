@@ -10,13 +10,16 @@ using OhMyHyperConnect.Transfer.Protocol;
 
 namespace OhMyHyperConnect.Transfer;
 
-public sealed class XiaomiAccountService : ITransferAccount
+public sealed partial class XiaomiAccountService : ITransferAccount, IDeviceCache
 {
+    private const int MaxProtectedFileBytes = 1024 * 1024;
+
     private sealed record PendingRegistration(
         XiaomiCredentials Credentials, string Issuer, XiaomiDeviceIdentity Sender);
 
     private readonly string _directory;
     private readonly string _sessionPath;
+    private readonly string _devicesPath;
     private readonly Func<CookieContainer?, HttpMessageHandler> _createHandler;
     private readonly Lock _gate = new();
     private CancellationTokenSource? _signIn;
@@ -35,6 +38,7 @@ public sealed class XiaomiAccountService : ITransferAccount
     {
         _directory = directory;
         _sessionPath = Path.Combine(directory, "session.dpapi");
+        _devicesPath = Path.Combine(directory, "devices.dpapi");
         _createHandler = createHandler;
     }
 
@@ -44,24 +48,23 @@ public sealed class XiaomiAccountService : ITransferAccount
         return account is not null;
     }
 
+    private (string? UserId, long Revision) CurrentAccount()
+    {
+        lock (_gate)
+            return (_profileUserId, _revision);
+    }
+
     public async Task<AccountProfile?> GetProfileAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string? userId;
-        long revision;
-        lock (_gate)
-        {
-            userId = _profileUserId;
-            revision = _revision;
-        }
-        if (userId is null)
+        var account = CurrentAccount();
+        if (account.UserId is null)
             return null;
 
-        var profile = await XiaomiProfileClient.FetchAsync(_createHandler(null), userId, cancellationToken)
+        var profile = await XiaomiProfileClient.FetchAsync(_createHandler(null), account.UserId, cancellationToken)
             .ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        lock (_gate)
-            return revision == _revision && userId == _profileUserId ? profile : null;
+        return account == CurrentAccount() ? profile : null;
     }
 
     internal async Task<XiaomiLyraAccount> OpenAsync(bool receive, CancellationToken cancellationToken) =>
@@ -82,14 +85,10 @@ public sealed class XiaomiAccountService : ITransferAccount
 
         try
         {
-            // 允许并发退出或替换，读取完成后只接受本次登录的快照。
-            await using var file = new FileStream(_sessionPath, FileMode.Open, FileAccess.Read,
-                FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous);
-            if (file.Length is <= 0 or > 1024 * 1024)
+            using var session = await ReadProtectedAsync<XiaomiSession>(_sessionPath, cancellationToken)
+                .ConfigureAwait(false);
+            if (session is null)
                 return null;
-            var encrypted = new byte[file.Length];
-            await file.ReadExactlyAsync(encrypted, cancellationToken).ConfigureAwait(false);
-            using var session = XiaomiSessionProtection.Unprotect<XiaomiSession>(encrypted);
             if (verifyBoth)
             {
                 using var other = session.Open(_directory, !receive);
@@ -208,20 +207,43 @@ public sealed class XiaomiAccountService : ITransferAccount
         }
     }
 
-    private async Task SaveAsync(XiaomiSession session, CancellationToken cancellationToken)
+    private static async Task<T?> ReadProtectedAsync<T>(string path, CancellationToken cancellationToken)
+        where T : class
     {
-        var encrypted = XiaomiSessionProtection.Protect(session);
+        // 允许退出或原子替换旧文件，调用方在读取完成后核对登录会话。
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous);
+        var length = file.Length;
+        if (length is <= 0 or > MaxProtectedFileBytes)
+            return null;
+        var encrypted = new byte[length];
+        await file.ReadExactlyAsync(encrypted, cancellationToken).ConfigureAwait(false);
+        return XiaomiSessionProtection.Unprotect<T>(encrypted);
+    }
+
+    private Task SaveAsync(XiaomiSession session, CancellationToken cancellationToken) =>
+        WriteProtectedAsync(_sessionPath, session, temporary =>
+        {
+            File.Move(temporary, _sessionPath, overwrite: true);
+            _profileUserId = session.Uid;
+            _revision++;
+        }, cancellationToken);
+
+    private async Task WriteProtectedAsync<T>(
+        string path, T value, Action<string> commit, CancellationToken cancellationToken)
+    {
+        var encrypted = XiaomiSessionProtection.Protect(value);
+        if (encrypted.Length > MaxProtectedFileBytes)
+            throw new InvalidDataException("本地账号数据过大。");
         Directory.CreateDirectory(_directory);
-        var temporary = _sessionPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             await File.WriteAllBytesAsync(temporary, encrypted, cancellationToken).ConfigureAwait(false);
             lock (_gate)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                File.Move(temporary, _sessionPath, overwrite: true);
-                _profileUserId = session.Uid;
-                _revision++;
+                commit(temporary);
             }
         }
         finally
@@ -240,12 +262,24 @@ public sealed class XiaomiAccountService : ITransferAccount
             _revision++;
             try
             {
-                File.Delete(_sessionPath);
+                DeleteAccountFile(_sessionPath);
             }
-            catch (DirectoryNotFoundException)
+            finally
             {
-                // 从未保存过会话。
+                DeleteAccountFile(_devicesPath);
             }
+        }
+    }
+
+    private static void DeleteAccountFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // 从未保存过账号数据。
         }
     }
 }

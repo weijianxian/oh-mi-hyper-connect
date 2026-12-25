@@ -97,7 +97,7 @@ public sealed partial class MainWindow
         _openFolderButton.OnClick(OpenFolder_Click).Tip(ViewModel.Destination).Named("打开接收文件夹");
         var refresh = new Grid { Children = { _devices.RefreshButton } }
             .Bind(UIElement.VisibilityProperty, _devices.View, nameof(UIElement.Visibility));
-        var header = Columns(12, [Star, Auto], _pageTitle,
+        var header = Columns(12, [Star, Auto], new Grid { Children = { _pageTitle, _devices.Title } },
             new Grid { Children = { _openFolderButton, refresh } }.Centered());
         header.Margin = new Thickness(0, 0, 0, 24);
         var error = new InfoBar { Margin = new Thickness(0, 0, 0, 12), Severity = InfoBarSeverity.Error }
@@ -133,7 +133,9 @@ public sealed partial class MainWindow
             return;
         }
 
-        _pageTitle.Text = selected.Content.ToString();
+        _pageTitle.Visibility = selected == _devicesItem ? Visibility.Collapsed : Visibility.Visible;
+        if (selected != _devicesItem) _pageTitle.Text = selected.Content.ToString();
+        _devices.Title.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
         _devices.View.Visibility = selected == _devicesItem ? Visibility.Visible : Visibility.Collapsed;
         _transfer.View.Visibility = selected == _transferItem ? Visibility.Visible : Visibility.Collapsed;
         _history.Visibility = selected == _historyItem ? Visibility.Visible : Visibility.Collapsed;

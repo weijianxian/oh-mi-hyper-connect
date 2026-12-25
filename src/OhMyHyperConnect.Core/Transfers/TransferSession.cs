@@ -21,6 +21,7 @@ public sealed class TransferSession : IAsyncDisposable
         CultureInfo.CurrentCulture, CompareOptions.IgnoreCase | CompareOptions.NumericOrdering);
     private Task? _discovery;
     private Task? _stopping;
+    private bool _discoveryPending;
     private IReadOnlyList<TransferDevice> _devices = [];
     private string? _discoveryError;
 
@@ -43,7 +44,8 @@ public sealed class TransferSession : IAsyncDisposable
         get
         {
             lock (_gate)
-                return _devices.Count == 0 && _receivers.Values.Any(receiver => !receiver.ConnectionFailed);
+                return _discoveryPending || _receivers.Values.Any(receiver =>
+                    receiver.AuthenticatedDevice is null && receiver.Retry is null);
         }
     }
 
@@ -74,7 +76,9 @@ public sealed class TransferSession : IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_stopping != null, this);
-            _discovery ??= Task.Run(DiscoverAsync);
+            if (_discovery != null) return;
+            _discoveryPending = true;
+            _discovery = Task.Run(DiscoverAsync);
         }
     }
 
@@ -83,6 +87,7 @@ public sealed class TransferSession : IAsyncDisposable
         lock (_gate)
         {
             if (_stopping != null || _discovery == null) return;
+            _discoveryPending = true;
             if (_refresh.CurrentCount == 0) _refresh.Release();
             foreach (var receiver in _receivers.Values)
             {
@@ -109,6 +114,8 @@ public sealed class TransferSession : IAsyncDisposable
                 lock (_gate) _discoveryError = "发现设备失败，请检查局域网连接后刷新。";
             }
 
+            // 初次发现和手动刷新保持连接中，定时扫描不反复闪动已稳定的设备状态。
+            lock (_gate) _discoveryPending = _refresh.CurrentCount != 0;
             Changed?.Invoke();
             try
             {
@@ -183,6 +190,12 @@ public sealed class TransferSession : IAsyncDisposable
             {
                 receiver.ConnectionFailed = phase == null;
                 receiver.Retry = retry;
+                // 监听失败后只保留设备目录中的名称。重新通过认证才能恢复操作。
+                if (receiver.AuthenticatedDevice != null)
+                {
+                    receiver.AuthenticatedDevice = null;
+                    UpdateAuthenticatedDevices();
+                }
             }
             Changed?.Invoke();
             try
@@ -198,6 +211,7 @@ public sealed class TransferSession : IAsyncDisposable
             {
                 lock (_gate) receiver.Retry = null;
             }
+            Changed?.Invoke();
         }
     }
 
@@ -252,16 +266,8 @@ public sealed class TransferSession : IAsyncDisposable
         // 对端可能在确认框仍打开时断开，协议层此时可以先于确认回调返回。
         bool cancelled = requestToken.IsCancellationRequested;
         await request.CancelAsync();
-        lock (_gate)
-        {
-            receiver.Connected = false;
-            // 正常接收后重建监听时保留选择，建连或重新认证失败时移除目标。
-            if (transfer == null)
-            {
-                receiver.AuthenticatedDevice = null;
-                UpdateAuthenticatedDevices();
-            }
-        }
+        // 正常收完文件时立即重建监听，只有退避重试才撤下可操作的目标。
+        lock (_gate) receiver.Connected = false;
         if (transfer == null) return null;
         var result = Finish(transfer, failure, cancelled);
         await transfer.Cancelling;

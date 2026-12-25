@@ -52,6 +52,7 @@ public sealed class LyraLoopbackTests : IDisposable
             verified =>
             {
                 Assert.AreEqual($"{fromReceiver.LocalEndPoint}/{sender.FullId}", verified.Id);
+                Assert.AreEqual(sender.FullId, verified.StableId);
                 connected = true;
             },
             files =>
