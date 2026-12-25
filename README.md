@@ -2,6 +2,15 @@
 
 使用 C#、.NET 10 和 WinUI 3 开发的 Windows 小米互联客户端。
 
+## 下载与运行
+
+适用于 Windows 10 版本 2004（19041）及以上的 x64 系统。可在 [Releases](https://github.com/weijianxian/oh-mi-hyper-connect/releases) 获取正式版，或在 [Windows x64 工作流](https://github.com/weijianxian/oh-mi-hyper-connect/actions/workflows/build.yaml) 中下载成功构建的产物。
+
+- **MSI 安装版**　双击 `*-installer.msi`，默认安装到当前用户的程序目录。安装后从开始菜单打开，可在 Windows「设置 → 应用 → 已安装的应用」中卸载。
+- **便携版**　将 `*-portable.zip` 完整解压到同一目录，运行 `OhMyHyperConnect.exe`。
+
+两种版本均包含 .NET 和 Windows App SDK 运行时。
+
 ## 文件互传
 
 让电脑和手机连接同一局域网，在「文件互传」中扫码登录手机使用的小米账号。
@@ -22,6 +31,19 @@ dotnet run --project src/OhMyHyperConnect -c Release --no-build
 
 离线测试使用模拟账号、临时目录和回环连接。完成 Release 构建后可单独执行 `dotnet test tests/OhMyHyperConnect.Tests -c Release --no-build`。
 
+## 自动构建与发版
+
+分支推送和拉取请求会触发 Release 构建与离线测试，纯 Markdown 改动会跳过。推送到 `main` 或手动运行工作流时，测试通过后还会生成 MSI 安装包、便携 ZIP 和中文发版说明。
+
+正式发版时，在 [Directory.Build.props](Directory.Build.props) 中设定 `VersionPrefix`，将改动合入 `main`，在对应提交上创建并推送同版本的签名标签。例如版本为 `1.0.0` 时执行以下命令。
+
+```powershell
+git tag -s v1.0.0 -m "Oh My Hyper Connect v1.0.0"
+git push origin v1.0.0
+```
+
+新建的 `vX.Y.Z` 标签通过版本核对、构建、测试和打包后，工作流会将本次生成的两个文件发布到 GitHub Releases。
+
 ## 致谢
 
 感谢以下项目为本项目提供的协议资料、代码和实现参考。
@@ -32,3 +54,4 @@ dotnet run --project src/OhMyHyperConnect -c Release --no-build
 - [yyckn/mi-cloud-drive](https://github.com/yyckn/mi-cloud-drive) 提供小米云盘与 Windows 资源管理器集成的设计参考。
 - [Guyuepp/xiaomi-drive-go](https://github.com/Guyuepp/xiaomi-drive-go) 整理了小米云盘接口与文件传输流程。
 - [mirrorpulse/cfsharp](https://github.com/mirrorpulse/cfsharp) 提供 Windows Cloud Files API 的 C# 封装和按需同步示例。
+- [WiX Toolset](https://github.com/wixtoolset/wix) 用于生成 Windows Installer 安装包。

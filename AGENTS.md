@@ -53,6 +53,13 @@ dotnet run --project src/OhMyHyperConnect -c Release --no-build
 - 涉及真机的验收需用户明确授权。记录系统、设备、传输方向和校验结果。报告中明确标出离线测试、窗口验证、真实账号及手机互传各自的验证范围。
 - 变更分层、存储路径、构建命令或协议约定时，在同一次变更中更新本文件。
 
+## 构建产物与发版
+
+- `global.json` 选择稳定版 .NET 10 SDK。`Directory.Build.props` 的 `VersionPrefix` 是版本号来源，格式为 `X.Y.Z`。文件版本的第四段为当前提交可达的 `origin/main` 第一父链提交数，计算时使用完整 Git 历史。
+- `.github/workflows/build.yaml` 在 Windows x64 上先编译解决方案、运行离线测试，再对 `main`、版本标签和手动构建执行 `.github/scripts/package.ps1`。打包使用 PowerShell 7.4+，WiX SDK 由 `installer/windows/OhMyHyperConnect.wixproj` 通过 NuGet 还原，输出到 `artifacts/`。在 GitHub 托管的临时 Windows 环境中验证 MSI 安装、与便携版的文件一致性及卸载。
+- MSI 和便携 ZIP 共用宿主项目 `dotnet publish -c Release -r win-x64 --self-contained true` 的完整输出。维护 WinUI 页面时同步核对 `PublishWinUIResources` 和 `.github/scripts/check-package.ps1`，确保应用 PRI、编译后的 XAML、运行时、图标和许可齐全。升级沿用 MSI 的 `UpgradeCode`，产品版本采用三段式 `VersionPrefix`。
+- 仅新推送且与项目版本一致的 `vX.Y.Z` 标签自动创建 GitHub Release。发布作业复用同一次工作流的产物，只有该作业需要仓库写权限。手动运行用于预览。
+
 ## Git
 
 - 每次提交聚焦一项改动。正常执行仓库的 pre-commit hook，构建号和格式检查按仓库规则处理。

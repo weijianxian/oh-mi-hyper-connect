@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Oh My Hyper Connect" Manufacturer="weijianxian"
+           Version="$(AppVersion)" Language="2052" Codepage="936"
+           UpgradeCode="DBD7C844-EC35-4016-BCBF-75EA09C53B33"
+           Scope="perUserOrMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="已安装更高版本的 [ProductName]。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="OSBUILD" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+    <Launch Condition="Installed OR (OSBUILD AND OSBUILD >= 19041)"
+            Message="[ProductName] 需要 Windows 10 版本 2004（内部版本 19041）或更高版本。" />
+
+    <Icon Id="AppIcon.exe" SourceFile="$(PublishDir)\OhMyHyperConnect.exe" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/weijianxian/oh-mi-hyper-connect" />
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+    <UI>
+      <!-- 欢迎页直接进入目录选择，跳过 WiX 模板的占位协议。 -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg"
+               Condition="NOT Installed" Order="10" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="10" />
+    </UI>
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="Oh My Hyper Connect" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Oh My Hyper Connect" Level="1">
+      <!-- 主程序单独作为公告快捷方式的 KeyPath，避免递归收集时重复打包。 -->
+      <Component Id="Application" Directory="INSTALLFOLDER">
+        <File Id="ApplicationExe" Source="$(PublishDir)\OhMyHyperConnect.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder"
+                    Name="Oh My Hyper Connect" WorkingDirectory="INSTALLFOLDER"
+                    Advertise="yes" Icon="AppIcon.exe" IconIndex="0" />
+        </File>
+      </Component>
+      <Files Directory="INSTALLFOLDER" Include="$(PublishDir)\**">
+        <Exclude Files="$(PublishDir)\OhMyHyperConnect.exe" />
+      </Files>
+    </Feature>
+  </Package>
+</Wix>

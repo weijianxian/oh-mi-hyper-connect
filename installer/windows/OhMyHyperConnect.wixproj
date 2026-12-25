@@ -1,0 +1,15 @@
+<Project Sdk="WixToolset.Sdk/6.0.2">
+  <PropertyGroup>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <Cultures>zh-CN</Cultures>
+    <!-- ICE03 无法识别 WinUI 的部分 MUI 语言 ID 和多语言 DLL 的超长语言列表。
+         ICE61 会警告同版本替换，这是连续安装同一版本 CI 构建所需的行为。 -->
+    <SuppressIces>ICE03;ICE61</SuppressIces>
+    <AppPublishDir Condition="'$(AppPublishDir)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '..', '..', 'artifacts', 'publish'))</AppPublishDir>
+    <DefineConstants>AppVersion=$(VersionPrefix);PublishDir=$(AppPublishDir)</DefineConstants>
+    <OutputName>OhMyHyperConnect-v$(VersionPrefix)-win-x64-installer</OutputName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.UI.wixext" Version="6.0.2" />
+  </ItemGroup>
+</Project>
