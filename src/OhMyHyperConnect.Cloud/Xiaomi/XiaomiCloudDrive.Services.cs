@@ -6,7 +6,8 @@ namespace OhMyHyperConnect.Cloud;
 public sealed partial class XiaomiCloudDrive
 {
     // 各云服务可独立拒绝访问。只有复核云盘根目录后发生了续期，才重试一次当前只读请求。
-    private async Task<JsonElement> ReadServiceDataAsync(string path, CancellationToken token)
+    private async Task<JsonElement> ReadServiceDataAsync(string path, CancellationToken token,
+        bool allowRecordEnvelope = false)
     {
         var session = _session ?? throw new CloudLoginRequiredException();
         JsonElement data;
@@ -29,22 +30,39 @@ public sealed partial class XiaomiCloudDrive
                 throw new CloudItemAccessException();
             }
         }
-        CheckServiceAccess(data);
+        CheckServiceAccess(data, allowRecordEnvelope: allowRecordEnvelope);
         return data;
     }
 
-    private bool CheckServiceAccess(JsonElement data, bool skipRestricted = false)
+    private bool CheckServiceAccess(JsonElement data, bool skipRestricted = false, bool allowRecordEnvelope = false)
     {
         if (data.ValueKind != JsonValueKind.Object) throw InvalidResponse();
         if (IsRemoved(data)) throw new InvalidDataException("云端条目已删除，请刷新后重试。");
         if (IsPrivateServiceEntry(data))
             return skipRestricted ? false : throw new CloudItemAccessException();
-        if (IsProtectedEntry(data, out var storage))
+        VerifyServiceOwner(data);
+        // 只放行当前服务支持的完整顶层信封。内层 storage 的访问限制独立生效。
+        if (data.TryGetProperty("storage", out var storage) && storage.ValueKind != JsonValueKind.Null)
+        {
+            if (storage.ValueKind != JsonValueKind.Object) throw InvalidResponse();
+            VerifyServiceOwner(storage);
+            if (IsRemoved(storage) || IsPrivateServiceEntry(storage))
+                return skipRestricted ? false : throw new CloudItemAccessException();
+            if (IsProtected(storage))
+                return skipRestricted ? false : throw new CloudEncryptionException();
+        }
+        if ((IsProtectionEnabled(data, false) || HasProtectionInfo(data, false)) &&
+            !(allowRecordEnvelope && HasRecordEnvelope(data)))
             return skipRestricted ? false : throw new CloudEncryptionException();
-        if (storage.ValueKind == JsonValueKind.Object && IsPrivateServiceEntry(storage))
-            return skipRestricted ? false : throw new CloudItemAccessException();
-        if (Field(data, "userId") is { } owner && owner != _session?.UserId) throw InvalidResponse();
         return true;
+    }
+
+    private void VerifyServiceOwner(JsonElement data)
+    {
+        var current = _session?.UserId ?? throw new CloudLoginRequiredException();
+        if (Field(data, "userId") is { } user && user != current ||
+            Field(data, "ownerId") is { } owner && owner != current)
+            throw InvalidResponse();
     }
 
     private static bool IsPrivateServiceEntry(JsonElement data) =>

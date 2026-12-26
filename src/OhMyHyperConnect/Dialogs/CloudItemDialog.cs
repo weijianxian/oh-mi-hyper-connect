@@ -14,6 +14,8 @@ namespace OhMyHyperConnect.Dialogs;
 
 internal sealed partial class CloudItemDialog : ContentDialog, IAsyncDisposable
 {
+    internal enum PreviewAction { Preview, Playback }
+
     private readonly CloudLibrary _library;
     private readonly CloudService _service;
     private readonly CloudServiceItem _item;
@@ -31,6 +33,8 @@ internal sealed partial class CloudItemDialog : ContentDialog, IAsyncDisposable
     private MediaPlayerElement? _element;
 
     internal Exception? AccessFailure { get; private set; }
+    internal PreviewAction? VerificationTarget { get; private set; }
+    internal PreviewAction? Resume { get; init; }
 
     internal CloudItemDialog(CloudLibrary library, CloudService service, CloudServiceItem item, CancellationToken token)
     {
@@ -61,7 +65,8 @@ internal sealed partial class CloudItemDialog : ContentDialog, IAsyncDisposable
         Content = Stack(10, info, _preview, _busy, _status, _webLink, _play);
         Opened += (_, _) =>
         {
-            if (service != CloudService.Recordings) _loading = LoadAsync(play: false);
+            if (Resume == PreviewAction.Playback) _loading = LoadAsync(play: true);
+            else if (service != CloudService.Recordings) _loading = LoadAsync(play: false);
         };
         Closing += (_, _) =>
         {
@@ -74,6 +79,8 @@ internal sealed partial class CloudItemDialog : ContentDialog, IAsyncDisposable
     {
         if (AccessFailure != null) return;
         var token = _closed.Token;
+        VerificationTarget = null;
+        SecondaryButtonText = string.Empty;
         _play.IsEnabled = false;
         // 试听与保存共用完整的原件。在途下载结束前不能再次发起保存请求。
         if (play) IsPrimaryButtonEnabled = false;
@@ -104,6 +111,19 @@ internal sealed partial class CloudItemDialog : ContentDialog, IAsyncDisposable
         catch (Exception) when (token.IsCancellationRequested)
         {
         }
+        catch (CloudVerificationRequiredException)
+        {
+            _webLink.Visibility = Visibility.Visible;
+            if (play) _play.Visibility = Visibility.Collapsed;
+            var action = play ? PreviewAction.Playback : PreviewAction.Preview;
+            if (Resume != action && _library.SupportsVerification(_service))
+            {
+                VerificationTarget = action;
+                SecondaryButtonText = "验证设备";
+                ShowStatus(play ? "验证设备后可继续播放。" : "验证设备后可继续预览。");
+            }
+            else ShowStatus("暂时无法验证此内容，请在小米云服务网页版查看。");
+        }
         catch (Exception error)
         {
             ShowStatus(CloudLibraryViewModel.FailureMessage(error, _service));
@@ -112,8 +132,8 @@ internal sealed partial class CloudItemDialog : ContentDialog, IAsyncDisposable
                 AccessFailure = error;
                 _play.Visibility = Visibility.Collapsed;
             }
-            if (error is CloudEncryptionException or CloudItemAccessException or CloudRecordingException
-                or HttpRequestException or InvalidDataException)
+            if (error is CloudEncryptionException or CloudItemAccessException or CloudRecordingException or
+                CloudContentIntegrityException or HttpRequestException or InvalidDataException)
                 _webLink.Visibility = Visibility.Visible;
             if (play && _media != null) PlaybackFailed();
         }

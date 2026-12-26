@@ -29,16 +29,18 @@ public sealed partial class XiaomiCloudDrive
             var count = rows.GetArrayLength();
             if (count > RecordingPageSize) throw InvalidResponse();
             var items = new List<CloudServiceItem>(count);
-            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            var itemIndices = new Dictionary<string, int>(StringComparer.Ordinal);
             var restrictedIds = new HashSet<string>(StringComparer.Ordinal);
             var removedIds = new HashSet<string>(StringComparer.Ordinal);
+            var verificationIds = new HashSet<string>(StringComparer.Ordinal);
+            var hasIntegrityFailure = false;
             var restrictedWithoutId = 0;
             foreach (var row in rows.EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
                 if (row.ValueKind != JsonValueKind.Object) throw InvalidResponse();
                 var removed = IsRemoved(row);
-                if (removed || !CheckServiceAccess(row, skipRestricted: true))
+                if (removed || !CheckServiceAccess(row, skipRestricted: true, allowRecordEnvelope: true))
                 {
                     ValidateRecordingFlags(row);
                     if (row.TryGetProperty("storage", out var storage) && storage.ValueKind != JsonValueKind.Null)
@@ -54,20 +56,52 @@ public sealed partial class XiaomiCloudDrive
                 if (id == "0" || Field(row, "parent_id") is { } parent && parent != "0" ||
                     Field(row, "type") is { } type && !type.Equals("file", StringComparison.OrdinalIgnoreCase))
                     throw InvalidResponse();
+                var isProtected = HasRecordEnvelope(row);
+                if (isProtected)
+                {
+                    try
+                    {
+                        using var record = OpenRecord(CloudService.Recordings, row);
+                    }
+                    catch (CloudVerificationRequiredException)
+                    {
+                        verificationIds.Add(id);
+                        continue;
+                    }
+                    catch (CloudContentIntegrityException)
+                    {
+                        hasIntegrityFailure = true;
+                        restrictedIds.Add(id);
+                        continue;
+                    }
+                }
                 var size = Number(Required(row, "size"));
                 var hash = Sha1(row) ?? throw InvalidResponse();
                 var (name, description) = RecordingName(Required(row, "name"), size);
                 var modified = Field(row, "modify_time") == ""
                     ? ServiceTime(row, "create_time")
                     : ServiceTime(row, "modify_time", "create_time");
-                if (seenIds.Add(id))
-                    items.Add(new CloudServiceItem(id, name, modified, size, hash, description));
+                if (itemIndices.TryAdd(id, items.Count))
+                    items.Add(new CloudServiceItem(id, name, modified, size, hash, description)
+                        { IsProtected = isProtected });
+                else if (isProtected)
+                {
+                    var index = itemIndices[id];
+                    items[index] = items[index] with { IsProtected = true };
+                }
             }
 
             // 同页任一副本被限制或删除即撤下该 ID，偏移量仍按原始行数计算。
+            verificationIds.ExceptWith(removedIds);
+            verificationIds.ExceptWith(restrictedIds);
+            restrictedIds.UnionWith(verificationIds);
             items.RemoveAll(item => restrictedIds.Contains(item.Id) || removedIds.Contains(item.Id));
             var next = count == RecordingPageSize ? (offset + count).ToString(CultureInfo.InvariantCulture) : null;
-            return new CloudServicePage(items, next, restrictedIds.Count + restrictedWithoutId);
+            return new CloudServicePage(items, next, restrictedIds.Count + restrictedWithoutId)
+            {
+                RequiresVerification = verificationIds.Count > 0,
+                HasIntegrityFailure = hasIntegrityFailure
+            };
         }, cancellationToken);
 
     private static void ValidateRecordingFlags(JsonElement data)
@@ -92,6 +126,11 @@ public sealed partial class XiaomiCloudDrive
             var path = $"{RecorderPath}/file/{CheckedId(item.Id)}";
             for (var attempt = 0; ; attempt++)
             {
+                var blocks = await ReadRecordingBlocksAsync(path, item, token).ConfigureAwait(false);
+                if (HasRecordEnvelope(blocks))
+                    return await DownloadProtectedMediaAsync(CloudService.Recordings, blocks, item, destination, token)
+                        .ConfigureAwait(false);
+                if (item.IsProtected) throw new CloudEncryptionException(isUnconfirmed: true);
                 var uri = await GetRecordingUrlAsync(path, item, token).ConfigureAwait(false);
                 try
                 {
@@ -167,10 +206,11 @@ public sealed partial class XiaomiCloudDrive
             "!doctype" or "html" or "head" or "body" or "?xml" or "error";
     }
 
-    private async Task<Uri> GetRecordingUrlAsync(string path, CloudServiceItem item, CancellationToken token)
+    private async Task<JsonElement> ReadRecordingBlocksAsync(string path, CloudServiceItem item, CancellationToken token)
     {
-        // 录音网页版先从 block/storage 的外层读取 encryptInfo。普通直链不依赖分块下载凭证。
-        var blocks = await ReadRecordingStorageAsync(path + "/block/storage", token).ConfigureAwait(false);
+        // 列表可能只含普通元数据，保护状态由 block/storage 进一步确认。
+        var blocks = await ReadRecordingStorageAsync(path + "/block/storage", token, allowRecordEnvelope: true)
+            .ConfigureAwait(false);
         if (blocks.TryGetProperty("kss", out var kss) && kss.ValueKind != JsonValueKind.Null)
         {
             if (kss.ValueKind != JsonValueKind.Object) throw new CloudEncryptionException(isUnconfirmed: true);
@@ -181,7 +221,11 @@ public sealed partial class XiaomiCloudDrive
             throw new CloudEncryptionException(isUnconfirmed: true);
         }
         VerifyRecording(blocks, item);
+        return blocks;
+    }
 
+    private async Task<Uri> GetRecordingUrlAsync(string path, CloudServiceItem item, CancellationToken token)
+    {
         var link = await ReadRecordingStorageAsync(path + "/storage/geturl", token).ConfigureAwait(false);
         VerifyRecording(link, item);
         if (Field(link, "url") is not { Length: > 0 } address)
@@ -189,12 +233,13 @@ public sealed partial class XiaomiCloudDrive
         return Https(address.StartsWith("//", StringComparison.Ordinal) ? "https:" + address : address);
     }
 
-    private async Task<JsonElement> ReadRecordingStorageAsync(string path, CancellationToken token)
+    private async Task<JsonElement> ReadRecordingStorageAsync(string path, CancellationToken token,
+        bool allowRecordEnvelope = false)
     {
         var request = FormattableString.Invariant($"{path}?ts={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
         try
         {
-            return await ReadServiceDataAsync(request, token).ConfigureAwait(false);
+            return await ReadServiceDataAsync(request, token, allowRecordEnvelope).ConfigureAwait(false);
         }
         catch (InvalidDataException)
         {

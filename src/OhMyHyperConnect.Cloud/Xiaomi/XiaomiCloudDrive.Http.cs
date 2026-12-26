@@ -49,6 +49,11 @@ public sealed partial class XiaomiCloudDrive
             request.Headers.Accept.ParseAdd("application/json, text/plain, */*");
         }
 
+        return await SendRequestAsync(request, token).ConfigureAwait(false);
+    }
+
+    private async Task<HttpResponseMessage> SendRequestAsync(HttpRequestMessage request, CancellationToken token)
+    {
         try
         {
             return await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
@@ -193,14 +198,17 @@ public sealed partial class XiaomiCloudDrive
         if (uri.AbsolutePath == RecordingListPath && data.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
             data = JsonElement.Parse("{}"u8);
         if (data.ValueKind != JsonValueKind.Object) throw InvalidResponse();
-        if (session is not null)
-        {
-            var user = ResponseCookies(response, uri).GetCookies(uri)["userId"]?.Value;
-            if (user is not null && user != session.UserId ||
-                Field(json, "userId") is { } owner && owner != session.UserId ||
-                Field(data, "userId") is { } id && id != session.UserId)
-                throw new InvalidDataException("小米云盘返回的账号与当前授权不符。");
-        }
+        if (session is not null) VerifyAccount(response, uri, json, data, session.UserId);
         return data;
+    }
+
+    private static void VerifyAccount(HttpResponseMessage response, Uri uri, JsonElement json, JsonElement data,
+        string expected)
+    {
+        var user = ResponseCookies(response, uri).GetCookies(uri)["userId"]?.Value;
+        if (user is not null && user != expected ||
+            Field(json, "userId") is { } owner && owner != expected ||
+            data.ValueKind == JsonValueKind.Object && Field(data, "userId") is { } id && id != expected)
+            throw new InvalidDataException("小米云盘返回的账号与当前授权不符。");
     }
 }

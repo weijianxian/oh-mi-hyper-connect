@@ -149,6 +149,7 @@ internal sealed class CloudNoteReader
             return;
         }
 
+        if (!ReferenceEquals(_list.SelectedItem, note.Item)) _list.SelectedItem = note.Item;
         _document.Content = Article(note);
         _document.ChangeView(null, 0, null, disableAnimation: true);
         if (!_wide && note.Text == null && note.Error == null) _document.Focus(FocusState.Programmatic);
@@ -177,10 +178,14 @@ internal sealed class CloudNoteReader
         }
         if (note.Error != null)
         {
+            var verify = _model.VerifyInNote;
             article.Children.Add(new InfoBar
             {
-                IsClosable = false, IsOpen = true, Severity = InfoBarSeverity.Error, Message = note.Error,
-                ActionButton = new Button { Content = "重试" }.OnClick((_, _) => _model.Open(note.Item))
+                IsClosable = false, IsOpen = true, Message = note.Error,
+                Severity = verify ? InfoBarSeverity.Informational : InfoBarSeverity.Error,
+                ActionButton = verify
+                    ? new Button { Content = "验证设备" }.OnClick((_, _) => _model.VerifyDevice())
+                    : new Button { Content = "重试" }.OnClick((_, _) => _model.Open(note.Item))
             });
         }
         else if (text == null)

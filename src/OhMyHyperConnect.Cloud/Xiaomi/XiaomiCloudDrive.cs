@@ -5,7 +5,7 @@ using OhMyHyperConnect.Core.Cloud;
 
 namespace OhMyHyperConnect.Cloud;
 
-public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
+public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices, ICloudDeviceVerification
 {
     private readonly HttpClient _client;
     private readonly XiaomiDriveSessionStore _store;
@@ -44,7 +44,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
 
     private async Task<string?> RestoreSessionAsync(CancellationToken token)
     {
-        _session = null;
+        SetSession(null);
         var saved = await _store.ReadAsync(token).ConfigureAwait(false);
         if (saved is null)
             return null;
@@ -52,7 +52,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
         try
         {
             await VerifyAsync(saved, token).ConfigureAwait(false);
-            _session = saved;
+            SetSession(saved);
         }
         catch (CloudLoginRequiredException)
         {
@@ -81,7 +81,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
     {
         await VerifyAsync(candidate, token).ConfigureAwait(false);
         await _store.SaveAsync(candidate, token).ConfigureAwait(false);
-        _session = candidate;
+        SetSession(candidate);
     }
 
     private async Task VerifyAsync(XiaomiDriveSession candidate, CancellationToken token)
@@ -120,7 +120,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
         catch (Exception error) when (error is CloudLoginRequiredException ||
             _session == null && error is CloudEncryptionException { IsRoot: true, IsUnconfirmed: false })
         {
-            _session = null;
+            SetSession(null);
             _store.Delete();
             throw;
         }
@@ -162,7 +162,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
                 }
                 catch (CloudLoginRequiredException)
                 {
-                    _session = null;
+                    SetSession(null);
                     _store.Delete();
                     throw;
                 }
@@ -234,7 +234,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
             finally
             {
                 await _drained.Task.ConfigureAwait(false);
-                _session = null;
+                SetSession(null);
                 _lifetime.Dispose();
                 if (signOut)
                 {
@@ -246,6 +246,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices
                     _disposed = true;
                     _client.Dispose();
                     _renewal.Dispose();
+                    _verification.Dispose();
                 }
             }
         }

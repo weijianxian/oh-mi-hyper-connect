@@ -8,20 +8,27 @@ namespace OhMyHyperConnect.ViewModels;
 [WinRT.GeneratedBindableCustomProperty([
     nameof(IsBusy), nameof(IsIdle), nameof(CanGoBack), nameof(CanGoForward), nameof(ShowPages),
     nameof(PageNumber), nameof(Message), nameof(ShowMessage), nameof(IsError), nameof(ShowWebLink),
-    nameof(ProtectionSummary), nameof(ShowProtectionSummary)
+    nameof(ProtectionSummary), nameof(ShowProtectionSummary), nameof(ShowVerification)
 ], [])]
 public sealed partial class CloudLibraryViewModel(
     Func<CloudLibrary, CloudService, CloudServiceItem, CancellationToken, Task<string?>> openItem)
     : ObservableObject
 {
+    private readonly Func<CloudLibrary, CloudService, CancellationToken, Task<bool>>? _verifyDevice;
     private readonly List<string?> _pages = [null];
     private readonly List<Task> _work = [];
     private CancellationTokenSource? _request;
     private CancellationTokenSource? _noteRequest;
-    private (int Index, string? Cursor)? _failedNotePage;
     private CancellationTokenSource? _view;
     private string? _albumId;
     private int _index;
+
+    public CloudLibraryViewModel(
+        Func<CloudLibrary, CloudService, CloudServiceItem, CancellationToken, Task<string?>> openItem,
+        Func<CloudLibrary, CloudService, CancellationToken, Task<bool>> verifyDevice) : this(openItem)
+    {
+        _verifyDevice = verifyDevice;
+    }
 
     internal CloudLibrary? Library { get; private set; }
     [ObservableProperty]
@@ -30,13 +37,21 @@ public sealed partial class CloudLibraryViewModel(
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanGoBack), nameof(CanGoForward), nameof(ShowPages))]
-    [NotifyPropertyChangedFor(nameof(PageNumber), nameof(ShowWebLink))]
+    [NotifyPropertyChangedFor(nameof(PageNumber), nameof(ShowWebLink), nameof(ShowVerification))]
     [NotifyPropertyChangedFor(nameof(ProtectionSummary), nameof(ShowProtectionSummary))]
     internal partial CloudServicePage? Page { get; private set; }
 
-    internal sealed record NoteDetail(CloudServiceItem Item, string? Text = null, string? Error = null);
+    private sealed record PageFailure(int Index, string? Cursor, bool RequiresVerification);
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowVerification), nameof(ShowWebLink))]
+    private partial PageFailure? FailedPage { get; set; }
+
+    internal sealed record NoteDetail(CloudServiceItem Item, string? Text = null, string? Error = null,
+        bool RequiresVerification = false);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowVerification), nameof(ShowWebLink))]
     internal partial NoteDetail? Note { get; private set; }
 
     [ObservableProperty]
@@ -56,10 +71,22 @@ public sealed partial class CloudLibraryViewModel(
     public bool CanGoBack => IsIdle && _index > 0;
     public bool CanGoForward => IsIdle && Page?.NextPage != null;
     public bool ShowPages => _index > 0 || Page?.NextPage != null;
-    public bool ShowProtectionSummary => Page?.ProtectedCount > 0;
-    public string? ProtectionSummary => Page is { ProtectedCount: > 0 } page
-        ? $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。" : null;
-    public bool ShowWebLink => IsError || ShowProtectionSummary;
+    public bool ShowProtectionSummary => Page is { ProtectedCount: > 0 } or { RequiresVerification: true };
+    public string? ProtectionSummary
+    {
+        get
+        {
+            if (Page is not { ProtectedCount: > 0 } page)
+                return Page?.RequiresVerification == true ? "本页有内容需要验证设备。" : null;
+            var counts = $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。";
+            return page.HasIntegrityFailure ? counts + "部分内容未通过解密校验。" : counts;
+        }
+    }
+    private bool PageNeedsVerification => Page?.RequiresVerification == true || FailedPage?.RequiresVerification == true;
+    private bool CanVerify => _verifyDevice != null && Library?.SupportsVerification(Service) == true;
+    internal bool VerifyInNote => Note?.RequiresVerification == true && CanVerify;
+    public bool ShowVerification => PageNeedsVerification && CanVerify && !VerifyInNote;
+    public bool ShowWebLink => IsError || ShowProtectionSummary || PageNeedsVerification || Note?.RequiresVerification == true;
     public string PageNumber => $"第 {_index + 1} 页";
 
     internal void Select(CloudLibrary? library, CloudService service, string? albumId = null)
@@ -84,7 +111,7 @@ public sealed partial class CloudLibraryViewModel(
 
     private void ClearPages()
     {
-        _failedNotePage = null;
+        FailedPage = null;
         _index = 0;
         _pages.Clear();
         _pages.Add(null);
@@ -96,7 +123,7 @@ public sealed partial class CloudLibraryViewModel(
     internal void RetryNotes()
     {
         if (Service != CloudService.Notes) return;
-        if (_failedNotePage is { } failed) Load(failed.Index, failed.Cursor);
+        if (FailedPage is { } failed) Load(failed.Index, failed.Cursor);
         else Refresh();
     }
 
@@ -112,49 +139,69 @@ public sealed partial class CloudLibraryViewModel(
 
     internal void Cancel() => _request?.Cancel();
 
-    private void Load(int index, string? cursor)
+    internal void VerifyDevice()
     {
-        if (Library is not { } library) return;
-        var service = Service;
-        var albumId = _albumId;
+        if ((!ShowVerification && !VerifyInNote) || Library is not { } library || _verifyDevice == null) return;
+        var note = Note;
         Start(async token =>
         {
-            if (service == CloudService.Notes)
-            {
-                CloseNote();
-                _failedNotePage = null;
-            }
-            CloudServicePage page;
-            try
-            {
-                page = await Task.Run(() => library.ListAsync(service, albumId, cursor, token), token);
-            }
-            catch (Exception error) when (error is CloudItemAccessException or CloudEncryptionException)
-            {
-                // 列表权限发生变化时，撤下旧页的摘要和缩略图。过期请求不能清空新视图。
-                token.ThrowIfCancellationRequested();
-                ClearPages();
-                throw;
-            }
-            catch (Exception) when (service == CloudService.Notes && !token.IsCancellationRequested)
-            {
-                _failedNotePage = (index, cursor);
-                throw;
-            }
+            if (!await _verifyDevice(library, Service, token)) return;
             token.ThrowIfCancellationRequested();
-            if (page.NextPage != null && _pages.Take(index + 1).Contains(page.NextPage))
-                throw new InvalidDataException("云服务分页重复。");
-            if (index == _pages.Count) _pages.Add(cursor);
-            else if (index < _pages.Count - 1) _pages.RemoveRange(index + 1, _pages.Count - index - 1);
-            _index = index;
-            Page = page;
-            Message = PageMessage(page);
+            if (FailedPage is { RequiresVerification: true } failed)
+                await LoadAsync(library, failed.Index, failed.Cursor, token);
+            else if (Page?.RequiresVerification == true)
+            {
+                await LoadAsync(library, _index, _pages[_index], token);
+                token.ThrowIfCancellationRequested();
+                if (note != null && Page?.Items.FirstOrDefault(item => item.Id == note.Item.Id) is { } selected)
+                    _work.Add(ReadNoteAsync(library, selected));
+            }
+            else if (note is { RequiresVerification: true } && ReferenceEquals(note, Note))
+                _work.Add(ReadNoteAsync(library, note.Item));
         });
+    }
+
+    private void Load(int index, string? cursor)
+    {
+        if (Library is { } library) Start(token => LoadAsync(library, index, cursor, token));
+    }
+
+    private async Task LoadAsync(CloudLibrary library, int index, string? cursor, CancellationToken token)
+    {
+        var service = Service;
+        var albumId = _albumId;
+        if (service == CloudService.Notes) CloseNote();
+        FailedPage = null;
+        CloudServicePage page;
+        try
+        {
+            page = await Task.Run(() => library.ListAsync(service, albumId, cursor, token), token);
+        }
+        catch (Exception error) when (error is CloudItemAccessException or CloudEncryptionException)
+        {
+            // 列表权限发生变化时，撤下旧页的摘要和缩略图。过期请求不能清空新视图。
+            token.ThrowIfCancellationRequested();
+            ClearPages();
+            throw;
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            FailedPage = new PageFailure(index, cursor, error is CloudVerificationRequiredException);
+            throw;
+        }
+        token.ThrowIfCancellationRequested();
+        if (page.NextPage != null && _pages.Take(index + 1).Contains(page.NextPage))
+            throw new InvalidDataException("云服务分页重复。");
+        if (index == _pages.Count) _pages.Add(cursor);
+        else if (index < _pages.Count - 1) _pages.RemoveRange(index + 1, _pages.Count - index - 1);
+        _index = index;
+        Page = page;
+        Message = PageMessage(page);
     }
 
     private string? PageMessage(CloudServicePage page)
     {
-        if (page.ProtectedCount > 0 || page.Items.Count != 0) return null;
+        if (page.RequiresVerification || page.ProtectedCount > 0 || page.Items.Count != 0) return null;
         if (page.NextPage != null || _index > 0) return "本页没有可显示的内容。";
         return Service switch
         {
@@ -176,7 +223,7 @@ public sealed partial class CloudLibraryViewModel(
             if (IsBusy || ViewToken.IsCancellationRequested) return;
             if (IsError)
             {
-                _failedNotePage = null;
+                FailedPage = null;
                 IsError = false;
                 Message = PageMessage(page);
             }
@@ -243,7 +290,8 @@ public sealed partial class CloudLibraryViewModel(
                 Message = FailureMessage(error);
                 RemoveRestrictedItem(page, item, error);
             }
-            else Note = new NoteDetail(item, Error: FailureMessage(error));
+            else Note = new NoteDetail(item, Error: FailureMessage(error),
+                RequiresVerification: error is CloudVerificationRequiredException);
         }
         finally
         {
@@ -291,6 +339,8 @@ public sealed partial class CloudLibraryViewModel(
 
     internal static string FailureMessage(Exception error, CloudService? service = null) => error switch
     {
+        CloudVerificationRequiredException => "查看此内容需要验证设备。",
+        CloudVerificationException or CloudContentIntegrityException => error.Message,
         CloudItemAccessException => "当前账号无权查看此内容，请在小米云服务网页版查看。",
         CloudEncryptionException { IsRoot: true, IsUnconfirmed: true } => "暂时无法确认云盘访问权限，请稍后重试。",
         CloudEncryptionException { IsRoot: true } => "云盘根目录受保护，无法核对访问权限，请在小米云服务网页版查看。",

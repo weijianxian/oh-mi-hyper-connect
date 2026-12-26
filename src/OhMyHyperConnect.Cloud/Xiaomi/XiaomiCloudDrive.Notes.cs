@@ -26,6 +26,8 @@ public sealed partial class XiaomiCloudDrive
 
             var items = new List<CloudServiceItem>();
             var protectedCount = 0;
+            var requiresVerification = false;
+            var hasIntegrityFailure = false;
             foreach (var entry in entries.EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
@@ -36,9 +38,26 @@ public sealed partial class XiaomiCloudDrive
                     protectedCount++;
                     continue;
                 }
-                items.Add(ParseNoteItem(entry, extra));
+                try
+                {
+                    items.Add(ParseNoteItem(entry, extra));
+                }
+                catch (CloudVerificationRequiredException)
+                {
+                    protectedCount++;
+                    requiresVerification = true;
+                }
+                catch (CloudContentIntegrityException)
+                {
+                    protectedCount++;
+                    hasIntegrityFailure = true;
+                }
             }
-            return new CloudServicePage(items, next, protectedCount);
+            return new CloudServicePage(items, next, protectedCount)
+            {
+                RequiresVerification = requiresVerification,
+                HasIntegrityFailure = hasIntegrityFailure
+            };
         }, cancellationToken);
 
     public Task<string> ReadNoteAsync(CloudServiceItem item, CancellationToken cancellationToken)
@@ -53,7 +72,9 @@ public sealed partial class XiaomiCloudDrive
             CheckNoteAccess(entry, out _);
             if (Required(entry, "id") != item.Id || IsNoteFolder(entry))
                 throw new InvalidDataException("云端笔记已变更，请刷新后重试。");
-            return NoteText(entry, Property(entry, "content", JsonValueKind.String).GetString()!);
+            if (item.IsProtected && !HasRecordEnvelope(entry))
+                throw new CloudEncryptionException(isUnconfirmed: true);
+            return NoteText(entry, ReadNoteContent(entry, preview: false));
         }, cancellationToken);
     }
 
@@ -77,7 +98,10 @@ public sealed partial class XiaomiCloudDrive
     private bool CheckNoteAccess(JsonElement entry, out JsonElement extra, bool skipRestricted = false)
     {
         extra = default;
-        if (!CheckServiceAccess(entry, skipRestricted)) return false;
+        if (!CheckServiceAccess(entry, skipRestricted, allowRecordEnvelope: true)) return false;
+        // 小米笔记的私密文件夹固定为 2，接口可能返回数字或字符串。
+        if (Field(entry, "folderId")?.Trim().TrimStart('0') == "2")
+            return skipRestricted ? false : throw new CloudItemAccessException();
         if (entry.TryGetProperty("setting", out var setting) && setting.ValueKind != JsonValueKind.Null &&
             !CheckServiceAccess(setting, skipRestricted)) return false;
         if (!entry.TryGetProperty("extraInfo", out extra) || extra.ValueKind == JsonValueKind.Null)
@@ -102,14 +126,26 @@ public sealed partial class XiaomiCloudDrive
         return CheckServiceAccess(extra, skipRestricted);
     }
 
-    private static CloudServiceItem ParseNoteItem(JsonElement entry, JsonElement extra)
+    private string ReadNoteContent(JsonElement entry, bool preview)
+    {
+        using var record = HasRecordEnvelope(entry) ? OpenRecord(CloudService.Notes, entry) : null;
+        if (preview)
+        {
+            var snippet = Field(entry, "snippet") ?? "";
+            // 受保护的摘要可以为空，不能回退到未经验证的原始正文。
+            if (record != null) return snippet.Length == 0 ? "" : record.DecryptText(snippet);
+            return string.IsNullOrWhiteSpace(snippet) ? Field(entry, "content") ?? "" : snippet;
+        }
+        var content = Property(entry, "content", JsonValueKind.String).GetString()!;
+        return record is null || content.Length == 0 ? content : record.DecryptText(content);
+    }
+
+    private CloudServiceItem ParseNoteItem(JsonElement entry, JsonElement extra)
     {
         var id = CheckedId(Required(entry, "id"));
         var title = extra.ValueKind == JsonValueKind.Object ? Field(extra, "title") : null;
         if (string.IsNullOrWhiteSpace(title)) title = Field(entry, "subject");
-        var snippet = Field(entry, "snippet");
-        if (string.IsNullOrWhiteSpace(snippet)) snippet = Field(entry, "content");
-        var text = NoteText(entry, snippet ?? "").Trim();
+        var text = NoteText(entry, ReadNoteContent(entry, preview: true)).Trim();
         var name = NoteText(entry, title ?? "").Trim();
         if (name.Length == 0)
         {
@@ -119,7 +155,8 @@ public sealed partial class XiaomiCloudDrive
         }
         var summary = text.Length == 0 || text == name ? null : NotePreview(text, 120);
         return new CloudServiceItem(id, name.Length == 0 ? "无标题笔记" : NotePreview(name, 80),
-            ServiceTime(entry, "modifyDate", "createDate"), Description: summary);
+            ServiceTime(entry, "modifyDate", "createDate"), Description: summary)
+            { IsProtected = HasRecordEnvelope(entry) };
     }
 
     private static string NotePreview(string text, int limit)

@@ -17,7 +17,7 @@ public sealed partial class MainWindow
         var dispatcher = DispatcherQueue;
         return new CloudPage(new CloudViewModel(bridge, _lifetime.Token, action => dispatcher.TryEnqueue(() => action()),
             ShowCloudSignInAsync, ChooseCloudFolderAsync, ConfirmCloudSignOutAsync),
-            new CloudLibraryViewModel(OpenCloudItemAsync));
+            new CloudLibraryViewModel(OpenCloudItemAsync, VerifyCloudDeviceAsync));
     }
 
     private Task RestoreCloudAsync() => _cloudPage.Model.RestoreAsync();
@@ -27,16 +27,47 @@ public sealed partial class MainWindow
     private async Task<string?> OpenCloudItemAsync(CloudLibrary library, CloudService service,
         CloudServiceItem item, CancellationToken token)
     {
-        await using var dialog = new CloudItemDialog(library, service, item, token);
-        var result = await ShowDialogAsync(dialog, token);
-        if (dialog.AccessFailure is { } denied) throw denied;
-        if (result != ContentDialogResult.Primary) return null;
+        CloudItemDialog.PreviewAction? resume = null;
+        do
+        {
+            await using var dialog = new CloudItemDialog(library, service, item, token) { Resume = resume };
+            var result = await ShowDialogAsync(dialog, token);
+            if (dialog.AccessFailure is { } denied) throw denied;
+            if (result == ContentDialogResult.Primary)
+                return await SaveCloudItemAsync(library, service, item, dialog, token);
+            if (result != ContentDialogResult.Secondary) return null;
+            resume = dialog.VerificationTarget;
+            // 先关闭并释放预览，再显示验证窗口。只有用户点击「验证设备」才会进入这里。
+        } while (resume.HasValue && await VerifyCloudDeviceAsync(library, service, token));
+        return null;
+    }
+
+    private async Task<string?> SaveCloudItemAsync(CloudLibrary library, CloudService service,
+        CloudServiceItem item, CloudItemDialog dialog, CancellationToken token)
+    {
         var folder = await PickCloudFolderAsync("选择原件的保存位置", "保存到此文件夹", token);
         if (folder == null) return null;
         var downloaded = await dialog.OpenDownloadedMediaAsync();
-        return await Task.Run(() => CloudMediaFiles.SaveAsync(folder, item,
+        Task<string> SaveAsync() => Task.Run(() => CloudMediaFiles.SaveAsync(folder, item,
             (output, ct) => downloaded == null ? library.DownloadAsync(item, output, ct) :
                 downloaded.CopyToAsync(output, ct), token), token);
+
+        try { return await SaveAsync(); }
+        catch (CloudVerificationRequiredException) when (library.SupportsVerification(service))
+        {
+            // 首次保存的临时文件已清理。验证成功后沿用选定目录，用全新的流再保存一次。
+            if (!await VerifyCloudDeviceAsync(library, service, token)) return null;
+            return await SaveAsync();
+        }
+    }
+
+    private async Task<bool> VerifyCloudDeviceAsync(CloudLibrary library, CloudService service, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!library.SupportsVerification(service)) return false;
+        await using var dialog = new CloudVerificationDialog(library, service, token);
+        await ShowDialogAsync(dialog, token);
+        return dialog.Verified;
     }
 
     private async Task ShowCloudSignInAsync(CancellationToken token)

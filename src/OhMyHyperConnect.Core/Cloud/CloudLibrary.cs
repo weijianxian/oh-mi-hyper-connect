@@ -29,6 +29,28 @@ public sealed class CloudLibrary
 
     public CancellationToken Lifetime { get; }
 
+    public bool SupportsVerification(CloudService service) =>
+        !Lifetime.IsCancellationRequested && _services is ICloudDeviceVerification provider &&
+        provider.SupportsVerification(service);
+
+    public Task RequestVerificationCodeAsync(CloudService service, CancellationToken cancellationToken) =>
+        RunAsync(async token =>
+        {
+            await Verification(service).RequestVerificationCodeAsync(service, token).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
+
+    public Task VerifyDeviceAsync(CloudService service, ReadOnlyMemory<char> code, CancellationToken cancellationToken) =>
+        RunAsync(async token =>
+        {
+            await Verification(service).VerifyDeviceAsync(service, code, token).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
+
+    private ICloudDeviceVerification Verification(CloudService service) =>
+        _services is ICloudDeviceVerification provider && provider.SupportsVerification(service)
+            ? provider : throw new CloudEncryptionException();
+
     public Task<CloudServicePage> ListAsync(CloudService service, string? albumId, string? page,
         CancellationToken cancellationToken) => RunAsync(async token =>
     {

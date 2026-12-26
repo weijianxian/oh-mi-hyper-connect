@@ -6,7 +6,11 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../OhMyHyperConnect.Core/OhMyHyperConnect.Core.csproj" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" GeneratePathProperty="true" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+    <None Include="$(PkgBouncyCastle_Cryptography)/LICENSE.md" Link="Protocol/LICENSE.BouncyCastle.md"
+          CopyToOutputDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="OhMyHyperConnect.Tests" />
   </ItemGroup>
 </Project>

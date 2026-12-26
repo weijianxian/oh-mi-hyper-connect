@@ -59,10 +59,15 @@ internal sealed class CloudLibraryView
             .Bind(InfoBar.MessageProperty, model, nameof(model.Message))
             .Bind(InfoBar.IsOpenProperty, model, nameof(model.IsError))
             .VisibleWhen(model, nameof(model.IsError));
-        var web = CloudPage.CreateWebLink(model.Service).VisibleWhen(model, nameof(model.ShowWebLink));
+        var verify = new Button { Content = "验证设备" }
+            .OnClick((_, _) => model.VerifyDevice())
+            .Bind(Control.IsEnabledProperty, model, nameof(model.IsIdle))
+            .VisibleWhen(model, nameof(model.ShowVerification));
+        var web = CloudPage.CreateWebLink(model.Service);
+        var access = Inline(8, verify, web).VisibleWhen(model, nameof(model.ShowWebLink));
         var summary = Detail().Live().Bind(TextBlock.TextProperty, model, nameof(model.ProtectionSummary))
             .VisibleWhen(model, nameof(model.ShowProtectionSummary));
-        var status = Stack(4, message, error, summary, web);
+        var status = Stack(4, message, error, summary, access);
         _results.Bind(UIElement.IsHitTestVisibleProperty, model, nameof(model.IsIdle));
         View = Rows([Auto, Auto, Star], tools, status, _results);
         View.RowSpacing = 8;
