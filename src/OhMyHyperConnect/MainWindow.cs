@@ -8,6 +8,7 @@ using OhMyHyperConnect.Core.Cloud;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Dialogs;
+using OhMyHyperConnect.Diagnostics;
 using OhMyHyperConnect.Shell;
 using OhMyHyperConnect.ViewModels;
 using OhMyHyperConnect.Views;
@@ -27,6 +28,7 @@ public sealed partial class MainWindow : Window
     private readonly UpdateSetting _updates;
     private readonly DeviceNameSetting _deviceName;
     private readonly WindowPlacement _placement;
+    private readonly ExplorerHotkeySetting _explorerHotkey;
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, IReceiveSettingsStore receiveSettings,
@@ -50,6 +52,10 @@ public sealed partial class MainWindow : Window
         _deviceName = new DeviceNameSetting(deviceNameStore, ShowDialogAsync, _lifetime.Token);
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click, _updates,
             _deviceName);
+        InitializeExplorerMenu();
+        _explorerHotkey = new ExplorerHotkeySetting(WinRT.Interop.WindowNative.GetWindowHandle(this),
+            dispatcher, _lifetime.Token, ShowExplorerSelectionAsync);
+        _settings.SystemSettings.Children.Add(_explorerHotkey.View);
         _diagnostics = new DiagnosticsSetting(ViewModel, AppWindow.Id, _lifetime.Token, _cloudPage.Model, _dialogGate);
         _settings.SystemSettings.Children.Add(_diagnostics.View);
         _navigation = CreateNavigation();
@@ -60,6 +66,7 @@ public sealed partial class MainWindow : Window
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         _navigation.SelectedItem = _transferItem;
         AppWindow.Closing += AppWindow_Closing;
+        InitializeDropPanel();
         InitializeTray();
         InitializeTaskbarProgress();
     }
@@ -74,6 +81,8 @@ public sealed partial class MainWindow : Window
 
     internal async Task StartAsync(DesktopLaunch launch)
     {
+        DiagnosticLog.Info("MainWindow",
+            $"窗口启动：startup={launch.Startup}，待发送路径={_pendingPaths.Count}，浏览器接力={_explorerLaunchTimer != null}。");
         await _placement.LoadAsync(_lifetime.Token);
         if (_closing) return;
         if (!launch.Startup || _tray == null) ShowLaunch(launch);
@@ -88,7 +97,7 @@ public sealed partial class MainWindow : Window
             var cloudRestore = RestoreCloudAsync();
             _accountWork = ViewModel.RestoreAsync(_lifetime.Token);
             await _accountWork;
-            if (!_closing && !navigated && _pendingPaths.Count == 0 &&
+            if (!_closing && !navigated && _pendingPaths.Count == 0 && _explorerLaunchTimer == null &&
                 _transfer.View.Visibility == Visibility.Visible && ViewModel.HasDeviceTitle)
                 _navigation.SelectedItem = _devicesItem;
             await Task.WhenAll(cloudRestore, shortcuts);
@@ -193,6 +202,8 @@ public sealed partial class MainWindow : Window
         try
         {
             token.ThrowIfCancellationRequested();
+            // 独立的发送窗口占用互斥期间，主窗口可能已经收进托盘。
+            if (!AppWindow.IsVisible) BringToFront();
             dialog.XamlRoot = _root.XamlRoot;
             var dispatcher = DispatcherQueue;
             using var cancellation = token.Register(() => dispatcher.TryEnqueue(() => dialog.Hide()));
@@ -339,11 +350,12 @@ public sealed partial class MainWindow : Window
 
     private async void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
+        DiagnosticLog.Info("MainWindow", "收到窗口关闭请求。");
         args.Cancel = true;
         if (_closing) return;
         if (_tray != null)
         {
-            if (_dialogGate.CurrentCount != 0) _placement.Hide();
+            if (_dialogGate.CurrentCount != 0 || _recipientWindow != null) _placement.Hide();
             return;
         }
         await ExitAsync();
@@ -352,32 +364,36 @@ public sealed partial class MainWindow : Window
     private async Task ExitAsync()
     {
         if (_closing) return;
+        DiagnosticLog.Info("MainWindow", "开始退出应用。");
         _closing = true;
+        _explorerHotkey.Dispose();
         CloseTaskbarProgress();
         _tray?.Dispose();
         _tray = null;
         _navigation.IsEnabled = false;
         var cancellation = Task.WhenAll(_lifetime.CancelAsync(), _placement.CloseAsync(),
-            CloseTransferNotificationsAsync());
+            CloseTransferNotificationsAsync(), CloseDropPanelAsync());
         await Task.Yield();
         try
         {
             await cancellation;
             await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync(), _saveTray, _saveShortcut,
                 _notificationPrivacy?.PendingSave ?? Task.CompletedTask, _diagnostics.PendingSave, _updates.PendingCheck,
-                _deviceName.Pending);
+                _deviceName.Pending, _explorerHotkey.Pending, CloseExplorerMenuAsync());
             await _dialogGate.WaitAsync();
             _dialogGate.Release();
         }
         catch (Exception)
         {
             System.Diagnostics.Trace.TraceError("关闭窗口时无法正常结束会话。");
+            DiagnosticLog.Warning("MainWindow", "关闭窗口时无法正常结束会话。");
         }
         finally
         {
             AppWindow.Closing -= AppWindow_Closing;
             _lifetime.Dispose();
             Close();
+            DiagnosticLog.Info("MainWindow", "应用退出流程完成。");
         }
     }
 

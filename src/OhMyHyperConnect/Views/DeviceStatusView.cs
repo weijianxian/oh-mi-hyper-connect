@@ -40,7 +40,7 @@ internal sealed class DeviceStatusView
             Clear();
             if (owner.CurrentDevice is not { } current || !current.IsCurrentDevice(owner)) return;
             device = current;
-            view = new DeviceStatusView(current, button.XamlRoot);
+            view = new DeviceStatusView(owner, current, button.XamlRoot);
             flyout.Content = view._content;
             device.DeviceStatusDismissed += Dismiss;
             owner.PropertyChanged += CheckDevice;
@@ -88,7 +88,7 @@ internal sealed class DeviceStatusView
         }
     }
 
-    private DeviceStatusView(DeviceViewModel device, XamlRoot root)
+    private DeviceStatusView(MainViewModel owner, DeviceViewModel device, XamlRoot root)
     {
         var name = Heading("").Bind(TextBlock.TextProperty, device, nameof(device.DeviceName))
             .Bind(AutomationProperties.NameProperty, device, nameof(device.DeviceName))
@@ -99,7 +99,13 @@ internal sealed class DeviceStatusView
         _rows = Stack(10, Row("设备类型", _type), Row("设备型号", _model), Row("屏幕状态", _screen),
             Row("连接方式", _method), Row("局域网 IP", _address));
         _rows.Visibility = Visibility.Collapsed;
-        _content = Page(Stack(12, name, new Grid { Children = { _message, _rows } })).Named("设备信息");
+        var stableId = device.Device.StableId;
+        var preferred = new CheckBox
+        {
+            Content = "常用发送设备", IsChecked = owner.IsPreferredRecipient(stableId)
+        }.Tip("从资源管理器、托盘或浮窗发送时，预先勾选这台设备。");
+        preferred.Click += (_, _) => owner.SetPreferredRecipient(device, stableId, preferred.IsChecked == true);
+        _content = Page(Stack(12, name, preferred, new Grid { Children = { _message, _rows } })).Named("设备信息");
         _content.Padding = new Thickness(0, 0, 8, 0);
         _content.IsTabStop = true;
         Resize(root);

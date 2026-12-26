@@ -22,6 +22,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
     [STAThread]
     public static void Main()
     {
+        if (ExplorerMenu.TryHandleMaintenance(Environment.GetCommandLineArgs()[1..])) return;
         // 未打包应用的旧通知可能在进程退出后触发 COM 冷启动。只读通知无需启动或转发。
         if (Environment.GetCommandLineArgs().Skip(1).Any(argument =>
             argument.StartsWith("----AppNotificationActivated:", StringComparison.OrdinalIgnoreCase))) return;

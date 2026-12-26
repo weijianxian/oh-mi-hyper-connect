@@ -48,25 +48,30 @@ internal static class DevicePicker
         };
     }
 
+    // 切换设备和选择接收方使用同一份同名编号。即使只列出部分设备也沿用完整目录中的顺序。
+    internal static Dictionary<string, string> DuplicateNames(MainViewModel model) =>
+        model.DeviceChoices.GroupBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .SelectMany(group => group.Select((item, index) => (item.StableId, Label: $"{index + 1} · {item.Name}")))
+            .ToDictionary(item => item.StableId, item => item.Label, StringComparer.Ordinal);
+
     private static void Populate(MenuFlyout menu, MainViewModel model, XamlRoot root, Action selectionChanged)
     {
         menu.Items.Clear();
         var online = model.DeviceCards.Select(card => card.Device.StableId).ToHashSet(StringComparer.Ordinal);
         var maxWidth = Math.Clamp(root.Size.Width - 48, 180, 440);
-        // 同名设备沿用目录中的稳定顺序，只在菜单中区分，不展示设备标识。
-        var numbers = model.DeviceChoices.GroupBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
-            .Where(group => group.Count() > 1)
-            .SelectMany(group => group.Select((item, index) => (item.StableId, Number: index + 1)))
-            .ToDictionary(item => item.StableId, item => item.Number, StringComparer.Ordinal);
+        var names = DuplicateNames(model);
         foreach (var device in model.DeviceChoices)
         {
-            var name = numbers.TryGetValue(device.StableId, out int number) ? $"{number} · {device.Name}" : device.Name;
+            var name = names.GetValueOrDefault(device.StableId, device.Name);
             var connected = online.Contains(device.StableId);
             var status = connected ? "已连接" : model.IsDiscovering ? "查找中" : "离线";
             var description = $"{name}，{status}";
+            if (device.PreferredRecipient) description += "，常用发送设备";
             var option = new RadioMenuFlyoutItem
             {
                 Text = connected ? name : $"{status} · {name}",
+                Icon = device.PreferredRecipient ? Glyph("\uE735", 14) : null,
                 MaxWidth = maxWidth,
                 IsChecked = device.StableId == model.CurrentDeviceId
             }.Named(description).Tip(description);
@@ -143,7 +148,7 @@ internal static class DevicePicker
                 model.ForgetOfflineDevice(device);
             });
             var panel = Stack(12, Heading($"忘记“{device.Name}”？"),
-                Detail("将清除这台设备在本机的同步与查找偏好。再次连接后需要重新开启。已接收的文件和传输记录会保留。"),
+                Detail("将清除这台设备的常用发送、同步、查找和投屏设置。已接收的文件和传输记录会保留。"),
                 Inline(8, cancel, forget));
             panel.MaxWidth = 288;
             flyout.Content = panel;

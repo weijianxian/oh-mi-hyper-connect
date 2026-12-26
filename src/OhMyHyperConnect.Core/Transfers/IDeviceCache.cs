@@ -8,6 +8,7 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
     // 旧缓存和新设备均只放行文本，图片及富文本须由用户另行选择。
     public ClipboardOptions ClipboardFormats { get; init; }
     public bool LocalRingEnabled { get; init; }
+    public bool PreferredRecipient { get; init; }
 
     // 旧缓存没有通知字段。新快照与排队等待写盘的快照都独占应用列表。
     public IReadOnlyList<string>? NotificationPackages
@@ -23,6 +24,7 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
         other is not null && StableId == other.StableId && Name == other.Name &&
         ClipboardEnabled == other.ClipboardEnabled && ClipboardFormats == other.ClipboardFormats &&
         LocalRingEnabled == other.LocalRingEnabled &&
+        PreferredRecipient == other.PreferredRecipient &&
         NotificationsEnabled == other.NotificationsEnabled &&
         (ReferenceEquals(NotificationPackages, other.NotificationPackages) ||
             NotificationPackages is not null && other.NotificationPackages is not null &&
@@ -36,6 +38,7 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
         hash.Add(ClipboardEnabled);
         hash.Add(ClipboardFormats);
         hash.Add(LocalRingEnabled);
+        hash.Add(PreferredRecipient);
         hash.Add(NotificationsEnabled);
         if (NotificationPackages is not null)
             foreach (var package in NotificationPackages) hash.Add(package);

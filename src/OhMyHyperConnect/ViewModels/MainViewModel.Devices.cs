@@ -70,6 +70,19 @@ public sealed partial class MainViewModel
         _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
     }
 
+    internal bool IsPreferredRecipient(string stableId) =>
+        DeviceChoices.Any(device => device.StableId == stableId && device.PreferredRecipient);
+
+    internal void SetPreferredRecipient(DeviceViewModel device, string stableId, bool enabled)
+    {
+        if (_session == null || !device.IsCurrentDevice(this) || device.Device.StableId != stableId ||
+            CurrentDeviceId != stableId || !DeviceCards.Contains(device)) return;
+        var previous = _catalog.Snapshot;
+        _catalog.SetPreferredRecipient(stableId, enabled);
+        if (previous != _catalog.Snapshot)
+            _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
+    }
+
     internal void SetDevicesPageActive(bool active)
     {
         if (_devicesPageActive == active) return;

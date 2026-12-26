@@ -75,7 +75,7 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
 
     internal async Task<TransferSnapshot?> SelectFilesAsync(Func<CancellationToken, Task<string[]>> readPaths,
         bool sendImmediately, Func<FileSelection, CancellationToken, Task<bool>>? preview,
-        CancellationToken token, Action? submitted = null)
+        CancellationToken token, Action? submitted = null, Action<FileSelection>? queued = null)
     {
         DiagnosticLog.Info("Transfer",
             $"准备选择文件：立即发送={sendImmediately}，已有待发={Files.Count}。");
@@ -87,9 +87,10 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
             ct.ThrowIfCancellationRequested();
             if (paths.Length == 0) return;
             if (paths.Length > FileSelection.MaxEntries) throw FileSelection.TooManyEntries();
-            FileItem[] queued = sendImmediately ? [] : [.. Files];
+            FileItem[] existing = sendImmediately ? [] : [.. Files];
             var batch = await Task.Run(() =>
-                FileSelection.Read(paths, queued, sendImmediately ? null : RemoveFile, ct), ct);
+                FileSelection.Read(paths, existing, sendImmediately ? null : RemoveFile, ct,
+                    includeQueuedResults: queued != null && !sendImmediately), ct);
             ct.ThrowIfCancellationRequested();
             if (sendImmediately && batch.NeedsPreview)
             {
@@ -108,9 +109,13 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
             var result = await SendBatchCoreAsync(selection.Files, [this], fromQueue: false, token, submitted);
             return result.Single;
         }
+        if (selection.Files.Count != 0)
+        {
+            foreach (var file in selection.Files) Files.Add(file);
+            FilesChanged(selection.Skipped);
             DiagnosticLog.Info("Transfer", $"已加入待发列表：共 {Files.Count} 个文件。");
-        foreach (var file in selection.Files) Files.Add(file);
-        FilesChanged(selection.Skipped);
+        }
+        queued?.Invoke(selection);
         return null;
     }
 

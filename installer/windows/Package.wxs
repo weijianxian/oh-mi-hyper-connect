@@ -33,6 +33,38 @@
       <Directory Id="INSTALLFOLDER" Name="Oh My Hyper Connect" />
     </StandardDirectory>
 
+    <!-- RemoveExistingProducts 前从 MSI 登记的主程序组件取得旧路径。仅在提交时迁移当前用户的入口。 -->
+    <Binary Id="ShellMaintenance" SourceFile="ShellMaintenance.js" />
+    <Property Id="PreviousApplication" Hidden="yes" />
+    <CustomAction Id="FindPreviousApplication" BinaryRef="ShellMaintenance" JScriptCall="FindPreviousApplication"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="MigrateShellEntries" FileRef="ApplicationExe"
+                  ExeCommand='--migrate-shell-entries [ProductCode] [ApplicationComponent] "[PreviousApplication]"'
+                  Execute="commit" Impersonate="yes" HideTarget="yes" Return="ignore" />
+
+    <!-- 回滚动作先入栈，逆序执行时 RemoveFiles 已恢复程序。提交清理只需本次操作的标识。 -->
+    <CustomAction Id="PrepareMenuUndo" BinaryRef="ShellMaintenance" JScriptCall="PrepareMenuUndo"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="RestoreExplorerMenu" FileRef="ApplicationExe"
+                  ExeCommand="--restore-explorer-menu [ForgetMenuUndo]"
+                  Execute="rollback" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="UnregisterExplorerMenu" FileRef="ApplicationExe"
+                  ExeCommand="--unregister-explorer-menu [ForgetMenuUndo]"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="ForgetMenuUndo" BinaryRef="ShellMaintenance" JScriptCall="ForgetMenuUndo"
+                  Execute="commit" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="FindPreviousApplication" Before="InstallInitialize"
+              Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <Custom Action="MigrateShellEntries" After="InstallFiles"
+              Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND ApplicationComponent AND PreviousApplication" />
+      <Custom Action="PrepareMenuUndo" Before="InstallInitialize"
+              Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="RestoreExplorerMenu" Before="UnregisterExplorerMenu" Condition="ForgetMenuUndo" />
+      <Custom Action="UnregisterExplorerMenu" Before="RemoveFiles" Condition="ForgetMenuUndo" />
+      <Custom Action="ForgetMenuUndo" After="RemoveFiles" Condition="ForgetMenuUndo" />
+    </InstallExecuteSequence>
+
     <Feature Id="Main" Title="Oh My Hyper Connect" Level="1">
       <!-- 主程序单独作为公告快捷方式的 KeyPath，避免递归收集时重复打包。 -->
       <Component Id="Application" Directory="INSTALLFOLDER">

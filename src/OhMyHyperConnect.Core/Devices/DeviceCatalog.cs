@@ -50,6 +50,9 @@ public sealed class DeviceCatalog
 
     public void SetLocalRingEnabled(string stableId, bool enabled) =>
         UpdatePreference(stableId, device => device with { LocalRingEnabled = enabled });
+    public void SetPreferredRecipient(string stableId, bool enabled) =>
+        UpdatePreference(stableId, device => device with { PreferredRecipient = enabled });
+
 
     public void SetClipboardFormats(string stableId, ClipboardOptions formats) =>
         UpdatePreference(stableId, device => device with { ClipboardFormats = formats });
@@ -87,12 +90,13 @@ public sealed class DeviceCatalog
         var preferred = selectedId ?? Snapshot.SelectedId;
         Selected = recent.FirstOrDefault(device => device.StableId == preferred) ?? recent.FirstOrDefault();
 
-        // 选中项始终排第一。超限时从末尾优先淘汰未开启同步的设备，保留其余设备的顺序。
+        // 选中项始终排第一。超限时从末尾优先淘汰没有常用、同步或查找偏好的设备。
         var saved = recent.OrderByDescending(device => device == Selected).ToArray();
         if (saved.Length > DeviceCacheSnapshot.MaxDevices)
         {
             var evicted = saved.Skip(1).Reverse()
-                .OrderBy(device => device.ClipboardEnabled || device.NotificationsEnabled || device.LocalRingEnabled)
+                .OrderBy(device => device.PreferredRecipient || device.ClipboardEnabled ||
+                    device.NotificationsEnabled || device.LocalRingEnabled)
                 .Take(saved.Length - DeviceCacheSnapshot.MaxDevices).ToHashSet();
             saved = saved.Where(device => !evicted.Contains(device)).ToArray();
         }

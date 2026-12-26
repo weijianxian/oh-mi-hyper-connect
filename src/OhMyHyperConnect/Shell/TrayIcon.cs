@@ -4,8 +4,11 @@ namespace OhMyHyperConnect.Shell;
 
 internal enum TrayCommand : uint
 {
-    Open = 1, Devices, Transfer, ReceiveFolder, Cloud, Settings, Exit, Unavailable, StopLocalRing
+    Open = 1, Devices, Transfer, ReceiveFolder, Cloud, Settings, Exit, Unavailable, StopLocalRing, SendFiles,
+    OpenDropPanel, CloseDropPanel
 }
+
+internal readonly record struct TrayMenuState(bool IsRinging, bool? DropPanelOpen);
 
 /// <summary>复用主窗口的消息循环。仅在用户开启后台运行时占用通知区域。</summary>
 internal sealed class TrayIcon : IDisposable
@@ -21,14 +24,14 @@ internal sealed class TrayIcon : IDisposable
     private readonly SubclassProc _windowProc;
     private readonly uint _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
     private readonly Action<TrayCommand> _dispatch;
-    private readonly Func<bool> _isRinging;
+    private readonly Func<TrayMenuState> _readState;
     private IconData _data;
     private bool _hooked;
 
-    private TrayIcon(nint window, Action<TrayCommand> dispatch, Func<bool> isRinging)
+    private TrayIcon(nint window, Action<TrayCommand> dispatch, Func<TrayMenuState> readState)
     {
         _dispatch = dispatch;
-        _isRinging = isRinging;
+        _readState = readState;
         _windowProc = WindowProc;
         _data = new IconData
         {
@@ -39,9 +42,9 @@ internal sealed class TrayIcon : IDisposable
         };
     }
 
-    internal static TrayIcon? Create(nint window, Action<TrayCommand> dispatch, Func<bool> isRinging)
+    internal static TrayIcon? Create(nint window, Action<TrayCommand> dispatch, Func<TrayMenuState> readState)
     {
-        var icon = new TrayIcon(window, dispatch, isRinging);
+        var icon = new TrayIcon(window, dispatch, readState);
         if (icon.Attach()) return icon;
         icon.Dispose();
         return null;
@@ -89,10 +92,15 @@ internal sealed class TrayIcon : IDisposable
         if (menu == 0) return;
         try
         {
+            var state = _readState();
             AppendMenu(menu, 0, (nuint)TrayCommand.Open, "打开主窗口");
-            if (_isRinging()) AppendMenu(menu, 0, (nuint)TrayCommand.StopLocalRing, Views.LocalRingView.StopLabel);
+            if (state.IsRinging) AppendMenu(menu, 0, (nuint)TrayCommand.StopLocalRing, Views.LocalRingView.StopLabel);
             AppendMenu(menu, 0, (nuint)TrayCommand.Devices, "我的设备");
             AppendMenu(menu, 0, (nuint)TrayCommand.Transfer, "文件互传");
+            AppendMenu(menu, 0, (nuint)TrayCommand.SendFiles, "发送文件…");
+            if (state.DropPanelOpen is bool open)
+                AppendMenu(menu, 0, (nuint)(open ? TrayCommand.CloseDropPanel : TrayCommand.OpenDropPanel),
+                    open ? "停用拖动文件时的浮窗" : "拖动文件时显示发送浮窗");
             AppendMenu(menu, 0, (nuint)TrayCommand.ReceiveFolder, "打开接收文件夹");
             AppendMenu(menu, 0, (nuint)TrayCommand.Cloud, "小米云盘");
             AppendMenu(menu, 0, (nuint)TrayCommand.Settings, "设置");

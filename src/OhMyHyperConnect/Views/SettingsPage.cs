@@ -15,6 +15,7 @@ internal sealed class SettingsPage
     internal ToggleSwitch CloseToTray { get; } = new() { MinWidth = 0, OnContent = "", OffContent = "" };
     internal ToggleSwitch StartAtLogin { get; } = ShortcutToggle();
     internal ToggleSwitch SendTo { get; } = ShortcutToggle();
+    internal ToggleSwitch DropPanel { get; } = ShortcutToggle();
     internal StackPanel SystemSettings { get; }
 
     internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder,
@@ -65,6 +66,7 @@ internal sealed class SettingsPage
 
         SystemSettings = Stack(4,
             ToggleSetting("\uE950", "关闭主窗口后在托盘运行", CloseToTray),
+            ToggleSetting("\uE898", "拖动文件时显示发送浮窗", DropPanel),
             ToggleSetting("\uE768", "登录 Windows 时启动", StartAtLogin),
             ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo));
         View = Page(Stack(24,

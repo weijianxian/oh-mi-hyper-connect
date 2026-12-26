@@ -17,8 +17,7 @@ public sealed partial class MainWindow
     internal void ShowLaunch(DesktopLaunch launch)
     {
         if (_closing) return;
-        BringToFront();
-        if (launch.Paths.Length != 0) QueueExplorerFiles(launch.Paths);
+        HandleExplorerLaunch(launch);
     }
 
     private async Task InitializeShortcutsAsync()
@@ -95,7 +94,8 @@ public sealed partial class MainWindow
         var dispatcher = DispatcherQueue;
         return TrayIcon.Create(WinRT.Interop.WindowNative.GetWindowHandle(this),
             command => dispatcher.TryEnqueue(() => HandleTrayCommand(command)),
-            () => ViewModel.DeviceCards.Any(card => card.IsLocalRinging));
+            () => new TrayMenuState(ViewModel.DeviceCards.Any(card => card.IsLocalRinging),
+                CanOpenDropPanel ? IsDropPanelOpen : null));
     }
 
     private void HandleTrayCommand(TrayCommand command)
@@ -111,9 +111,21 @@ public sealed partial class MainWindow
             _ = ExitAsync();
             return;
         }
+        if (command is TrayCommand.OpenDropPanel or TrayCommand.CloseDropPanel)
+        {
+            if (CanOpenDropPanel) _settings.DropPanel.IsOn = command == TrayCommand.OpenDropPanel;
+            return;
+        }
         if (command == TrayCommand.ReceiveFolder && ViewModel.CanUseReceiveFolder)
         {
             _ = OpenDestinationAsync(ViewModel.Destination);
+            return;
+        }
+        if (command == TrayCommand.SendFiles)
+        {
+            if (_recipientWindow != null) _recipientWindow.Activate();
+            else if (_dialogGate.CurrentCount != 0) _ = SendFilesFromTrayAsync();
+            else BringToFront();
             return;
         }
 
@@ -127,7 +139,6 @@ public sealed partial class MainWindow
             return;
         }
         if (_dialogGate.CurrentCount == 0) return;
-
         var target = command switch
         {
             TrayCommand.Devices => _devicesItem,

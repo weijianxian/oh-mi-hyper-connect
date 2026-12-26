@@ -113,7 +113,7 @@ internal sealed class WindowPlacement(Window owner)
             }
         }
         var area = WorkArea(display);
-        var dpi = CurrentDpi();
+        var dpi = CurrentDpi(_handle);
         SetMinimum(presenter, area, dpi);
         var bounds = Fit(_current, area, dpi);
         var position = _window.Position;
@@ -135,7 +135,7 @@ internal sealed class WindowPlacement(Window owner)
             if (!_window.IsVisible || _window.Presenter is not OverlappedPresenter presenter ||
                 presenter.State == OverlappedPresenterState.Minimized) return;
 
-            var dpi = CurrentDpi();
+            var dpi = CurrentDpi(_handle);
             var maximized = presenter.State == OverlappedPresenterState.Maximized;
             if (maximized || _current?.Dpi != dpi)
             {
@@ -159,10 +159,22 @@ internal sealed class WindowPlacement(Window owner)
         }
     }
 
-    private static bool IsWindowError(Exception error) =>
+    internal static bool IsWindowError(Exception error) =>
         error is COMException or ArgumentException or InvalidOperationException;
 
-    private static RectInt32 WorkArea(DisplayArea display)
+    // 先移到指针所在屏，再让调用方按该屏的实际 DPI 决定目标尺寸。
+    internal static RectInt32 MoveToPointerDisplay(AppWindow window)
+    {
+        var current = DisplayArea.GetFromWindowId(window.Id, DisplayAreaFallback.Nearest);
+        if (!GetCursorPos(out var point)) return WorkArea(current);
+        var display = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest);
+        var area = WorkArea(display);
+        if (display.DisplayId.Value != current.DisplayId.Value)
+            window.Move(new PointInt32(area.X, area.Y));
+        return area;
+    }
+
+    internal static RectInt32 WorkArea(DisplayArea display)
     {
         // WorkArea 的偏移相对于显示器，AppWindow.Position 使用虚拟桌面的有符号坐标。
         var origin = display.OuterBounds;
@@ -237,12 +249,15 @@ internal sealed class WindowPlacement(Window owner)
         }
     }
 
-    private int CurrentDpi()
+    internal static int CurrentDpi(nint handle)
     {
-        var dpi = GetDpiForWindow(_handle);
+        var dpi = GetDpiForWindow(handle);
         return dpi is >= 96 and <= 960 ? (int)dpi : 96;
     }
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out PointInt32 point);
 }
