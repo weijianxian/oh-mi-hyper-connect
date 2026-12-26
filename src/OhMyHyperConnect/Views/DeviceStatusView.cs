@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.ViewModels;
@@ -27,7 +28,9 @@ internal sealed class DeviceStatusView
             Style = Style("SubtleButtonStyle"),
             Content = Glyph("\uE946", 16),
             Flyout = flyout
-        }.Named(title).Tip(title).VisibleWhen(owner, nameof(owner.IsDeviceConnected));
+        }.Named(title).Tip(title)
+            .Bind(AutomationProperties.HelpTextProperty, owner, nameof(owner.DeviceTitle))
+            .VisibleWhen(owner, nameof(owner.IsDeviceConnected));
 
         DeviceViewModel? device = null;
         DeviceStatusView? view = null;
@@ -88,6 +91,7 @@ internal sealed class DeviceStatusView
     private DeviceStatusView(DeviceViewModel device, XamlRoot root)
     {
         var name = Heading("").Bind(TextBlock.TextProperty, device, nameof(device.DeviceName))
+            .Bind(AutomationProperties.NameProperty, device, nameof(device.DeviceName))
             .Bind(ToolTipService.ToolTipProperty, device, nameof(device.DeviceName));
         name.MaxLines = 2;
         name.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -95,26 +99,54 @@ internal sealed class DeviceStatusView
         _rows = Stack(10, Row("设备类型", _type), Row("设备型号", _model), Row("屏幕状态", _screen),
             Row("连接方式", _method), Row("局域网 IP", _address));
         _rows.Visibility = Visibility.Collapsed;
-        _content = Page(Stack(12, name, new Grid { Children = { _message, _rows } }));
-        _content.Padding = new Thickness(0);
-        _content.Width = Math.Clamp(root.Size.Width - 80, 180, 264);
+        _content = Page(Stack(12, name, new Grid { Children = { _message, _rows } })).Named("设备信息");
+        _content.Padding = new Thickness(0, 0, 8, 0);
+        _content.IsTabStop = true;
+        Resize(root);
+        _content.Loaded += (_, _) => root.Changed += RootChanged;
+        _content.Unloaded += (_, _) => root.Changed -= RootChanged;
+    }
+
+    private void RootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => Resize(sender);
+
+    private void Resize(XamlRoot root)
+    {
+        _content.Width = Math.Clamp(root.Size.Width - 80, 180, 320);
         _content.MaxHeight = Math.Clamp(root.Size.Height - 120, 110, 360);
     }
 
     private static TextBlock Value() => new() { TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Right };
 
-    private static Grid Row(string title, TextBlock value) =>
-        Columns(16, [Auto, Star], Detail(title).Centered(), value);
+    private static Grid Row(string title, TextBlock value)
+    {
+        var label = Detail(title).Centered();
+        AutomationProperties.SetHelpText(value, title);
+        var row = Columns(16, [Auto, Star], label, value);
+        row.RowDefinitions.Add(new RowDefinition { Height = Auto });
+        row.RowDefinitions.Add(new RowDefinition { Height = Auto });
+        row.SizeChanged += (_, args) =>
+        {
+            bool narrow = args.NewSize.Width < 272;
+            Grid.SetRow(value, narrow ? 1 : 0);
+            Grid.SetColumn(value, narrow ? 0 : 1);
+            Grid.SetColumnSpan(value, narrow ? 2 : 1);
+            value.TextAlignment = narrow ? TextAlignment.Left : TextAlignment.Right;
+            row.RowSpacing = narrow ? 2 : 0;
+        };
+        return row;
+    }
 
     private void Show(DeviceStatus? status, string message)
     {
-        _type.Text = status?.DeviceType ?? "未知";
-        _model.Text = status?.Model ?? "未知";
+        _type.Text = Display(status?.DeviceType);
+        _model.Text = Display(status?.Model);
         _screen.Text = status?.IsScreenOn switch { true => "亮屏", false => "息屏", null => "未知" };
-        _method.Text = status?.ConnectionMethod ?? "";
-        _address.Text = status?.LanAddress ?? "";
+        _method.Text = Display(status?.ConnectionMethod);
+        _address.Text = Display(status?.LanAddress);
         _message.Text = message;
         _message.Visibility = status == null ? Visibility.Visible : Visibility.Collapsed;
         _rows.Visibility = status == null ? Visibility.Collapsed : Visibility.Visible;
+
+        static string Display(string? text) => string.IsNullOrWhiteSpace(text) ? "未知" : text;
     }
 }

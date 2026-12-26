@@ -210,6 +210,8 @@ internal sealed partial class XiaomiLyraClient
             throw new InvalidDataException("Xiaomi logical service changed mid-handshake");
         if (logical.Service == XiaomiLyraProtocol.CastService && request.Trust != logical.Trust)
             throw new InvalidDataException("投屏请求的信任等级与协商结果不匹配。");
+        if (logical.Service == XiaomiLyraProtocol.SharedChannelService)
+            AuthorizeLocalRingService(logical, request);
         var notificationRpc = XiaomiNotificationRpc.IsService(logical.Service);
         if (notificationRpc)
             AuthorizeNotificationRpc(logical, request, upgrade);

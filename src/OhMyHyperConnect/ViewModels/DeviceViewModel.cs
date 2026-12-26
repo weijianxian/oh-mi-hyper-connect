@@ -9,6 +9,8 @@ internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
 [WinRT.GeneratedBindableCustomProperty([
     nameof(DeviceName), nameof(ClipboardEnabled), nameof(ClipboardStatus), nameof(CanToggleClipboard),
     nameof(NotificationsEnabled), nameof(NotificationStatus), nameof(CanToggleNotifications),
+    nameof(RingStatus), nameof(CanStartRing), nameof(CanStopRing),
+    nameof(LocalRingEnabled), nameof(LocalRingStatus), nameof(CanToggleLocalRing), nameof(IsLocalRinging),
     nameof(CameraStatus), nameof(CameraAction), nameof(CanToggleCamera),
     nameof(RelayStatus), nameof(RemoteFileStatus),
     nameof(ScreenStatus), nameof(ScreenAction), nameof(CanToggleScreen), nameof(IsScreenConnecting)
@@ -113,12 +115,15 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         DismissDeviceStatus();
         OnPropertyChanged(nameof(CanBrowseRemoteFiles));
         CanToggleClipboard = false;
+        CanStartRing = CanStopRing = false;
+        IsLocalRinging = false;
+        OnPropertyChanged(nameof(CanToggleLocalRing));
         OnPropertyChanged(nameof(CanToggleNotifications));
         OnPropertyChanged(nameof(CanToggleScreen));
         OnPropertyChanged(nameof(CanToggleCamera));
         StopScreen();
         StopCamera();
         await session.DisposeAsync();
-        await Task.WhenAll(_clipboardWork, _notificationWork, _screenWork, _cameraWork);
+        await Task.WhenAll(_clipboardWork, _notificationWork, _screenWork, _cameraWork, _ringWork, _localRingWork);
     }
 }

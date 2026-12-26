@@ -12,14 +12,18 @@ namespace OhMyHyperConnect.Views;
 
 internal static class DevicePicker
 {
-    internal static Grid Title(MainViewModel model)
+    internal static Grid Title(MainViewModel model, Action selectionChanged)
     {
         var name = Heading("", AutomationHeadingLevel.Level1)
             .Bind(TextBlock.TextProperty, model, nameof(model.DeviceTitle));
         name.TextWrapping = TextWrapping.NoWrap;
+        name.MaxLines = 1;
         name.TextTrimming = TextTrimming.CharacterEllipsis;
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
         var picker = new Button
         {
+            AccessKey = "D",
+            Flyout = menu,
             HorizontalAlignment = HorizontalAlignment.Left,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(-8, 0, 0, 0),
@@ -29,8 +33,10 @@ internal static class DevicePicker
         }.Bind(AutomationProperties.NameProperty, model, nameof(model.DeviceTitle))
             .Bind(ToolTipService.ToolTipProperty, model, nameof(model.DeviceTitle))
             .VisibleWhen(model, nameof(model.HasDeviceTitle));
-        AutomationProperties.SetHelpText(picker, "切换设备");
-        picker.Click += (_, _) => ShowDevices(model, picker);
+        AutomationProperties.SetHelpText(picker, "切换设备 (Alt+D)");
+        menu.Opening += (_, _) => Populate(menu, model, picker.XamlRoot, selectionChanged);
+        menu.Closed += (_, _) => menu.Items.Clear();
+        picker.Unloaded += (_, _) => menu.Hide();
         return new Grid
         {
             Children =
@@ -42,21 +48,36 @@ internal static class DevicePicker
         };
     }
 
-    private static void ShowDevices(MainViewModel model, Button picker)
+    private static void Populate(MenuFlyout menu, MainViewModel model, XamlRoot root, Action selectionChanged)
     {
-        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        menu.Items.Clear();
+        var online = model.DeviceCards.Select(card => card.Device.StableId).ToHashSet(StringComparer.Ordinal);
+        var maxWidth = Math.Clamp(root.Size.Width - 48, 180, 440);
+        // 同名设备沿用目录中的稳定顺序，只在菜单中区分，不展示设备标识。
+        var numbers = model.DeviceChoices.GroupBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .SelectMany(group => group.Select((item, index) => (item.StableId, Number: index + 1)))
+            .ToDictionary(item => item.StableId, item => item.Number, StringComparer.Ordinal);
         foreach (var device in model.DeviceChoices)
         {
-            var online = model.DeviceCards.Any(card => card.Device.StableId == device.StableId);
+            var name = numbers.TryGetValue(device.StableId, out int number) ? $"{number} · {device.Name}" : device.Name;
+            var connected = online.Contains(device.StableId);
+            var status = connected ? "已连接" : model.IsDiscovering ? "查找中" : "离线";
+            var description = $"{name}，{status}";
             var option = new RadioMenuFlyoutItem
             {
-                Text = online || model.IsDiscovering ? device.Name : $"{device.Name}（离线）",
+                Text = connected ? name : $"{status} · {name}",
+                MaxWidth = maxWidth,
                 IsChecked = device.StableId == model.CurrentDeviceId
-            }.Tip(device.Name);
-            option.Click += (_, _) => model.SelectDevice(device.StableId);
+            }.Named(description).Tip(description);
+            option.Click += (_, _) =>
+            {
+                if (model.IsChangingAccount || model.CurrentDeviceId == device.StableId) return;
+                model.SelectDevice(device.StableId);
+                if (model.CurrentDeviceId == device.StableId) selectionChanged();
+            };
             menu.Items.Add(option);
         }
-        menu.ShowAt(picker);
     }
 
     internal static Button Refresh(MainViewModel model) =>
@@ -83,17 +104,53 @@ internal static class DevicePicker
                 progress
             }
         };
-        var label = Detail().Live().Bind(TextBlock.TextProperty, model, nameof(model.DeviceConnectionStatus));
+        var label = Detail().Live().Bind(TextBlock.TextProperty, model, nameof(model.DeviceConnectionStatus))
+            .Bind(AutomationProperties.NameProperty, model, nameof(model.DeviceConnectionStatus));
         label.TextWrapping = TextWrapping.NoWrap;
         label.TextTrimming = TextTrimming.CharacterEllipsis;
-        var fullText = new ToolTip().Bind(ContentControl.ContentProperty, model, nameof(model.DeviceConnectionStatus));
+        var fullText = new ToolTip
+        {
+            Content = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 300 }
+                .Bind(TextBlock.TextProperty, model, nameof(model.DeviceConnectionStatus))
+        };
         label.IsTextTrimmedChanged += (text, _) => ToolTipService.SetToolTip(text, text.IsTextTrimmed ? fullText : null);
         var battery = ItemList.Cards<DevicePower>(0, model, nameof(model.CurrentDevicePower),
             () => model.CurrentDevicePower is { } power ? [power] : [], PowerIndicator);
-        var row = Columns(8, [Auto, Star, Auto], indicator.Centered(), label.Centered(),
-            Inline(4, battery.Centered(), DeviceStatusView.Create(model)));
-        row.HorizontalAlignment = HorizontalAlignment.Left;
+        var status = Columns(8, [Auto, Star, Auto], indicator.Centered(), label.Centered(), battery.Centered());
+        status.HorizontalAlignment = HorizontalAlignment.Left;
+        var actions = new Grid { Children = { DeviceStatusView.Create(model), ForgetButton(model) } };
+        var row = Columns(8, [Star, Auto], status, actions);
+        row.MinHeight = 32;
         return row;
+    }
+
+    private static Button ForgetButton(MainViewModel model)
+    {
+        var flyout = new Flyout();
+        var button = new Button
+        {
+            Content = "忘记设备",
+            Style = Style("SubtleButtonStyle"),
+            Flyout = flyout
+        }.VisibleWhen(model, nameof(model.IsDeviceOffline));
+        flyout.Opening += (_, _) =>
+        {
+            if (model.OfflineDevice is not { } device) return;
+            var cancel = new Button { Content = "取消" }.OnClick((_, _) => flyout.Hide());
+            var forget = new Button { Content = "忘记设备" }.OnClick((_, _) =>
+            {
+                flyout.Hide();
+                model.ForgetOfflineDevice(device);
+            });
+            var panel = Stack(12, Heading($"忘记“{device.Name}”？"),
+                Detail("将清除这台设备在本机的同步与查找偏好。再次连接后需要重新开启。已接收的文件和传输记录会保留。"),
+                Inline(8, cancel, forget));
+            panel.MaxWidth = 288;
+            flyout.Content = panel;
+        };
+        flyout.Closed += (_, _) => flyout.Content = null;
+        button.Unloaded += (_, _) => flyout.Hide();
+        return button;
     }
 
     private static FrameworkElement PowerIndicator(DevicePower power)

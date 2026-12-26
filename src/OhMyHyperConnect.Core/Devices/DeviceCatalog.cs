@@ -33,8 +33,23 @@ public sealed class DeviceCatalog
         }
     }
 
+    public bool ForgetOffline(string stableId)
+    {
+        lock (_gate)
+        {
+            if (_online.Any(device => device.StableId == stableId) ||
+                !Snapshot.Devices.Any(device => device.StableId == stableId)) return false;
+
+            Refresh(Snapshot.Devices.Where(device => device.StableId != stableId));
+            return true;
+        }
+    }
+
     public void SetClipboardEnabled(string stableId, bool enabled) =>
         UpdatePreference(stableId, device => device with { ClipboardEnabled = enabled });
+
+    public void SetLocalRingEnabled(string stableId, bool enabled) =>
+        UpdatePreference(stableId, device => device with { LocalRingEnabled = enabled });
 
     public void SetClipboardFormats(string stableId, ClipboardOptions formats) =>
         UpdatePreference(stableId, device => device with { ClipboardFormats = formats });
@@ -76,7 +91,8 @@ public sealed class DeviceCatalog
         var saved = recent.OrderByDescending(device => device == Selected).ToArray();
         if (saved.Length > DeviceCacheSnapshot.MaxDevices)
         {
-            var evicted = saved.Skip(1).Reverse().OrderBy(device => device.ClipboardEnabled || device.NotificationsEnabled)
+            var evicted = saved.Skip(1).Reverse()
+                .OrderBy(device => device.ClipboardEnabled || device.NotificationsEnabled || device.LocalRingEnabled)
                 .Take(saved.Length - DeviceCacheSnapshot.MaxDevices).ToHashSet();
             saved = saved.Where(device => !evicted.Contains(device)).ToArray();
         }

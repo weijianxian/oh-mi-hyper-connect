@@ -1,6 +1,8 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using OhMyHyperConnect.ViewModels;
+using Windows.System;
 using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Views;
@@ -14,8 +16,6 @@ internal sealed class DevicesPage
     internal DevicesPage(MainViewModel model, TransferHistory history, RoutedEventHandler signIn,
         RoutedEventHandler chooseFiles, Action<DeviceViewModel, DragEventArgs> drop, Action? showTestNotification)
     {
-        Title = DevicePicker.Title(model);
-        Title.Visibility = Visibility.Collapsed;
         SignInButton = AccountView.SignIn(signIn);
         var current = ItemList.Cards<DeviceViewModel>(0, model, nameof(model.CurrentDevice),
             () => model.CurrentDevice is { } device ? [device] : [],
@@ -31,16 +31,30 @@ internal sealed class DevicesPage
                 selected.VisibleWhen(model, nameof(model.HasDeviceTitle))
             }
         };
+        var recent = ItemList.Cards<string>(0, model, nameof(model.DeviceTransfers),
+            () => model.CurrentDeviceId is { } id && model.DeviceTransfers.Count > 0 ? [id] : [],
+            _ => Stack(8, Heading("最近传输"), history.ForCurrentDevice()));
         var page = Page(new Grid
         {
             Children =
             {
                 AccountView.SigningIn(model),
                 AccountView.ConnectionPrompt(SignInButton).VisibleWhen(model, nameof(model.IsSignedOut)),
-                Stack(16, device, history.ForCurrentDevice()).VisibleWhen(model, nameof(model.IsSignedIn))
+                Stack(20, device, recent).VisibleWhen(model, nameof(model.IsSignedIn))
             }
         });
+        Title = DevicePicker.Title(model, () => page.ChangeView(null, 0, null, true));
+        Title.Visibility = Visibility.Collapsed;
         View = FileDropTarget.Create(page, () => model.CurrentDevice, drop);
         View.Visibility = Visibility.Collapsed;
+        Title.KeyDown += Refresh;
+        View.KeyDown += Refresh;
+
+        void Refresh(object sender, KeyRoutedEventArgs args)
+        {
+            if (args.Key != VirtualKey.F5 || model.IsChangingAccount || !model.RefreshCommand.CanExecute(null)) return;
+            args.Handled = true;
+            if (!args.KeyStatus.WasKeyDown) model.RefreshCommand.Execute(null);
+        }
     }
 }

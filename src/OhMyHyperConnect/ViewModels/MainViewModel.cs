@@ -4,6 +4,7 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Devices;
 
 namespace OhMyHyperConnect.ViewModels;
 
@@ -14,7 +15,7 @@ namespace OhMyHyperConnect.ViewModels;
     nameof(Destination), nameof(CanUseReceiveFolder), nameof(AutoReceive), nameof(CanChangeAutoReceive),
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
-    nameof(RememberedClipboardEnabled), nameof(RememberedNotificationsEnabled),
+    nameof(RememberedClipboardEnabled), nameof(RememberedNotificationsEnabled), nameof(RememberedLocalRingEnabled),
     nameof(IsDeviceConnected), nameof(IsDeviceConnecting), nameof(IsDeviceOffline), nameof(DeviceConnectionStatus),
     nameof(HasTransfers), nameof(HasNoTransfers), nameof(HasError), nameof(Error)
 ], [])]
@@ -31,6 +32,7 @@ public sealed partial class MainViewModel(
     private readonly Dictionary<Guid, TransferItemViewModel> _transfersById = [];
     private readonly Dictionary<string, FileSendViewModel> _senders = new(StringComparer.Ordinal);
     private readonly List<(string StableId, Task Work)> _disconnecting = [];
+    private readonly LocalRingAudio _localRingAudio = new();
     private TransferSession? _session;
     private CancellationTokenSource? _profileCancellation;
     private Task _profileWork = Task.CompletedTask;
@@ -317,6 +319,7 @@ public sealed partial class MainViewModel(
             added.SetPreviousCameraSession(previousSession);
             added.RestoreClipboard(remembered, previousSession);
             added.RestoreNotifications(remembered, previousSession);
+            added.RestoreLocalRing(remembered?.LocalRingEnabled == true, previousSession, _localRingAudio, RememberLocalRing);
         }
         DeviceCards = current;
     }
@@ -345,6 +348,7 @@ public sealed partial class MainViewModel(
         foreach (var card in DeviceCards)
         {
             card.RetryClipboard();
+            card.RetryLocalRing();
         }
         CurrentDevice?.RetryNotifications();
         _ = RefreshPowerAsync(force: true);

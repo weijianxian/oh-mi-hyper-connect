@@ -385,7 +385,9 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
             StopNotifications();
             StopScreen();
             StopCamera();
-            _shutdown = Task.WhenAll(_clipboardTask, _notificationTask, _screenTask, _cameraTask, StopQueriesAsync());
+            StopLocalRingListener();
+            _shutdown = Task.WhenAll(_clipboardTask, _notificationTask, _screenTask,
+                _cameraTask, _localRingTask, StopQueriesAsync());
             return new ValueTask(_shutdown);
         }
     }

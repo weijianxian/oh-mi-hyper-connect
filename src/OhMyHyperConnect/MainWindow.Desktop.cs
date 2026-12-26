@@ -94,12 +94,18 @@ public sealed partial class MainWindow
     {
         var dispatcher = DispatcherQueue;
         return TrayIcon.Create(WinRT.Interop.WindowNative.GetWindowHandle(this),
-            command => dispatcher.TryEnqueue(() => HandleTrayCommand(command)));
+            command => dispatcher.TryEnqueue(() => HandleTrayCommand(command)),
+            () => ViewModel.DeviceCards.Any(card => card.IsLocalRinging));
     }
 
     private void HandleTrayCommand(TrayCommand command)
     {
         if (_closing || _tray == null) return;
+        if (command == TrayCommand.StopLocalRing)
+        {
+            Views.LocalRingView.StopFromTray(ViewModel);
+            return;
+        }
         if (command == TrayCommand.Exit)
         {
             _ = ExitAsync();

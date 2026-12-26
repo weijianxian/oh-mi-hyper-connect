@@ -17,6 +17,7 @@ public sealed partial class MainViewModel
     private DevicePower? _devicePower;
 
     internal IReadOnlyList<RememberedDevice> DeviceChoices => _catalog.Choices;
+    internal RememberedDevice? OfflineDevice => IsDeviceOffline ? _catalog.Selected : null;
     internal string? CurrentDeviceId => _catalog.Selected?.StableId;
     internal DeviceViewModel? CurrentDevice { get; private set; }
     internal DevicePower? CurrentDevicePower
@@ -34,6 +35,7 @@ public sealed partial class MainViewModel
     public bool HasNoDeviceTitle => !HasDeviceTitle;
     public bool RememberedClipboardEnabled => _catalog.Selected?.ClipboardEnabled == true;
     public bool RememberedNotificationsEnabled => _catalog.Selected?.NotificationsEnabled == true;
+    public bool RememberedLocalRingEnabled => _catalog.Selected?.LocalRingEnabled == true;
     public bool IsDeviceConnected => CurrentDevice is not null;
     public bool ShowCachedDevice => HasDeviceTitle && !IsDeviceConnected;
     public bool IsDeviceConnecting => ShowCachedDevice && IsDiscovering;
@@ -55,6 +57,17 @@ public sealed partial class MainViewModel
         if (!IsSignedIn || stableId == CurrentDeviceId || !DeviceChoices.Any(item => item.StableId == stableId))
             return;
         UpdateDeviceSelection(stableId);
+    }
+
+    internal void ForgetOfflineDevice(RememberedDevice device)
+    {
+        // 同一稳定标识也可能已重新上线或属于另一次登录。确认时只接受打开弹层的那份缓存。
+        if (IsChangingAccount || !IsSignedIn || _session == null || !ReferenceEquals(OfflineDevice, device) ||
+            _session.Devices.Any(item => item.StableId == device.StableId) ||
+            !_catalog.ForgetOffline(device.StableId)) return;
+
+        UpdateDeviceSelection();
+        _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
     }
 
     internal void SetDevicesPageActive(bool active)
@@ -121,6 +134,21 @@ public sealed partial class MainViewModel
             _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
     }
 
+    internal void DisableCachedLocalRing(string stableId)
+    {
+        if (IsSignedIn && ShowCachedDevice && CurrentDeviceId == stableId && RememberedLocalRingEnabled)
+            RememberLocalRing(stableId, false);
+    }
+
+    private void RememberLocalRing(string stableId, bool enabled)
+    {
+        var previous = _catalog.Snapshot;
+        _catalog.SetLocalRingEnabled(stableId, enabled);
+        if (previous == _catalog.Snapshot) return;
+        OnPropertyChanged(nameof(RememberedLocalRingEnabled));
+        _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
+    }
+
     internal void DisableCachedNotifications(string stableId)
     {
         if (!IsSignedIn || !ShowCachedDevice || _catalog.Selected is not { NotificationsEnabled: true } selected ||
@@ -153,6 +181,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(DeviceTitle));
         OnPropertyChanged(nameof(HasDeviceTitle));
         OnPropertyChanged(nameof(HasNoDeviceTitle));
+        OnPropertyChanged(nameof(RememberedLocalRingEnabled));
         OnPropertyChanged(nameof(RememberedClipboardEnabled));
         OnPropertyChanged(nameof(RememberedNotificationsEnabled));
         OnPropertyChanged(nameof(CurrentDevice));

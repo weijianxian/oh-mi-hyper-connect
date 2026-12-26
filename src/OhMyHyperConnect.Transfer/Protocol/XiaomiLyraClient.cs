@@ -347,6 +347,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         UpdateClipboardCapability(device);
         UpdateCameraCapability(device);
         UpdatePowerCapability(device);
+        UpdateLocalRingCapability(device);
         UpdateNotificationRpcCapability(device);
         _assistantPhone = XiaomiAssistantProtocol.PhoneId(device, PeerFullId);
         if (!_publishReceive && MediaTrace.Log.IsEnabled())
@@ -463,6 +464,8 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
             TryAcceptIncomingCast(decoded, sync);
         else if (!body.HasUpgrade && XiaomiNotificationRpc.IsService(sync.Service))
             TryAcceptIncomingNotificationRpc(decoded, sync);
+        else if (sync.Service == XiaomiLyraProtocol.SharedChannelService)
+            TryAcceptIncomingLocalRing(decoded, sync);
         else if (sync.Service is XiaomiCameraHardware.MetadataService or XiaomiCameraHardware.PeerService)
             TryAcceptIncomingCamera(decoded, sync);
         else if (_networking?.Auth?.Complete == true)

@@ -11,41 +11,76 @@ namespace OhMyHyperConnect.Views;
 
 internal static partial class DeviceCard
 {
-    internal static Border Create(MainViewModel owner, DeviceViewModel? model, RoutedEventHandler chooseFiles,
+    internal static StackPanel Create(MainViewModel owner, DeviceViewModel? model, RoutedEventHandler chooseFiles,
         Action? showTestNotification)
     {
-        var files = new Button { Tag = model, Content = "发送文件", IsEnabled = model != null };
         var screen = new Button { Content = "开始投屏", IsEnabled = model != null };
         var clipboard = Switch("剪贴板互通", owner, model, nameof(owner.RememberedClipboardEnabled),
             nameof(model.ClipboardEnabled), nameof(model.CanToggleClipboard));
         var notifications = model == null
-            ? CachedNotificationSwitch(owner)
+            ? CachedSwitch("通知同步", owner, nameof(owner.RememberedNotificationsEnabled),
+                () => owner.RememberedNotificationsEnabled, owner.DisableCachedNotifications)
             : Switch("通知同步", owner, model, nameof(owner.RememberedNotificationsEnabled),
                 nameof(model.NotificationsEnabled), nameof(model.CanToggleNotifications));
+        const string findComputer = "用手机查找这台电脑";
+        var localRing = model == null
+            ? CachedSwitch(findComputer, owner, nameof(owner.RememberedLocalRingEnabled),
+                () => owner.RememberedLocalRingEnabled, owner.DisableCachedLocalRing)
+            : Switch(findComputer, owner, model, nameof(owner.RememberedLocalRingEnabled),
+                nameof(model.LocalRingEnabled), nameof(model.CanToggleLocalRing));
         if (model != null)
         {
-            files.OnClick(chooseFiles).Bind(Control.IsEnabledProperty, model.Sender, nameof(model.Sender.CanEditFiles));
             screen.Bind(ContentControl.ContentProperty, model, nameof(model.ScreenAction))
                 .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
                 .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleScreen))
-                .OnClick((_, _) => ToggleScreen(model));
+                .OnClick((_, _) =>
+                {
+                    if (model.IsCurrentDevice(owner)) ToggleScreen(model);
+                });
         }
 
-        var header = Row("\uE8AB", new TextBlock { Text = "文件互传" }, files);
-        header.Padding = new Thickness(20, 16, 20, 16);
-
-        var card = Card(Stack(0,
-            header,
-            Feature("\uE8B7", "手机文件", model, nameof(model.RemoteFileStatus), RemoteFileWindow.CreateButton(owner, model)),
-            Feature("\uE7F4", "投屏", model, nameof(model.ScreenStatus), screen),
-            Feature("\uE722", "手机相机", model, nameof(model.CameraStatus), CameraWindow.CreateButton(owner, model)),
+        var files = Pair(
+            Feature("\uE8AB", "文件互传", model, null, FileButtons(owner, model, chooseFiles)),
+            Feature("\uE8B7", "手机文件", model, nameof(model.RemoteFileStatus), RemoteFileWindow.CreateButton(owner, model)));
+        var video = Pair(
+            Feature("\uE7F4", "投屏", model, nameof(model.ScreenStatus), DescribeAction("投屏", screen)),
+            Feature("\uE722", "手机相机", model, nameof(model.CameraStatus),
+                DescribeAction("手机相机", CameraWindow.CreateButton(owner, model))));
+        var collaboration = Stack(4,
             Feature("\uE774", "应用接力", model, nameof(model.RelayStatus), AppRelayView.Create(owner, model)),
             Feature("\uE77F", "剪贴板互通", model, nameof(model.ClipboardStatus), clipboard,
                 Inline(6, ClipboardTextButton(owner, model), ClipboardSettings(owner, model))),
             Feature("\uEA8F", "通知同步", model, nameof(model.NotificationStatus), notifications,
-                Inline(4, NotificationAppPicker.Create(model), NotificationHelp(showTestNotification)))));
-        card.Padding = new Thickness(0);
-        return card;
+                Inline(4, NotificationAppPicker.Create(model), NotificationHelp(showTestNotification))));
+        var find = Stack(4,
+            Feature("\uE721", "查找手机", model, nameof(model.RingStatus), RingButtons(owner, model)),
+            Feature("\uE7F4", findComputer, model, nameof(model.LocalRingStatus), localRing,
+                LocalRingView.StopButton(owner, model)));
+        return Stack(20, Stack(4, files, video),
+            Stack(8, Heading("跨设备协作"), collaboration),
+            Stack(8, Heading("设备查找"), find));
+    }
+
+    private static StackPanel FileButtons(MainViewModel owner, DeviceViewModel? model, RoutedEventHandler chooseFiles)
+    {
+        var files = new Button
+        {
+            Content = "发送文件", Tag = model, Style = Style("AccentButtonStyle"), IsEnabled = model != null
+        }.Named("发送文件").Tip("选择文件发送，也可将文件或文件夹拖到此页");
+        var folder = new Button { Content = Glyph("\uE8B7", 16), IsEnabled = model != null }
+            .Named("发送文件夹").Tip("选择文件夹，预览后发送");
+        if (model != null)
+        {
+            folder.Tag = new FileSendRequest(model, FileSendAction.Folder);
+            foreach (var button in new[] { files, folder })
+                button.Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+                    .Bind(Control.IsEnabledProperty, model.Sender, nameof(model.Sender.CanEditFiles))
+                    .OnClick((sender, args) =>
+                    {
+                        if (model.IsCurrentDevice(owner)) chooseFiles(sender, args);
+                    });
+        }
+        return Inline(6, files, folder);
     }
 
     private static Button ClipboardSettings(MainViewModel owner, DeviceViewModel? model)
@@ -68,7 +103,7 @@ internal static partial class DeviceCard
         };
         save.Click += (_, _) =>
         {
-            if (owner.CurrentDevice == model)
+            if (model.IsCurrentDevice(owner) && model.CanToggleClipboard)
                 model.SetClipboardFormats(new ClipboardOptions(images.IsChecked == true, html.IsChecked == true));
             flyout.Hide();
         };
@@ -78,16 +113,43 @@ internal static partial class DeviceCard
         return button.Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleClipboard));
     }
 
+    private static StackPanel RingButtons(MainViewModel owner, DeviceViewModel? model)
+    {
+        var start = new Button { Content = "响铃", IsEnabled = model != null }.Named("让手机响铃");
+        var stop = new Button { Content = "停止", IsEnabled = model != null }.Named("停止手机响铃");
+        if (model != null)
+        {
+            start.Bind(Control.IsEnabledProperty, model, nameof(model.CanStartRing))
+                .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+                .OnClick((_, _) =>
+                {
+                    if (model.IsCurrentDevice(owner)) model.SetRing(true);
+                });
+            stop.Bind(Control.IsEnabledProperty, model, nameof(model.CanStopRing))
+                .Bind(AutomationProperties.HelpTextProperty, model, nameof(model.DeviceName))
+                .OnClick((_, _) =>
+                {
+                    if (model.IsCurrentDevice(owner)) model.SetRing(false);
+                });
+        }
+        return Inline(8, start, stop);
+    }
+
     private static Button NotificationHelp(Action? showTestNotification)
     {
         const string title = "为什么没收到通知？";
         const string manualSteps = "请手动打开“设置 → 系统 → 通知”。";
         var hint = Detail().Live();
         hint.Visibility = Visibility.Collapsed;
-        var settings = new Button { Content = "打开 Windows 通知设置", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var settings = new Button
+        {
+            Content = new TextBlock { Text = "打开 Windows 通知设置", TextWrapping = TextWrapping.Wrap },
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
         var test = new Button
         {
-            Content = "测试 Windows 通知", HorizontalAlignment = HorizontalAlignment.Stretch,
+            Content = new TextBlock { Text = "测试 Windows 通知", TextWrapping = TextWrapping.Wrap },
+            HorizontalAlignment = HorizontalAlignment.Stretch,
             Visibility = showTestNotification == null ? Visibility.Collapsed : Visibility.Visible
         };
         test.Click += async (_, _) =>
@@ -128,23 +190,28 @@ internal static partial class DeviceCard
             hint.Visibility = Visibility.Visible;
         };
 
-        var help = Stack(10, Heading(title),
+        var help = Page(Stack(10, Heading(title),
             Detail("手机通常只在首次授权时弹窗。应用一直待确认时，检查是否已安装，再关闭并重新开启通知同步。"),
             Detail("已确认后，请锁屏再收一条新消息。部分系统通过云端转发，当前仅支持局域网接收。"),
             Detail("显示已收到却没有横幅时，请检查 Windows 通知设置和勿扰模式。"),
-            test, hint, settings);
-        help.MaxWidth = 260;
+            test, hint, settings));
+        help.Padding = new Thickness(0, 0, 8, 0);
         var flyout = new Flyout { Content = help };
-        flyout.Opening += (_, _) =>
-        {
-            if (test.IsEnabled) hint.Visibility = Visibility.Collapsed;
-        };
-        return new Button
+        var button = new Button
         {
             Content = Glyph("\uE946", 16),
             Style = Style("SubtleButtonStyle"),
             Flyout = flyout
         }.Named(title).Tip(title);
+        flyout.Opening += (_, _) =>
+        {
+            var size = button.XamlRoot.Size;
+            help.Width = Math.Clamp(size.Width - 80, 180, 280);
+            help.MaxHeight = Math.Clamp(size.Height - 100, 110, 420);
+            if (test.IsEnabled) hint.Visibility = Visibility.Collapsed;
+        };
+        button.Unloaded += (_, _) => flyout.Hide();
+        return button;
     }
 
     private static ToggleSwitch CreateSwitch(string name, bool enabled) =>
@@ -153,18 +220,19 @@ internal static partial class DeviceCard
             MinWidth = 0, OffContent = "", OnContent = "", IsEnabled = enabled
         }.Named(name);
 
-    private static FrameworkElement CachedNotificationSwitch(MainViewModel owner) =>
+    private static FrameworkElement CachedSwitch(string title, MainViewModel owner, string property,
+        Func<bool> read, Action<string> disable) =>
         // 缓存卡片由多台设备共用。每个开关只操作创建时的设备，切换设备时不触发写回。
-        ItemList.Cards<(string StableId, bool Enabled)>(0, owner, nameof(owner.RememberedNotificationsEnabled),
+        ItemList.Cards<(string StableId, bool Enabled)>(0, owner, property,
             () => owner.ShowCachedDevice && owner.CurrentDeviceId is { } id
-                ? [(id, owner.RememberedNotificationsEnabled)] : [],
+                ? [(id, read())] : [],
             item =>
             {
-                var toggle = CreateSwitch("通知同步", item.Enabled);
+                var toggle = CreateSwitch(title, item.Enabled);
                 toggle.IsOn = item.Enabled;
                 toggle.Toggled += (_, _) =>
                 {
-                    if (!toggle.IsOn) owner.DisableCachedNotifications(item.StableId);
+                    if (!toggle.IsOn) disable(item.StableId);
                 };
                 return toggle;
             });
@@ -184,27 +252,5 @@ internal static partial class DeviceCard
         if (!model.CanToggleScreen) return;
         if (model.Screen == ScreenPhase.Idle) ScreenWindow.Open(model);
         else model.StopScreen();
-    }
-
-    private static Grid Row(string glyph, FrameworkElement label, FrameworkElement action) =>
-        Columns(16, [new GridLength(28), Star, Auto],
-            Glyph(glyph, 20), label.Centered(), action.Centered());
-
-    private static Border Feature(string glyph, string title, DeviceViewModel? model, string status, FrameworkElement action,
-        FrameworkElement? options = null)
-    {
-        var label = Stack(2, new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap });
-        if (model != null) label.Children.Add(Detail().Live().Bind(TextBlock.TextProperty, model, status));
-        if (options != null)
-        {
-            options.Margin = new Thickness(0, 6, 0, 0);
-            label.Children.Add(options);
-        }
-        return new Border
-        {
-            BorderThickness = new Thickness(0, 1, 0, 0),
-            Padding = new Thickness(20, 12, 20, 12),
-            Child = Row(glyph, label, action)
-        }.Themed(static row => row.BorderBrush = Brush("DividerStrokeColorDefaultBrush"));
     }
 }
