@@ -12,6 +12,13 @@
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
   </PropertyGroup>
 
+  <!-- 普通构建和自包含构建的 deps 与 runtimeconfig 不同，隔离两种构建的输出和中间文件。 -->
+  <PropertyGroup Condition="'$(SelfContained)' == 'true'">
+    <ArtifactsPivots Condition="'$(UseArtifactsOutput)' == 'true' and '$(ArtifactsPivots)' == ''">$(Configuration.ToLowerInvariant())_$(RuntimeIdentifier)_sc</ArtifactsPivots>
+    <OutputPath Condition="'$(UseArtifactsOutput)' != 'true' and '$(OutputPath)' == '' and '$(BaseOutputPath)' == ''">bin\$(Configuration)\self-contained\</OutputPath>
+    <IntermediateOutputPath Condition="'$(UseArtifactsIntermediateOutput)' != 'true' and '$(IntermediateOutputPath)' == ''">$(BaseIntermediateOutputPath)$(Configuration)\self-contained\</IntermediateOutputPath>
+  </PropertyGroup>
+
   <ItemGroup>
     <None Remove="Assets\AppIcon.ico;Assets\AppIcon.png" />
     <Content Include="Assets\AppIcon.ico;Assets\AppIcon.png" CopyToOutputDirectory="PreserveNewest" />
@@ -23,6 +30,8 @@
     <ProjectReference Include="../OhMyHyperConnect.Cloud/OhMyHyperConnect.Cloud.csproj" />
     <ProjectReference Include="../OhMyHyperConnect.Core/OhMyHyperConnect.Core.csproj" />
     <ProjectReference Include="../OhMyHyperConnect.Transfer/OhMyHyperConnect.Transfer.csproj" />
+    <!-- 由项目引用统一调度工具构建，发布时与宿主共用 win-x64 运行时。 -->
+    <ProjectReference Include="../SmbReader/SmbReader.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- 未打包的应用发布时一并携带图标等资源的索引。 -->

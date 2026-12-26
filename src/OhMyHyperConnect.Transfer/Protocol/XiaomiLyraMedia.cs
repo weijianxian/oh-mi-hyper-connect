@@ -79,8 +79,13 @@ internal static class XiaomiLyraMedia
         private int _next;
         private long _started;
 
-        internal XiaomiSdkPacket? Read(ReadOnlySpan<byte> key, ReadOnlySpan<byte> packet)
+        internal XiaomiSdkPacket? Read(ReadOnlySpan<byte> key, ReadOnlySpan<byte> packet) =>
+            Read(key, packet, false, out _);
+
+        internal XiaomiSdkPacket? Read(ReadOnlySpan<byte> key, ReadOnlySpan<byte> packet,
+            bool allowLegacyEnd, out bool legacyEnd)
         {
+            legacyEnd = false;
             if (packet.StartsWith(Magic))
             {
                 if (NotificationRpc && packet.Length > ushort.MaxValue)
@@ -101,7 +106,20 @@ internal static class XiaomiLyraMedia
                 throw new InvalidDataException("设备媒体分片编号无效。");
 
             var piece = XiaomiLyraCrypto.Decrypt(key, packet[header..]);
-            try { return Append(piece, index, count); }
+            try
+            {
+                if (allowLegacyEnd && !NotificationRpc && index == 0 && count == 1 && piece.Length <= 100)
+                {
+                    try { return Append(piece, index, count); }
+                    catch (InvalidDataException)
+                    {
+                        // 旧 fromFileStream 的 EOF 包以短尾或 0xffffffff 长度哨兵结束。
+                        legacyEnd = true;
+                        return null;
+                    }
+                }
+                return Append(piece, index, count);
+            }
             finally
             {
                 if (NotificationRpc) CryptographicOperations.ZeroMemory(piece);

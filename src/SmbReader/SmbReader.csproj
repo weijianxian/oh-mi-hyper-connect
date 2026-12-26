@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+
+  <!-- 普通构建和自包含构建的 deps 与 runtimeconfig 不同，隔离两种构建的输出和中间文件。 -->
+  <PropertyGroup Condition="'$(SelfContained)' == 'true'">
+    <ArtifactsPivots Condition="'$(UseArtifactsOutput)' == 'true' and '$(ArtifactsPivots)' == ''">$(Configuration.ToLowerInvariant())_$(RuntimeIdentifier)_sc</ArtifactsPivots>
+    <OutputPath Condition="'$(UseArtifactsOutput)' != 'true' and '$(OutputPath)' == '' and '$(BaseOutputPath)' == ''">bin\$(Configuration)\self-contained\</OutputPath>
+    <IntermediateOutputPath Condition="'$(UseArtifactsIntermediateOutput)' != 'true' and '$(IntermediateOutputPath)' == ''">$(BaseIntermediateOutputPath)$(Configuration)\self-contained\</IntermediateOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SMBLibrary" Version="1.5.8.1" />
+    <None Update="LICENSE.*.txt" TargetPath="Protocol/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- SDK 已向引用方提供启动程序、deps、runtimeconfig 和许可。
+       仅补充工具程序集和 NuGet 运行时程序集，避免重复收集 apphost 和整套 .NET 运行时。 -->
+  <Target Name="IncludeSmbReaderAssemblies" BeforeTargets="GetCopyToOutputDirectoryItems;GetCopyToPublishDirectoryItems"
+          DependsOnTargets="ResolvePackageAssets" Condition="'$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <_ReaderAssembly Include="$(TargetPath)" />
+      <_ReaderAssembly Include="@(RuntimeCopyLocalItems)" Condition="'%(RuntimeCopyLocalItems.CopyLocal)' == 'true'" />
+      <AllItemsFullPathWithTargetPath Include="@(_ReaderAssembly)" TargetPath="%(Filename)%(Extension)"
+                                     CopyToOutputDirectory="PreserveNewest" />
+      <AllPublishItemsFullPathWithTargetPath Include="@(_ReaderAssembly)" TargetPath="%(Filename)%(Extension)"
+                                            CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

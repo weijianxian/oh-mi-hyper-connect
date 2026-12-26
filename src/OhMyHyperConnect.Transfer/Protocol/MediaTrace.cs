@@ -26,6 +26,8 @@ internal sealed class MediaTrace : EventSource
             XiaomiCameraHardware.CommandService => "CameraCommand",
             XiaomiCameraHardware.PeerService => "CameraMedia",
             XiaomiLyraProtocol.CastService => "CAST",
+            XiaomiRemoteFileControl.Service => "DistributedFile",
+            XiaomiRemoteFileControl.IndexService => "DistributedFileServer",
             XiaomiLyraProtocol.SharedChannelService => "SharedChannel",
             XiaomiLyraProtocol.NetworkingService => "Networking",
             XiaomiLyraProtocol.RecentAppsService => "RecentApps",

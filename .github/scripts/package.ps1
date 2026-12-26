@@ -35,7 +35,14 @@ dotnet publish $project -c Release -r win-x64 --self-contained true -o $publishD
 & "$PSScriptRoot/check-package.ps1" -PublishDir $publishDir
 
 $portable = Join-Path $outputDir "$asset-portable.zip"
-[IO.Compression.ZipFile]::CreateFromDirectory($publishDir, $portable)
+$temporaryZip = Join-Path $outputDir ([IO.Path]::GetRandomFileName())
+try {
+    [IO.Compression.ZipFile]::CreateFromDirectory($publishDir, $temporaryZip)
+    [IO.File]::Move($temporaryZip, $portable, $true)
+}
+finally {
+    [IO.File]::Delete($temporaryZip)
+}
 
 dotnet build installer/windows/OhMyHyperConnect.wixproj -c Release -o $outputDir `
     "-p:AppPublishDir=$publishDir"

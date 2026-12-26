@@ -36,6 +36,7 @@ internal static partial class DeviceCard
 
         var card = Card(Stack(0,
             header,
+            Feature("\uE8B7", "手机文件", model, nameof(model.RemoteFileStatus), RemoteFileWindow.CreateButton(owner, model)),
             Feature("\uE7F4", "投屏", model, nameof(model.ScreenStatus), screen),
             Feature("\uE722", "手机相机", model, nameof(model.CameraStatus), CameraWindow.CreateButton(owner, model)),
             Feature("\uE774", "应用接力", model, nameof(model.RelayStatus), AppRelayView.Create(owner, model)),

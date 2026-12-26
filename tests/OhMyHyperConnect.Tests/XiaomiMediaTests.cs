@@ -63,6 +63,41 @@ public sealed class XiaomiMediaTests
         Assert.Throws<InvalidDataException>(() => reader.Read(_key, Piece(frame, 0, 1)));
     }
 
+    [TestMethod]
+    public void LegacyRemoteFileEndAcceptsOnlyASmallAuthenticatedSingleFrame()
+    {
+        var reader = new XiaomiLyraMedia.Reader();
+        Assert.Throws<InvalidDataException>(() =>
+            reader.Read(_key, Piece([1, 2, 3], 0, 1)));
+
+        var packet = reader.Read(_key, Piece([1, 2, 3], 0, 1), true, out bool legacyEnd);
+        Assert.IsNull(packet);
+        Assert.IsTrue(legacyEnd);
+
+        var large = RandomNumberGenerator.GetBytes(101);
+        Assert.Throws<InvalidDataException>(() =>
+            reader.Read(_key, Piece(large, 0, 1), true, out _));
+        Assert.IsNull(reader.Read(_key, Piece([1, 2, 3], 0, 2), true, out bool fragmentedEnd));
+        Assert.IsFalse(fragmentedEnd);
+
+        var valid = XiaomiLyraMedia.ApplicationData("数据"u8);
+        Assert.IsNotNull(reader.Read(_key, Piece(valid, 0, 1), true, out bool validEnd));
+        Assert.IsFalse(validEnd);
+    }
+
+    [TestMethod]
+    public void RemoteFileCompletionTerminalKeepsItsPacketIdInLegacyReadMode()
+    {
+        var reader = new XiaomiLyraMedia.Reader();
+        var state = XiaomiClipboardImageFrames.Event(7, XiaomiClipboardImageFrames.Completed);
+
+        var completed = reader.Read(_key, XiaomiLyraMedia.Encrypt(_key, state), true, out bool legacyEnd);
+        Assert.IsNotNull(completed);
+        Assert.AreEqual((ushort)2, completed.Kind);
+        Assert.AreEqual(7u, completed.Id);
+        Assert.IsFalse(legacyEnd);
+    }
+
     private byte[] Piece(ReadOnlySpan<byte> data, ushort index, ushort count)
     {
         var packet = XiaomiLyraMedia.Encrypt(_key, data);

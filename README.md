@@ -79,5 +79,6 @@ git push origin v1.0.0
 - [ceynri/micloud-cli](https://github.com/ceynri/micloud-cli) 提供小米云笔记和录音的接口字段、分页与下载流程参考。
 - [Bouncy Castle for C#](https://github.com/bcgit/bc-csharp) 为高级数据保护和媒体分块读取提供密码算法实现，采用 MIT 许可。
 - [System.IO.Hashing](https://github.com/dotnet/runtime/tree/main/src/libraries/System.IO.Hashing) 用于核对云服务记录密钥的 CRC32，采用 MIT 许可。
+- [TalAloni/SMBLibrary](https://github.com/TalAloni/SMBLibrary) 1.5.8.1 为独立的 SmbReader 工具提供手机共享目录只读访问，采用 [LGPL-3.0-or-later](src/SmbReader/LICENSE.SMBLibrary.txt)。
 - [mirrorpulse/cfsharp](https://github.com/mirrorpulse/cfsharp) 提供 Windows Cloud Files API 的 C# 封装和按需同步示例。
 - [WiX Toolset](https://github.com/wixtoolset/wix) 用于生成 Windows Installer 安装包。
