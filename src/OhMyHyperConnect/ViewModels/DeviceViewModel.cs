@@ -9,6 +9,7 @@ internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
 [WinRT.GeneratedBindableCustomProperty([
     nameof(DeviceName), nameof(ClipboardEnabled), nameof(ClipboardStatus), nameof(CanToggleClipboard),
     nameof(NotificationsEnabled), nameof(NotificationStatus), nameof(CanToggleNotifications),
+    nameof(CameraStatus), nameof(CameraAction), nameof(CanToggleCamera),
     nameof(ScreenStatus), nameof(ScreenAction), nameof(CanToggleScreen), nameof(IsScreenConnecting)
 ], [])]
 public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session,
@@ -76,7 +77,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     [NotifyPropertyChangedFor(nameof(CanToggleScreen), nameof(IsScreenConnecting), nameof(ScreenAction), nameof(ScreenStatus))]
     internal partial ScreenPhase Screen { get; private set; }
 
-    public bool CanToggleScreen => !_disposed && Screen != ScreenPhase.Stopping;
+    public bool CanToggleScreen => !_disposed && Screen != ScreenPhase.Stopping && Camera == CameraPhase.Idle;
     public bool IsScreenConnecting => Screen == ScreenPhase.Connecting;
 
     public string ScreenAction => Screen switch
@@ -91,12 +92,13 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         ScreenPhase.Connecting => "正在连接，请留意手机上的确认提示",
         ScreenPhase.Playing => "正在投屏",
         ScreenPhase.Stopping => "正在结束…",
+        _ when Camera != CameraPhase.Idle => "结束相机预览后可投屏",
         _ => _screenError ?? "在电脑上查看和控制手机"
     };
 
     internal void StartScreen(Action<ReadOnlyMemory<byte>> display)
     {
-        if (_disposed || Screen != ScreenPhase.Idle) return;
+        if (_disposed || Screen != ScreenPhase.Idle || Camera != CameraPhase.Idle) return;
         _screenError = null;
         Screen = ScreenPhase.Connecting;
         _screenWork = MirrorAsync(display);
@@ -144,8 +146,10 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         CanToggleClipboard = false;
         OnPropertyChanged(nameof(CanToggleNotifications));
         OnPropertyChanged(nameof(CanToggleScreen));
+        OnPropertyChanged(nameof(CanToggleCamera));
         StopScreen();
+        StopCamera();
         await session.DisposeAsync();
-        await Task.WhenAll(_clipboardWork, _notificationWork, _screenWork);
+        await Task.WhenAll(_clipboardWork, _notificationWork, _screenWork, _cameraWork);
     }
 }

@@ -605,8 +605,9 @@ public sealed partial class LyraLoopbackTests : IDisposable
         Assert.AreEqual(NetworkingSlot, body[0]);
         var device = NetworkingEnvelope.Parser.ParseFrom(auth.Decrypt(body.AsSpan(1)).AsSpan(1)).Sync.Device;
         Assert.AreEqual(published, device.Services.Any(item => item.Name == "miLyraShare"));
+        Assert.IsFalse(device.Services.Any(item => item.Name is "cameraP2P" or "distributedHardware" or "cameraCommand"));
         var cast = device.Services.SingleOrDefault(item => item.App == "com.xiaomi.mirror" && item.Name == "cast");
-        if (published) Assert.IsNull(cast);
+        if (published) Assert.AreEqual(1, device.Services.Count);
         else CollectionAssert.AreEqual(new byte[] { 1, 0, 0x40, 0x10 }, cast!.Data.ToByteArray());
         Assert.AreEqual(client.FullId, device.FullId.ToStringUtf8());
         var capabilities = new NetworkDevice

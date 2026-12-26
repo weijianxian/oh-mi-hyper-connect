@@ -125,7 +125,8 @@ internal sealed partial class XiaomiLyraClient
     private Task AdvertiseNotificationsAsync(bool enable, CancellationToken token)
     {
         // 回复对端设备同步请求和剪贴板查询时可能同时序列化服务列表，发布后不再修改快照。
-        _ownDevice = XiaomiLyraProtocol.WithNotifications(_ownDevice, enable);
+        lock (_channelsGate)
+            _ownDevice = XiaomiLyraProtocol.WithNotifications(_ownDevice, enable);
         return SendDeviceInfoAsync(token);
     }
 

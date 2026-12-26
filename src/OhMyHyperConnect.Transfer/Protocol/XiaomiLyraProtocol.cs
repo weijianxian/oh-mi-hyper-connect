@@ -322,6 +322,9 @@ internal static class XiaomiLyraProtocol
             if (account.DeviceType == PcDeviceType)
                 device.Services.Add(DeviceService("com.xiaomi.mirror", "RecentApps", [1]));
             device.Services.Add(DeviceService("pcmanager", "universalClipboard", [1]));
+            // 元数据版本和接力入口常驻，相机的三项服务随预览一同发布和撤销。
+            device.Services.Add(DeviceService("com.milink.service", "publicMetadataVersion", [0, 0]));
+            device.Services.Add(DeviceService("com.milink.service", "miHandoff"));
         }
         return device;
     }

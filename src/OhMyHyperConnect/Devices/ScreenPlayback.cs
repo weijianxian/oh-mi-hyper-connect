@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using Microsoft.UI.Xaml.Controls;
+using OhMyHyperConnect.Diagnostics;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 
@@ -14,6 +15,8 @@ internal abstract class ScreenPlayback<T>(int capacity, BoundedChannelFullMode f
     private MediaSource? _source;
     private MediaPlayerElement? _element;
     private int _failed;
+    private long _supplied;
+    private long _rendered;
     protected MediaPlayer? Player { get; private set; }
     protected readonly Channel<T> Frames = Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
     {
@@ -59,6 +62,7 @@ internal abstract class ScreenPlayback<T>(int capacity, BoundedChannelFullMode f
             Player.Source = _source;
         }
         Player.Play();
+        DiagnosticLog.Info("Playback", $"{typeof(T).Name} Play");
     }
 
     protected abstract MediaStreamSample CreateSample(T frame);
@@ -83,7 +87,11 @@ internal abstract class ScreenPlayback<T>(int capacity, BoundedChannelFullMode f
                     request.ReportSampleProgress(0);
                 entered = true;
                 var frame = await ReadFrameAsync(request).ConfigureAwait(false);
-                request.Sample = CreateSample(frame);
+                var sample = CreateSample(frame);
+                request.Sample = sample;
+                _supplied++;
+                if (DiagnosticLog.Enabled && (_supplied <= 3 || _supplied % 120 == 0))
+                    DiagnosticLog.Info("Playback", $"{typeof(T).Name} supplied={_supplied} ptsMs={sample.Timestamp.TotalMilliseconds:F1} key={sample.KeyFrame} discontinuous={sample.Discontinuous}");
             }
             finally
             {
@@ -94,8 +102,9 @@ internal abstract class ScreenPlayback<T>(int capacity, BoundedChannelFullMode f
         {
             // 停止、静音或切换尺寸时，以空样本结束尚未完成的请求。
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            DiagnosticLog.Warning("Playback", $"{typeof(T).Name} sample {error.GetType().Name} hr=0x{error.HResult:X8}");
             Fail();
         }
         finally
@@ -124,12 +133,25 @@ internal abstract class ScreenPlayback<T>(int capacity, BoundedChannelFullMode f
         }
     }
 
-    private void SampleRendered(MediaStreamSource sender, MediaStreamSourceSampleRenderedEventArgs args) =>
+    private void SampleRendered(MediaStreamSource sender, MediaStreamSourceSampleRenderedEventArgs args)
+    {
+        var count = Interlocked.Increment(ref _rendered);
+        if (DiagnosticLog.Enabled && (count <= 3 || count % 120 == 0))
+            DiagnosticLog.Info("Playback", $"{typeof(T).Name} rendered={count}");
         OnRendered();
+    }
 
-    private void Closed(MediaStreamSource sender, MediaStreamSourceClosedEventArgs args) => Fail();
+    private void Closed(MediaStreamSource sender, MediaStreamSourceClosedEventArgs args)
+    {
+        DiagnosticLog.Warning("Playback", $"{typeof(T).Name} closed={args.Request.Reason}");
+        Fail();
+    }
 
-    private void MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args) => Fail();
+    private void MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+    {
+        DiagnosticLog.Warning("Playback", $"{typeof(T).Name} failed={args.Error} hr=0x{args.ExtendedErrorCode?.HResult:X8}");
+        Fail();
+    }
 
     private void Fail()
     {
@@ -139,6 +161,7 @@ internal abstract class ScreenPlayback<T>(int capacity, BoundedChannelFullMode f
     public void Dispose()
     {
         Interlocked.Exchange(ref _failed, 1);
+        DiagnosticLog.Info("Playback", $"{typeof(T).Name} end supplied={_supplied} rendered={_rendered}");
         Complete();
         using var player = Player;
         using var source = _source;

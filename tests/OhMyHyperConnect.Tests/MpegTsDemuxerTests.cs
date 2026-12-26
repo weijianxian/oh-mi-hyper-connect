@@ -15,7 +15,8 @@ public sealed class MpegTsDemuxerTests
     private static readonly byte[] Predicted = [0, 0, 1, 0x41, 0x9a, 0x20];
     private static readonly byte[] KeyFrame = [.. Sps, .. Pps, .. Idr];
 
-    internal static byte[] SampleKeyFramePacket() => Packet(Pes(KeyFrame), 0);
+    internal static byte[] SampleKeyFramePacket(int counter = 0) => Packet(Pes(KeyFrame), counter);
+    internal static byte[] SamplePredictedPacket(int counter) => Packet(Pes(Predicted), counter);
 
     [TestMethod]
     [DataRow(1)]
@@ -140,6 +141,56 @@ public sealed class MpegTsDemuxerTests
     }
 
     [TestMethod]
+    public void RequestsRecoveryOnlyAfterSeeingVideoSlicesAndClearsItAtTheFirstDecodableIdr()
+    {
+        var frames = new List<H264Frame>();
+        var demuxer = new MpegTsDemuxer(frames.Add);
+        Assert.IsFalse(demuxer.NeedsKeyFrame);
+        demuxer.Push(Packet(Pes(Sps), 0));
+        Assert.IsFalse(demuxer.NeedsKeyFrame);
+        demuxer.Push(Packet(Pes(Idr), 1)); // 尚缺 PPS，无法解码。
+        Assert.IsTrue(demuxer.NeedsKeyFrame);
+        demuxer.Push(Packet(Pes(Pps), 2));
+        demuxer.Push(SamplePredictedPacket(3));
+        Assert.IsTrue(demuxer.NeedsKeyFrame);
+        Assert.AreEqual(0, frames.Count);
+
+        demuxer.Push(Packet(Pes(Idr), 4));
+        Assert.IsFalse(demuxer.NeedsKeyFrame);
+        Assert.IsTrue(frames.Single().Discontinuous);
+    }
+
+    [TestMethod]
+    [DataRow(CameraCodec.H264)]
+    [DataRow(CameraCodec.Hevc)]
+    public void CameraReportsMissingInitialAndLostReferenceFrames(CameraCodec codec)
+    {
+        byte[] parameters = codec == CameraCodec.H264 ? [.. Sps, .. Pps] :
+            [0, 0, 1, 0x40, 1, 0x80, 0, 0, 1, 0x42, 1, 0x80, 0, 0, 1, 0x44, 1, 0x80];
+        byte[] predicted = codec == CameraCodec.H264 ? Predicted : [0, 0, 1, 0x02, 1, 0x80];
+        byte[] key = codec == CameraCodec.H264 ? Idr : [0, 0, 1, 0x26, 1, 0x80];
+        var frames = new List<CameraFrame>();
+        var video = new CameraVideoReader(codec, 1280, 720, frames.Add);
+        video.RequireKeyFrame();
+        video.ResetParameters();
+        video.Read(parameters, null);
+        Assert.IsFalse(video.NeedsKeyFrame);
+        video.Read(predicted, null);
+        Assert.IsTrue(video.NeedsKeyFrame);
+        video.Read(key, null);
+        Assert.IsFalse(video.NeedsKeyFrame);
+
+        video.RequireKeyFrame();
+        Assert.IsTrue(video.NeedsKeyFrame);
+        video.Read(predicted, null);
+        Assert.IsTrue(video.NeedsKeyFrame);
+        video.Read(key, null);
+        Assert.IsFalse(video.NeedsKeyFrame);
+        Assert.AreEqual(2, frames.Count);
+        Assert.IsTrue(frames.All(frame => frame.IsKeyFrame && frame.Discontinuous));
+    }
+
+    [TestMethod]
     public void WaitsForIdrAndRestoresSeparateParameterSets()
     {
         var frames = new List<H264Frame>();
@@ -249,8 +300,11 @@ public sealed class MpegTsDemuxerTests
         var damaged = Pes([.. Predicted, .. new byte[400]]);
         demuxer.Push(Packet(damaged[..184], 1));
         demuxer.Push(Packet(damaged[368..], 3, start: false));
+        Assert.IsTrue(demuxer.NeedsKeyFrame);
         demuxer.Push(Packet(Pes(Predicted), 4));
+        Assert.IsTrue(demuxer.NeedsKeyFrame);
         demuxer.Push(Packet(Pes(Idr), 5));
+        Assert.IsFalse(demuxer.NeedsKeyFrame);
 
         Assert.AreEqual(2, frames.Count);
         Assert.IsTrue(frames[1].Discontinuous);

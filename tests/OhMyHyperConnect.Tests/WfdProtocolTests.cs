@@ -275,6 +275,22 @@ public sealed class WfdProtocolTests
     }
 
     [TestMethod]
+    public void PlayerAndRtpLossShareAnIdrIntervalWithinOneStream()
+    {
+        var rtp = new WfdRtp(Sender.Address, null);
+        Assert.IsTrue(rtp.TryRead(Sender, Packet(1), 0, out _, out _));
+        Assert.IsTrue(rtp.TryRequestRecovery(100));
+        Assert.IsTrue(rtp.TryRead(Sender, Packet(3), 110, out _, out var second));
+        Assert.IsFalse(second);
+        Assert.IsFalse(rtp.TryRequestRecovery(699));
+        Assert.IsTrue(rtp.TryRead(Sender, Packet(5), 700, out _, out var third));
+        Assert.IsTrue(third);
+        Assert.IsFalse(rtp.TryRequestRecovery(701));
+        Assert.IsTrue(rtp.TryRequestRecovery(1300));
+        Assert.IsTrue(new WfdRtp(Sender.Address, null).TryRequestRecovery(1301));
+    }
+
+    [TestMethod]
     public void RtcpRequiresACompleteSenderReportFromTheNegotiatedPort()
     {
         var rtp = new WfdRtp(Sender.Address, "RTP/AVP/UDP;unicast;server_port=5000-5001");

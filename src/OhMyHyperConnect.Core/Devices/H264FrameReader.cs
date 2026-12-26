@@ -14,17 +14,21 @@ internal sealed class H264FrameReader(Action<H264Frame> onFrame)
     private byte[] _sps = [];
     private byte[] _pps = [];
     private (int Width, int Height) _size;
-    private bool _needsKeyFrame = true;
+    private bool _waitingForKeyFrame = true;
+    private bool _sawPicture;
     private long? _previousPts;
     private long _clock = -1;
 
-    public void RequireKeyFrame() => _needsKeyFrame = true;
+    // 首次选择 PID 和单独收到参数集时也在等待 IDR。见过视频切片才需要反馈恢复。
+    public bool NeedsKeyFrame => _sawPicture && _waitingForKeyFrame;
+
+    public void RequireKeyFrame() => _waitingForKeyFrame = true;
 
     public void ResetParameters()
     {
         _sps = [];
         _pps = [];
-        _needsKeyFrame = true;
+        RequireKeyFrame();
     }
 
     // WFD 每个视频 PES 携带一个访问单元。参数集也可能单独发送。
@@ -48,8 +52,9 @@ internal sealed class H264FrameReader(Action<H264Frame> onFrame)
             int type = data[header] & 0x1f;
             if (type is 1 or 5)
             {
+                _sawPicture = true;
                 bool keyFrame = type == 5;
-                if (_sps.Length == 0 || _pps.Length == 0 || (_needsKeyFrame && !keyFrame))
+                if (_sps.Length == 0 || _pps.Length == 0 || (_waitingForKeyFrame && !keyFrame))
                     return;
                 // 保留同一画面的所有切片。在 AUD 之后按 SPS、PPS 的顺序补齐参数集。
                 byte[] frame;
@@ -129,8 +134,8 @@ internal sealed class H264FrameReader(Action<H264Frame> onFrame)
         _clock = _clock < 0 ? 0 : _clock + interval;
         var timestamp = TimeSpan.FromSeconds((double)_clock / ClockRate);
         var duration = TimeSpan.FromSeconds((double)interval / ClockRate);
-        var frame = new H264Frame(data, _size.Width, _size.Height, timestamp, duration, keyFrame, _needsKeyFrame);
-        _needsKeyFrame = false;
+        var frame = new H264Frame(data, _size.Width, _size.Height, timestamp, duration, keyFrame, _waitingForKeyFrame);
+        _waitingForKeyFrame = false;
         onFrame(frame);
     }
 }

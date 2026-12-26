@@ -125,10 +125,9 @@ internal sealed partial class XiaomiLyraClient
             if (decoded is not { Kind: 5, Value: var frame } || frame.Slot != logical.Local ||
                 logical.Phase != 3 || logical.Auth is not { Complete: true } auth) continue;
 
-            // mi-hyperconnect-lite 5aeb69f (MIT) actor/data.rs。部分 HyperOS 的端口应答
-            // 带明文标志。仅在已认证的出站协商中读取本次请求的端口，沿用认证地址与本机生成的密钥。
-            if (!frame.Encrypted && logical.Service is not
-                (XiaomiLyraProtocol.ShareTransferService or XiaomiLyraProtocol.CastService)) continue;
+            // 仅在已认证的出站协商中读取本次请求的端口，沿用认证地址与本机生成的媒体密钥。
+            MediaTrace.Log.Service(logical.Service, $"<- SDK encrypted={frame.Encrypted} bytes={frame.Payload.Length}");
+            if (!frame.Encrypted && !CanUsePlainPortReply(logical)) continue;
             var clear = frame.Encrypted ? auth.Decrypt(frame.Payload) : frame.Payload;
             if (clear.Length < 16 || clear[2] != 3) continue;
             if (!frame.Encrypted && (clear[0] != 16 || clear[3] != 16 ||
@@ -150,6 +149,13 @@ internal sealed partial class XiaomiLyraClient
             return port;
         }
     }
+
+    private bool CanUsePlainPortReply(XiaomiLogical logical) => logical.Service switch
+    {
+        XiaomiLyraProtocol.ShareTransferService or XiaomiLyraProtocol.CastService or
+            XiaomiCameraHardware.MetadataService or XiaomiCameraHardware.CommandService => true,
+        _ => false
+    };
 
     async Task SendSdkDataAsync(
         XiaomiLogical logical, byte[] encrypted, CancellationToken cancellationToken)

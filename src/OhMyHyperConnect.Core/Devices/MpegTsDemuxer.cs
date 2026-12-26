@@ -11,6 +11,7 @@ public sealed class MpegTsDemuxer
     private const int PacketSize = 188;
     private static ReadOnlySpan<byte> PesStartCode => [0, 0, 1];
     private readonly PesStream _video;
+    private readonly H264FrameReader? _h264;
     private PesStream? _audio;
     private readonly Dictionary<int, (int Counter, int Length, int LastOffset)> _partialPrefixes = [];
 
@@ -18,8 +19,8 @@ public sealed class MpegTsDemuxer
 
     public MpegTsDemuxer(Action<H264Frame> onFrame, ScreenAudioHandler? onAudio)
     {
-        var video = new H264FrameReader(onFrame);
-        _video = new PesStream(true, video.Read, video.RequireKeyFrame, video.ResetParameters);
+        _h264 = new H264FrameReader(onFrame);
+        _video = new PesStream(true, _h264.Read, _h264.RequireKeyFrame, _h264.ResetParameters);
         SetAudioHandler(onAudio);
     }
 
@@ -28,6 +29,9 @@ public sealed class MpegTsDemuxer
     {
         _video = new PesStream(true, onVideoPes, onLoss, onStreamChanged, includeHeader: true);
     }
+
+    /// <summary>内置 H.264 解析器的恢复需求。使用完整 PES 回调时由外部视频解析器提供。</summary>
+    public bool NeedsKeyFrame => _h264?.NeedsKeyFrame == true;
 
     /// <summary>与 Push 串行调用。静音时丢弃未完成的音频 PES 和 AAC 帧，恢复时等新的 PES 起点。</summary>
     public void SetAudioHandler(ScreenAudioHandler? onAudio)

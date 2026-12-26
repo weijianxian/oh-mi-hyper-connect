@@ -244,6 +244,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_shutdown != null, this);
+            if (!_cameraTask.IsCompleted) return Task.FromResult<string?>("请先结束这台手机的相机预览。");
             if (_screenStop != null && !_screenTask.IsCompleted) return _screenTask;
             _screenStop?.Dispose();
             _screenInput = null;
@@ -345,7 +346,8 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
             StopClipboard();
             StopNotifications();
             StopScreen();
-            _shutdown = Task.WhenAll(_clipboardTask, _notificationTask, _screenTask, StopQueriesAsync());
+            StopCamera();
+            _shutdown = Task.WhenAll(_clipboardTask, _notificationTask, _screenTask, _cameraTask, StopQueriesAsync());
             return new ValueTask(_shutdown);
         }
     }

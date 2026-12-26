@@ -16,6 +16,35 @@ public sealed class WfdLoopbackTests
     private const string Session = "Session: screen-1";
 
     [TestMethod]
+    public void ReceiveSocketsExclusivelyBindWildcardForBothAddressFamilies()
+    {
+        foreach (var local in new[] { IPAddress.Loopback, IPAddress.IPv6Loopback })
+        {
+            var (rtp, rtcp) = WfdReceiver.BindPair(local);
+            using (rtp)
+            using (rtcp)
+            {
+                var wildcard = local.AddressFamily == AddressFamily.InterNetworkV6
+                    ? IPAddress.IPv6Any : IPAddress.Any;
+                Assert.AreEqual(wildcard, ((IPEndPoint)rtp.LocalEndPoint!).Address);
+                Assert.AreEqual(wildcard, ((IPEndPoint)rtcp.LocalEndPoint!).Address);
+                var rtpPort = ((IPEndPoint)rtp.LocalEndPoint!).Port;
+                var rtcpPort = ((IPEndPoint)rtcp.LocalEndPoint!).Port;
+                Assert.AreEqual(0, rtpPort % 2);
+                Assert.AreEqual(rtpPort + 1, rtcpPort);
+                foreach (var socket in new[] { rtp, rtcp })
+                {
+                    Assert.IsTrue(socket.ExclusiveAddressUse);
+                    using var other = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                    var endpoint = new IPEndPoint(local, ((IPEndPoint)socket.LocalEndPoint!).Port);
+                    var error = Assert.Throws<SocketException>(() => other.Bind(endpoint));
+                    Assert.IsTrue(error.SocketErrorCode is SocketError.AccessDenied or SocketError.AddressAlreadyInUse);
+                }
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task InvalidHandshakeReportsTheNegotiationStage()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -94,6 +123,119 @@ public sealed class WfdLoopbackTests
             Assert.IsTrue(frame.IsKeyFrame);
             Assert.AreEqual((1280, 720), (frame.Width, frame.Height));
             Assert.AreEqual(0, mapped.Available);
+            await wire.WriteAsync($"TEARDOWN {Url} RTSP/1.0", 21, Session, "", token);
+            await ExpectAsync(wire, Ok, 21, token);
+            await receiver.WaitAsync(token);
+        }
+        finally
+        {
+            await deadline.CancelAsync();
+            await receiver.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    [TestMethod]
+    public async Task ContinuousRtpRequestsNewKeyFrameWhenTheDecoderDropsAnInterFrame()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        using var rtp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var rtcp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        int delivered = 0;
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Deliver(ReadOnlyMemory<byte> data)
+        {
+            Assert.AreEqual(188, data.Length);
+            if (++delivered == 10) recovered.TrySetResult();
+        }
+        // 第七包交付时模拟播放队列已满。没有 RTP 序号缺口，恢复请求必须来自消费端。
+        var receiver = WfdReceiver.RunAsync(IPAddress.Loopback, IPAddress.Loopback,
+            ((IPEndPoint)server.LocalEndpoint).Port, Deliver, token, needsKeyFrame: () => delivered is >= 7 and < 10);
+        try
+        {
+            using var source = await server.AcceptTcpClientAsync(token);
+            var stream = source.GetStream();
+            var wire = new WfdRtsp(stream);
+            var port = await NegotiateAsync(stream, wire, ((IPEndPoint)rtp.Client.LocalEndPoint!).Port,
+                ((IPEndPoint)rtcp.Client.LocalEndPoint!).Port, token);
+            var media = new IPEndPoint(IPAddress.Loopback, port);
+            for (ushort i = 1; i <= 9; i++)
+                await rtp.SendAsync(WfdProtocolTests.Packet(i), media, token);
+            var request = await ExpectAsync(wire, $"SET_PARAMETER {Url} RTSP/1.0", 5, token);
+            Assert.AreEqual("wfd_idr_request\r\n", request.Body);
+            await wire.WriteAsync(Ok, 5, Session, "", token);
+            var key = WfdProtocolTests.Packet(10);
+            MpegTsDemuxerTests.SampleKeyFramePacket().CopyTo(key, 12);
+            await rtp.SendAsync(key, media, token);
+            await recovered.Task.WaitAsync(token);
+            await wire.WriteAsync($"TEARDOWN {Url} RTSP/1.0", 21, Session, "", token);
+            await ExpectAsync(wire, Ok, 21, token);
+            await receiver.WaitAsync(token);
+        }
+        finally
+        {
+            await deadline.CancelAsync();
+            await receiver.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    [TestMethod]
+    public async Task MissingFirstIdrAndLossDuringRecoveryBothRequestNewKeyFrames()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        using var rtp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var rtcp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var states = Channel.CreateUnbounded<(bool Waiting, int Frames)>();
+        int frames = 0;
+        var demuxer = new MpegTsDemuxer(_ => frames++);
+        void Deliver(ReadOnlyMemory<byte> data)
+        {
+            demuxer.Push(data.Span);
+            states.Writer.TryWrite((demuxer.NeedsKeyFrame, frames));
+        }
+        var receiver = WfdReceiver.RunAsync(IPAddress.Loopback, IPAddress.Loopback,
+            ((IPEndPoint)server.LocalEndpoint).Port, Deliver, token, needsKeyFrame: () => demuxer.NeedsKeyFrame);
+        try
+        {
+            using var source = await server.AcceptTcpClientAsync(token);
+            var stream = source.GetStream();
+            var wire = new WfdRtsp(stream);
+            var beforePlay = Environment.TickCount64;
+            var port = await NegotiateAsync(stream, wire, ((IPEndPoint)rtp.Client.LocalEndPoint!).Port,
+                ((IPEndPoint)rtcp.Client.LocalEndPoint!).Port, token);
+            var media = new IPEndPoint(IPAddress.Loopback, port);
+            async Task SendAsync(ushort sequence, byte[] ts, bool waiting, int expectedFrames)
+            {
+                var packet = WfdProtocolTests.Packet(sequence);
+                ts.CopyTo(packet, 12);
+                await rtp.SendAsync(packet, media, token);
+                Assert.AreEqual((waiting, expectedFrames), await states.Reader.ReadAsync(token));
+            }
+
+            // 首个 RTP 就是 P 帧。PLAY 已发过一次 IDR，冷却结束后即使没有新包也应补发。
+            await SendAsync(10, MpegTsDemuxerTests.SamplePredictedPacket(0), true, 0);
+            var first = await ExpectAsync(wire, $"SET_PARAMETER {Url} RTSP/1.0", 5, token);
+            Assert.AreEqual("wfd_idr_request\r\n", first.Body);
+            Assert.IsTrue(Environment.TickCount64 - beforePlay >= 600);
+            await wire.WriteAsync(Ok, 5, Session, "", token);
+            await SendAsync(11, MpegTsDemuxerTests.SampleKeyFramePacket(1), false, 1);
+
+            // 丢失序号 12 和视频 PID 的连续计数 2。限频期间只有解复用器知道预测链已断。
+            await SendAsync(13, MpegTsDemuxerTests.SamplePredictedPacket(3), true, 1);
+            await SendAsync(14, MpegTsDemuxerTests.SamplePredictedPacket(4), true, 1);
+            var next = await ExpectAsync(wire, $"SET_PARAMETER {Url} RTSP/1.0", 6, token);
+            Assert.AreEqual("wfd_idr_request\r\n", next.Body);
+            await SendAsync(15, MpegTsDemuxerTests.SampleKeyFramePacket(5), false, 2);
+
+            // RTP 连续但 TS 计数跳号，补发到期前收到 IDR，撤销已经排队的请求。
+            await SendAsync(16, MpegTsDemuxerTests.SamplePredictedPacket(7), true, 2);
+            await SendAsync(17, MpegTsDemuxerTests.SampleKeyFramePacket(8), false, 3);
+            await Task.Delay(700, token);
             await wire.WriteAsync($"TEARDOWN {Url} RTSP/1.0", 21, Session, "", token);
             await ExpectAsync(wire, Ok, 21, token);
             await receiver.WaitAsync(token);

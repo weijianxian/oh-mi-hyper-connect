@@ -314,6 +314,7 @@ public sealed partial class MainViewModel(
             var id = added.Device.StableId;
             var previousSession = Task.WhenAll(_disconnecting.Where(item => item.StableId == id).Select(item => item.Work));
             added.RestoreNotifications(DeviceChoices.FirstOrDefault(item => item.StableId == id), previousSession);
+            added.SetPreviousCameraSession(previousSession);
         }
         DeviceCards = current;
     }

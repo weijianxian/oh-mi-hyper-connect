@@ -20,7 +20,8 @@ internal sealed class WfdRtp
     private PortCandidate? _candidate;
     private uint? _source;
     private ushort _nextSequence;
-    private long? _lastRecovery;
+    private long _nextRecovery;
+    private long _feedbackAfter;
 
     // RFC 2326 §12.39 的 server_port 是手机接收端口。探测目标与实际入站源端口分别保存。
     internal IPEndPoint? RtpEndpoint { get; }
@@ -100,11 +101,7 @@ internal sealed class WfdRtp
             // 按 16 位序号环计算，迟到和重复包不能回退已交付的 TS。
             var gap = unchecked((ushort)(sequence - _nextSequence));
             if (gap >= 0x8000) return false;
-            if (gap != 0 && (_lastRecovery is not long last || nowMs - last >= RecoveryIntervalMs))
-            {
-                requestIdr = true;
-                _lastRecovery = nowMs;
-            }
+            if (gap != 0) requestIdr = TryRequestRecovery(nowMs);
         }
         // 未声明 server_port 时仍由第一个有效包确定端口。交付后本次会话不再换端口。
         _rtpSourcePort = sender.Port;
@@ -112,6 +109,23 @@ internal sealed class WfdRtp
         _source = source;
         _nextSequence = unchecked((ushort)(sequence + 1));
         payload = ts;
+        return true;
+    }
+
+    // PLAY 和首包探测已经请求过 IDR。给在途关键帧留出时间，实际 RTP 跳号仍可立即处理。
+    internal void DeferFeedback(long nowMs) => _feedbackAfter = nowMs + RecoveryIntervalMs;
+
+    internal bool TryRequestFeedback(long nowMs, out int delayMs)
+    {
+        delayMs = (int)Math.Max(0, Math.Max(_feedbackAfter, _nextRecovery) - nowMs);
+        return delayMs == 0 && TryRequestRecovery(nowMs);
+    }
+
+    // 同一路视频的 RTP 缺包、解复用和播放器丢帧共用恢复间隔。
+    internal bool TryRequestRecovery(long nowMs)
+    {
+        if (nowMs < _nextRecovery) return false;
+        _nextRecovery = nowMs + RecoveryIntervalMs;
         return true;
     }
 

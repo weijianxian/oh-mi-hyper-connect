@@ -1,5 +1,5 @@
 // 参考 HyperClix 37d8b46 (MIT) crates/hyperclix-media/src/wfd/handlers.rs。
-// Copyright (c) 2026 linglitel，许可见 LICENSE.hyperclix.txt。仅实现投屏接收端的能力和会话。
+// Copyright (c) 2026 linglitel，许可见 LICENSE.hyperclix.txt。投屏和相机预览共用接收端会话。
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -7,7 +7,7 @@ using System.Text;
 namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
-    Func<WfdRtp, CancellationToken, ValueTask> prepareMedia)
+    Func<WfdRtp, CancellationToken, ValueTask> prepareMedia, string? cameraVideoFormats = null)
 {
     private readonly Dictionary<uint, string> _pending = [];
     private string _url = $"rtsp://{peer}/wfd1.0/streamid=0";
@@ -32,6 +32,8 @@ internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
             throw new InvalidDataException("投屏 RTSP 请求格式无效。");
 
         var method = start[0];
+        if (method is "OPTIONS" or "GET_PARAMETER" or "SET_PARAMETER" or "TEARDOWN")
+            MediaTrace.Log.Packet($"RTSP <- {method} seq={message.CSeq} body={message.Body.Length}");
         var header = message.Session is not null && _session is not null ? $"Session: {_session}" : null;
         var body = "";
         string? trigger = null;
@@ -48,6 +50,7 @@ internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
                 break;
         }
         await rtsp.WriteAsync("RTSP/1.0 200 OK", message.CSeq, header, body, token).ConfigureAwait(false);
+        MediaTrace.Log.Packet($"RTSP -> 200 seq={message.CSeq} body={body.Length}");
 
         if (method == "TEARDOWN")
         {
@@ -79,6 +82,7 @@ internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
             throw new InvalidDataException("投屏 RTSP 响应序号无效。");
         // 可选的 IDR 请求可能被拒绝或没有回执，不能让它们累积或中断播放。
         if (!_pending.Remove(message.CSeq, out var method)) return;
+        MediaTrace.Log.Packet($"RTSP <- {method} seq={message.CSeq} ok={status == "200"}");
         if (status != "200")
             throw new InvalidDataException($"投屏设备拒绝了 RTSP {method} 请求。");
 
@@ -89,6 +93,7 @@ internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
                 if (string.IsNullOrEmpty(_session))
                     throw new InvalidDataException("投屏设备未返回 RTSP 会话标识。");
                 Media = new WfdRtp(peer.Address, message.Transport);
+                MediaTrace.Log.Packet($"RTSP SETUP client={rtpPort}-{rtpPort + 1} server={Media.RtpEndpoint?.Port}-{Media.RtcpEndpoint?.Port}");
                 await prepareMedia(Media, token).ConfigureAwait(false);
                 await RequestAsync("PLAY", $"Session: {_session}", token).ConfigureAwait(false);
                 break;
@@ -106,6 +111,7 @@ internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
     {
         var url = method == "OPTIONS" ? "*" : _url;
         var sequence = ++_sequence;
+        MediaTrace.Log.Packet($"RTSP -> {method} seq={sequence} body={body.Length}");
         if (method is "OPTIONS" or "SETUP" or "PLAY" or "PAUSE")
             _pending.Add(sequence, method);
         return rtsp.WriteAsync($"{method} {url} RTSP/1.0", sequence, header, body, token);
@@ -166,7 +172,10 @@ internal sealed class WfdSession(WfdRtsp rtsp, IPEndPoint peer, int rtpPort,
             {
                 "wfd_audio_codecs" => "AAC 00000001 00",
                 "wfd_audio_codecs_v2" => "0 2 0 0",
-                "wfd_video_formats" => "28 00 03 1f 00000020 00000000 00000000 00 0000 0000 00 none none",
+                // 相机预览只通告本次 configure 确认的尺寸和对应的 SP 保护能力。
+                "wfd_video_formats" => cameraVideoFormats ??
+                    "28 00 03 1f 00000020 00000000 00000000 00 0000 0000 00 none none",
+                "wfd_content_SP_protection" when cameraVideoFormats != null => XiaomiCameraStream.ContentProtection,
                 "wfd_client_rtp_ports" => $"RTP/AVP/UDP;unicast {rtpPort} 0 mode=play",
                 "wfd_coupled_sink" => "00 none",
                 "wfd_connector_type" => "05",

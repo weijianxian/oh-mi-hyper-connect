@@ -18,7 +18,8 @@ internal static class WfdReceiver
 
     /// <summary>同步交付完整 MPEG-TS 包。回调返回后接收缓冲区会复用，异步使用前须复制。</summary>
     internal static async Task RunAsync(IPAddress localIp, IPAddress peerIp, int port,
-        Action<ReadOnlyMemory<byte>> onTransportStream, CancellationToken cancellationToken)
+        Action<ReadOnlyMemory<byte>> onTransportStream, CancellationToken cancellationToken,
+        string? cameraVideoFormats = null, Func<bool>? needsKeyFrame = null)
     {
         ArgumentNullException.ThrowIfNull(onTransportStream);
         cancellationToken.ThrowIfCancellationRequested();
@@ -28,21 +29,24 @@ internal static class WfdReceiver
         WfdSession? session = null;
         try
         {
+            MediaTrace.Log.Packet($"WFD connect port={port} camera={cameraVideoFormats != null}");
             deadline.CancelAfter(ConnectTimeout);
             await client.ConnectAsync(peer, deadline.Token).ConfigureAwait(false);
             deadline.CancelAfter(HandshakeTimeout);
 
             var local = (IPEndPoint)client.Client.LocalEndPoint!;
+            // 接收侧使用协议族通配地址。发现时选中的本机地址不一定等于手机实际路由
+            // 选中的出口地址，绑定到单一网卡会收不到 SETUP 之后发往另一地址的首个媒体包。
             var sockets = BindPair(local.Address);
             using var rtp = sockets.Rtp;
             using var rtcp = sockets.Rtcp;
             var rtsp = new WfdRtsp(client.GetStream());
             session = new WfdSession(rtsp, peer, ((IPEndPoint)rtp.LocalEndPoint!).Port,
-                (media, token) => ProbeAsync(rtp, rtcp, media, token));
+                (media, token) => ProbeAsync(rtp, rtcp, media, token), cameraVideoFormats);
 
             try
             {
-                await ReceiveAsync(rtsp, session, rtp, rtcp, onTransportStream, deadline)
+                await ReceiveAsync(rtsp, session, rtp, rtcp, onTransportStream, deadline, needsKeyFrame)
                     .ConfigureAwait(false);
             }
             finally
@@ -87,19 +91,24 @@ internal static class WfdReceiver
         _ => "已收到手机数据，但无法识别 RTP 视频包，请重新投屏。"
     };
 
-    private static (Socket Rtp, Socket Rtcp) BindPair(IPAddress address)
+    internal static (Socket Rtp, Socket Rtcp) BindPair(IPAddress localAddress)
     {
+        var address = localAddress.AddressFamily == AddressFamily.InterNetworkV6
+            ? IPAddress.IPv6Any : IPAddress.Any;
         for (var attempt = 1; ; attempt++)
         {
             var first = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
             Socket? second = null;
             try
             {
+                // 通配地址必须独占端口，避免具体网卡上已绑定的 CAST 通道截走媒体包。
+                first.ExclusiveAddressUse = true;
                 first.Bind(new IPEndPoint(address, 0));
                 var port = ((IPEndPoint)first.LocalEndPoint!).Port;
                 // 复用系统分配的首个端口，RTP 用偶数，RTCP 紧随其后。
                 var even = port % 2 == 0;
                 second = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                second.ExclusiveAddressUse = true;
                 second.Bind(new IPEndPoint(address, even ? port + 1 : port - 1));
                 var (rtp, rtcp) = even ? (first, second) : (second, first);
                 rtp.ReceiveBufferSize = 2 * 1024 * 1024;
@@ -145,15 +154,38 @@ internal static class WfdReceiver
     }
 
     private static async Task ReceiveAsync(WfdRtsp rtsp, WfdSession session, Socket rtp, Socket rtcp,
-        Action<ReadOnlyMemory<byte>> onTransportStream, CancellationTokenSource deadline)
+        Action<ReadOnlyMemory<byte>> onTransportStream, CancellationTokenSource deadline,
+        Func<bool>? needsKeyFrame)
     {
         using var pending = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         var token = pending.Token;
         var rtpBuffer = new byte[65536];
         var rtcpBuffer = new byte[65536];
-        var endpoint = rtp.LocalEndPoint!;
+        var endpoint = new IPEndPoint(
+            rtp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
         var started = false;
+        long received = 0, accepted = 0, bytes = 0;
+        long nextReport = 0;
         Task? retry = null;
+        Task? deferredRecovery = null;
+
+        ValueTask RecoverAsync(bool rtpLoss)
+        {
+            if (!rtpLoss && needsKeyFrame?.Invoke() != true)
+            {
+                deferredRecovery = null;
+                return ValueTask.CompletedTask;
+            }
+            // RTP 跳号已在 TryRead 限频。解码端的需求合并到一次到期复核，即使没有下一包也能补发。
+            if (!rtpLoss && !session.Media!.TryRequestFeedback(Environment.TickCount64, out var delay))
+            {
+                deferredRecovery ??= Task.Delay(delay, token);
+                return ValueTask.CompletedTask;
+            }
+            deferredRecovery = null;
+            MediaTrace.Log.Packet(rtpLoss ? "WFD IDR reason=RTP" : "WFD IDR reason=decoder");
+            return session.RequestIdrAsync(token);
+        }
 
         async Task<SocketReceiveFromResult> ReadUdpAsync(Socket socket, Memory<byte> buffer)
         {
@@ -186,6 +218,8 @@ internal static class WfdReceiver
                     { AwaitingSetup: true } => control,
                     { AwaitingPlay: true } => await Task.WhenAny(control, reports).ConfigureAwait(false),
                     _ when retry != null => await Task.WhenAny(control, reports, media, retry).ConfigureAwait(false),
+                    _ when deferredRecovery != null =>
+                        await Task.WhenAny(control, reports, deferredRecovery, media).ConfigureAwait(false),
                     _ => await Task.WhenAny(control, reports, media).ConfigureAwait(false),
                 };
                 token.ThrowIfCancellationRequested();
@@ -202,6 +236,8 @@ internal static class WfdReceiver
                     var wasPlaying = session.Playing;
                     if (!await session.HandleAsync(message, token).ConfigureAwait(false)) return;
                     started |= session.Playing;
+                    if (!session.Playing) deferredRecovery = null;
+                    if (session.Playing && !wasPlaying) session.Media!.DeferFeedback(Environment.TickCount64);
                     // 播放期间只让有效 TS 续期，暂停期间改由 RTSP 保活续期。
                     if (session.Playing && !wasPlaying && session.Media is { ReceivedMedia: false })
                     {
@@ -217,10 +253,17 @@ internal static class WfdReceiver
                 }
                 else if (ready == retry)
                 {
+                    MediaTrace.Log.Packet($"WFD retry probe + IDR received={received} accepted={accepted}");
                     // 手机可能在 PLAY 后才开始接收探测。仅补发一次，不延长首包期限。
                     retry = null;
                     await ProbeAsync(rtp, rtcp, session.Media!, token).ConfigureAwait(false);
                     await session.RequestIdrAsync(token).ConfigureAwait(false);
+                    session.Media!.DeferFeedback(Environment.TickCount64);
+                }
+                else if (ready == deferredRecovery)
+                {
+                    deferredRecovery = null;
+                    await RecoverAsync(false).ConfigureAwait(false);
                 }
                 else if (ready == reports)
                 {
@@ -235,13 +278,24 @@ internal static class WfdReceiver
                 {
                     var packet = await media.ConfigureAwait(false);
                     var sender = (IPEndPoint)packet.RemoteEndPoint;
+                    received++;
+                    var now = Environment.TickCount64;
                     if (session.Playing && session.Media!.TryRead(sender, rtpBuffer.AsMemory(0, packet.ReceivedBytes),
-                        Environment.TickCount64, out var payload, out var requestIdr))
+                        now, out var payload, out var requestIdr))
                     {
+                        accepted++;
+                        bytes += payload.Length;
+                        if (accepted == 1)
+                            MediaTrace.Log.Packet($"RTP first port={sender.Port} pt={rtpBuffer[1] & 127} payload={payload.Length}");
                         retry = null;
                         deadline.CancelAfter(MediaTimeout);
                         onTransportStream(payload);
-                        if (requestIdr) await session.RequestIdrAsync(token).ConfigureAwait(false);
+                        await RecoverAsync(requestIdr).ConfigureAwait(false);
+                    }
+                    if (now >= nextReport)
+                    {
+                        nextReport = now + 2000;
+                        MediaTrace.Log.Packet($"RTP received={received} accepted={accepted} bytes={bytes} peer={session.Media?.ReceivedFromPeer} expectedPort={session.Media?.ReceivedOnExpectedPort}");
                     }
                     media = ReadUdpAsync(rtp, rtpBuffer);
                 }
@@ -249,6 +303,7 @@ internal static class WfdReceiver
         }
         finally
         {
+            MediaTrace.Log.Packet($"WFD end playing={session.Playing} received={received} accepted={accepted} bytes={bytes}");
             await pending.CancelAsync().ConfigureAwait(false);
             await Task.WhenAll(control, media, reports).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }

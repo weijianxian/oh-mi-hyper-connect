@@ -22,6 +22,9 @@ internal sealed class MediaTrace : EventSource
         if (!IsEnabled()) return;
         var operation = service switch
         {
+            XiaomiCameraHardware.MetadataService => "CameraMetadata",
+            XiaomiCameraHardware.CommandService => "CameraCommand",
+            XiaomiCameraHardware.PeerService => "CameraMedia",
             XiaomiLyraProtocol.CastService => "CAST",
             XiaomiLyraProtocol.SharedChannelService => "SharedChannel",
             XiaomiLyraProtocol.NetworkingService => "Networking",
