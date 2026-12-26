@@ -23,7 +23,11 @@ internal static class XiaomiLyraProtocol
     internal const string PhoneClipboardService = "com.milink.service:universalClipboard";
     internal const string PcClipboardService = "pcmanager:universalClipboard";
     internal const string CastService = "com.xiaomi.mirror:cast";
+    internal const string SharedChannelService = "com.milink.service:shared_channel";
+    internal const uint SharedChannelTrust = 0x30;
     internal const uint MishareTrust = 48;
+    internal const uint SharedTrust = 0x28;
+    internal const uint SameGroupTrust = 0x30;
     internal const uint PcDeviceType = 4;
     internal const uint OtherPcDeviceType = 21;
     internal const uint WindowsSdkPlatform = 2;
@@ -127,13 +131,17 @@ internal static class XiaomiLyraProtocol
         return Mesh(2, outer.ToByteArray());
     }
 
-    internal static LogicalDecoded DecodeLogical(ReadOnlySpan<byte> packet)
+    internal static LogicalDecoded DecodeLogical(ReadOnlySpan<byte> packet) =>
+        TryDecodeLogical(packet) ?? throw new InvalidDataException("逻辑通道槽位超出范围。");
+
+    internal static LogicalDecoded? TryDecodeLogical(ReadOnlySpan<byte> packet)
     {
         var (kind, payload) = Unmesh(packet);
         if (kind != 2) throw new InvalidDataException($"unexpected Lyra logical mesh kind {kind}");
         var outer = LogicalOuter.Parser.ParseFrom(payload);
         var frame = outer.Envelope?.Frame
             ?? throw new InvalidDataException("Lyra logical frame is missing");
+        if (frame.Local > byte.MaxValue || frame.Remote > byte.MaxValue) return null;
         return new LogicalDecoded(
             (byte)frame.Local, (byte)frame.Remote, frame.Full, frame.Encrypted,
             frame.Body.Memory);
@@ -169,7 +177,7 @@ internal static class XiaomiLyraProtocol
     }
 
     internal static byte[] EncodeServiceSyncReply(
-        byte local, byte remote, uint full, string service, string uid)
+        byte local, byte remote, uint full, string service, string uid, uint trust = PairTrust)
     {
         var inner = new LogicalInner
         {
@@ -177,7 +185,7 @@ internal static class XiaomiLyraProtocol
             Sync = new LogicalSync
             {
                 TimeoutMs = 10_000,
-                Trust = PairTrust,
+                Trust = service == SharedChannelService ? SharedChannelTrust : trust,
                 Service = service,
                 UidFeature = ByteString.CopyFrom(BuildUidFeature(uid)),
             },

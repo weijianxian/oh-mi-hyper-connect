@@ -79,6 +79,7 @@ internal sealed partial class XiaomiLyraClient
         var body = inline?.Kind == 6 ? inline : null;
         while (true)
         {
+            var peerSlot = incoming.Remote;
             if (body is null)
             {
                 var packet = await incoming.ReadAsync(cancellationToken);
@@ -93,6 +94,9 @@ internal sealed partial class XiaomiLyraClient
                 }
                 if ((packet[0] >> 3) != 2) continue;
                 var decoded = XiaomiLyraProtocol.DecodeLogical(packet);
+                // 旧握手可以省略目标槽位。认证完成后，明文 Close 必须同时匹配双方槽位。
+                if (!decoded.Encrypted && !incoming.MatchesRoute(decoded, allowZeroSlots: incoming.Auth?.Complete != true))
+                    continue;
                 var clear = decoded.Encrypted
                     ? incoming.Auth?.Decrypt(decoded.Body.Span)
                         ?? throw new InvalidDataException("未认证的逻辑通道。")
@@ -100,10 +104,16 @@ internal sealed partial class XiaomiLyraClient
                 body = LogicalInner.Parser.ParseFrom(clear);
                 if (body.Kind is 1 or 2 or 3 && !decoded.Encrypted)
                     throw new InvalidDataException("设备的服务请求未加密。");
-                if (decoded.Local != 0 && (decoded.Encrypted || incoming.Auth?.Complete != true))
-                    incoming.Remote = decoded.Local;
+                if (decoded.Local != 0) peerSlot = decoded.Local;
             }
-            if (body.Kind == 4) throw new RemoteCancelledException();
+            if (body.Kind == 4)
+            {
+                Exception error = body.Close?.Reason is { } reason && reason != 0
+                    ? new XiaomiServiceRejectedException(incoming.Service, reason)
+                    : new RemoteCancelledException();
+                incoming.Complete(error);
+                throw error;
+            }
             if (body.Kind == 6 && incoming.Auth?.Complete != true && body.Auth is { } auth)
             {
                 if (incoming.Auth is null)
@@ -124,6 +134,7 @@ internal sealed partial class XiaomiLyraClient
                     }
                 }
                 var reply = incoming.Auth.HandleServer(auth.Payload.Span);
+                incoming.Remote = peerSlot;
                 if (reply is { Length: > 0 })
                     await _primary.SendAsync(
                         XiaomiLyraProtocol.EncodeAuthExchange(
@@ -147,12 +158,14 @@ internal sealed partial class XiaomiLyraClient
             else if (body.Kind == 1 && body.ServiceRequest is { } serviceRequest &&
                 incoming.Auth?.Complete == true)
             {
+                incoming.Remote = peerSlot;
                 await AcceptIncomingServiceAsync(incoming, serviceRequest, cancellationToken);
             }
             else if (body.Kind is 2 or 3 && incoming.Phase == 2)
             {
                 if (body.Ack?.StatusCode > 0 || body.ServiceResponse?.Status > 0)
                     throw new IOException("设备拒绝建立通道。");
+                incoming.Remote = peerSlot;
                 incoming.Phase = 3;
                 return;
             }

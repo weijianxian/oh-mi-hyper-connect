@@ -148,6 +148,26 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         }
     }
 
+    // 每次建链失败先释放该通道，业务请求在建链成功后只发一次。
+    private static async Task<T> OpenWithTrustAsync<T>(string service, uint[] levels,
+        Func<uint, CancellationToken, Task<T>> open, CancellationToken token)
+    {
+        const ulong trustMismatch = 52019;
+        for (int index = 0; ; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                return await open(levels[index], token);
+            }
+            catch (XiaomiServiceRejectedException error) when (error.Service == service)
+            {
+                MediaTrace.Log.Service(service, $"rejected trust={levels[index]} status={error.Status}");
+                if (error.Status != trustMismatch || index + 1 >= levels.Length) throw;
+            }
+        }
+    }
+
     async Task<XiaomiLogical> OpenLogicalAsync(
         string service, uint trust, byte[] userData,
         CancellationToken cancellationToken)
@@ -167,12 +187,15 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         }
         try
         {
+            MediaTrace.Log.Service(service, $"-> SYNC trust={trust} local={logical.Local}");
             await AuthenticateOutgoingAsync(logical, cancellationToken);
+            MediaTrace.Log.Service(service, $"authenticated remote={logical.Remote}");
             return logical;
         }
         catch
         {
             await TryCloseLogicalAsync(logical);
+            cancellationToken.ThrowIfCancellationRequested();
             throw;
         }
     }
@@ -191,45 +214,58 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
             var meshKind = packet[0] >> 3;
             if (meshKind != 2) continue;
             var decoded = XiaomiLyraProtocol.DecodeLogical(packet);
+            if (!decoded.Encrypted && !logical.MatchesRoute(decoded, allowZeroSlots: logical.Phase < 2)) continue;
             var clear = decoded.Encrypted
                 ? logical.Auth?.Decrypt(decoded.Body.Span) ?? throw new InvalidDataException("未认证的设备通道。")
                 : decoded.Body.ToArray();
             var body = LogicalInner.Parser.ParseFrom(clear);
 
-            // mi-hyperconnect-lite 5aeb69f (MIT) actor/logical.rs。手机的 local 是我们发包的
-            // 目标槽位，remote 通常是电脑自己的槽位。认证后只允许加密的服务确认更新路由。
-            if ((body.Kind == 5 && logical.Phase == 0) || (body.Kind == 6 && logical.Phase == 1) ||
-                (body.Kind is 2 or 3 && decoded.Encrypted && logical.Phase == 2))
+            // 手机可直接拒绝子通道的 Sync，也可在交换或服务请求后拒绝。
+            // 明文失败只用于结束当前尝试，必须能定位到匹配的双方槽位。
+            var status = RejectionStatus(body, decoded.Encrypted);
+            MediaTrace.Log.Service(logical.Service,
+                $"<- kind={body.Kind} status={status} encrypted={decoded.Encrypted} local={decoded.Local} remote={decoded.Remote}");
+            if (status != 0 && (decoded.Encrypted || body.Kind == 4 || _networking?.Auth?.Complete == true))
             {
-                if (decoded.Local != 0) logical.Remote = decoded.Local;
-                else if (logical.Remote == 0) logical.Remote = decoded.Remote;
+                if (!logical.MatchesRoute(decoded)) continue;
+                logical.Remote = decoded.Local; // 首次 Sync 即被拒绝时，供清理帧使用。
+                throw new XiaomiServiceRejectedException(logical.Service, status);
+            }
+            if (body.Kind is 2 or 3 && !decoded.Encrypted)
+            {
+                if (!logical.MatchesRoute(decoded)) continue;
+                throw new InvalidDataException("服务确认帧未加密。");
             }
 
-            if (body.Kind == 5 && logical.Phase == 0)
+            if (body.Kind == 5 && logical.Phase == 0 && body.Sync != null)
             {
+                // 旧版 Sync 可能省略槽位。回包可借用 remote，但只有对端的 local 能绑定后续认证。
+                logical.Remote = decoded.Local;
                 logical.Auth = new XiaomiLyraAuth(_account, _peerType, _peerShort);
                 await _primary.SendAsync(
                     XiaomiLyraProtocol.EncodeAuthExchange(
-                        logical.Local, logical.Remote, logical.Full,
+                        logical.Local, logical.Remote != 0 ? logical.Remote : decoded.Remote, logical.Full,
                         logical.Auth.ClientNotify(), Interlocked.Increment(ref _authExchangeId)), timeout.Token);
                 logical.Phase = 1;
                 continue;
             }
             if (body.Kind == 6 && logical.Phase == 1 && body.Auth is { } auth)
             {
-                var authResponse = logical.Auth?.Handle(auth.Payload.Span);
+                var authResponse = logical.Auth!.Handle(auth.Payload.Span);
+                if (logical.Auth.Complete && _networking is not null && logical.Auth.PeerFullId != PeerFullId)
+                    throw new InvalidDataException("逻辑通道与已认证设备不匹配。");
+                if (decoded.Local != 0) logical.Remote = decoded.Local;
+                var target = logical.Remote != 0 ? logical.Remote : decoded.Remote;
                 if (authResponse is { Length: > 0 })
                 {
                     await _primary.SendAsync(
                         XiaomiLyraProtocol.EncodeAuthExchange(
-                            logical.Local, logical.Remote, logical.Full, authResponse,
+                            logical.Local, target, logical.Full, authResponse,
                             auth.HasKind ? auth.Kind : null),
                         timeout.Token);
                 }
-                if (logical.Auth?.Complete == true)
+                if (logical.Auth.Complete)
                 {
-                    if (_networking is not null && logical.Auth.PeerFullId != PeerFullId)
-                        throw new InvalidDataException("逻辑通道与已认证设备不匹配。");
                     var request = new LogicalInner
                     {
                         Kind = 1,
@@ -247,27 +283,20 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
                     };
                     var encrypted = logical.Auth.Encrypt(request.ToByteArray());
                     await _primary.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
-                        logical.Local, logical.Remote, logical.Full, true, encrypted),
+                        logical.Local, target, logical.Full, true, encrypted),
                         timeout.Token);
                     logical.Phase = 2;
                 }
                 continue;
             }
-            if (body.Kind is 2 or 3 && logical.Phase == 2 && !decoded.Encrypted)
-                throw new InvalidDataException("服务确认帧未加密。");
-            if (body.Kind == 3 && logical.Phase == 2)
+            if (body.Kind == 4) throw new IOException("Xiaomi phone closed the logical channel");
+            // 认证后只允许有效的加密确认更新目标槽位。成功的 Kind=3 可省略 Ack 子消息。
+            bool confirmed = body.Kind == 3 || body.Kind == 2 && body.ServiceResponse != null;
+            if (logical.Phase != 2 || !confirmed) continue;
+            if (decoded.Local != 0) logical.Remote = decoded.Local;
+            else if (logical.Remote == 0) logical.Remote = decoded.Remote;
+            if (body.Kind == 2)
             {
-                // 有的设备仅发送加密的 Kind=3，省略成功状态及空的 Ack 子消息。
-                if (body.Ack?.StatusCode > 0)
-                    throw new IOException($"Xiaomi phone rejected {logical.Service} ({body.Ack.StatusCode})");
-                logical.Phase = 3;
-                return;
-            }
-            if (body.Kind == 2 && logical.Phase == 2 && body.ServiceResponse is { } response)
-            {
-                if (response.Status != 0)
-                    throw new IOException(
-                        $"Xiaomi phone rejected {logical.Service} ({response.Status})");
                 var ack = logical.Auth!.Encrypt(
                     new LogicalInner
                     {
@@ -277,11 +306,9 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
                 await _primary.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
                     logical.Local, logical.Remote, logical.Full, true, ack),
                     timeout.Token);
-                logical.Phase = 3;
-                return;
             }
-            if (body.Kind == 4)
-                throw new IOException("Xiaomi phone closed the logical channel");
+            logical.Phase = 3;
+            return;
         }
     }
 
@@ -354,7 +381,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
 
     void RouteLogical(byte[] packet)
     {
-        var decoded = XiaomiLyraProtocol.DecodeLogical(packet);
+        if (XiaomiLyraProtocol.TryDecodeLogical(packet) is not { } decoded) return;
         lock (_channelsGate)
         {
             if (_logicals.TryGetValue(decoded.Full, out var logical))
@@ -365,15 +392,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
                     return;
                 }
 
-                var clear = decoded.Encrypted
-                    ? logical.Auth!.Decrypt(decoded.Body.Span) : decoded.Body.ToArray();
-                var control = LogicalInner.Parser.ParseFrom(clear);
-                // QuickConnect 和早到的 CAST 端口请求都可能先于最终服务 ACK。
-                if (control.Kind == 4 || (decoded.Encrypted && control.Kind == 3 && control.Ack?.StatusCode > 0))
-                {
-                    if (logical == _networking) throw new IOException("设备已结束连接。");
-                    logical.Complete();
-                }
+                HandleLogicalControl(logical, decoded);
                 return;
             }
         }
@@ -388,6 +407,33 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
             _clipboard?.Requests.Writer.TryWrite(decoded);
         else if (sync.Service == XiaomiLyraProtocol.CastService)
             TryAcceptIncomingCast(decoded, sync);
+        else if (_networking?.Auth?.Complete == true)
+            MediaTrace.Log.Packet($"Lyra unhandled SYNC receive={_publishReceive} trust={sync.Trust} upgrade={body.HasUpgrade}");
+    }
+
+    private static ulong RejectionStatus(LogicalInner control, bool encrypted) => control.Kind switch
+    {
+        2 => control.ServiceResponse?.Status ?? 0,
+        3 when encrypted => control.Ack?.StatusCode ?? 0,
+        4 => control.Close?.Reason ?? 0,
+        _ => 0
+    };
+
+    void HandleLogicalControl(XiaomiLogical logical, LogicalDecoded decoded)
+    {
+        if (!decoded.Encrypted && !logical.MatchesRoute(decoded)) return;
+        var clear = decoded.Encrypted
+            ? logical.Auth!.Decrypt(decoded.Body.Span) : decoded.Body.ToArray();
+        var control = LogicalInner.Parser.ParseFrom(clear);
+        if (logical.Service == XiaomiLyraProtocol.CastService)
+            MediaTrace.Log.Packet($"CAST control <- kind={control.Kind} encrypted={decoded.Encrypted} " +
+                $"upgrade={control.HasUpgrade} status={RejectionStatus(control, decoded.Encrypted)}");
+        // QuickConnect 和早到的 CAST 端口请求都可能先于最终服务 ACK。
+        var status = RejectionStatus(control, decoded.Encrypted);
+        if (control.Kind != 4 && (!decoded.Encrypted || status == 0)) return;
+        if (status != 0 && !logical.MatchesRoute(decoded)) return;
+        if (logical == _networking) throw new IOException("设备已结束连接。");
+        logical.Complete(status == 0 ? null : new XiaomiServiceRejectedException(logical.Service, status));
     }
 
     async Task RouteDataAsync(byte[] packet, CancellationToken cancellationToken)
@@ -520,8 +566,11 @@ internal sealed class XiaomiLogical(
 {
     readonly Channel<byte[]> _control = Channel.CreateBounded<byte[]>(32);
     readonly CancellationTokenSource _closed = new();
+    int _completed;
+    Exception? _closeReason;
 
     internal CancellationToken Closed => _closed.Token;
+    internal XiaomiServiceRejectedException? Rejection => _closeReason as XiaomiServiceRejectedException;
     internal byte Local { get; } = local;
     internal byte Remote { get; set; }
     internal uint Full { get; } = full;
@@ -532,6 +581,16 @@ internal sealed class XiaomiLogical(
     internal volatile int Phase;
     internal PeerPortRequest? QuickPort { get; set; }
 
+    internal bool MatchesRoute(LogicalDecoded frame, bool allowZeroSlots = false)
+    {
+        if (frame.Full != Full) return false;
+        // mi-hyperconnect-lite actor/receive/logical.rs。认证后连无原因的明文 Close 也须匹配双方槽位。
+        if (Auth?.Complete == true)
+            return Remote != 0 && frame.Local == Remote && frame.Remote == Local;
+        if (frame.Remote != Local && !(allowZeroSlots && frame.Remote == 0)) return false;
+        return Remote == 0 ? allowZeroSlots || frame.Local != 0 : frame.Local == Remote;
+    }
+
     internal void Enqueue(byte[] packet)
     {
         if (!_control.Writer.TryWrite(packet)) Complete();
@@ -539,13 +598,25 @@ internal sealed class XiaomiLogical(
 
     internal async Task<byte[]> ReadAsync(CancellationToken token)
     {
-        try { return await _control.Reader.ReadAsync(token); }
-        catch (ChannelClosedException) { throw new IOException("设备通道已关闭。"); }
+        try
+        {
+            return await _control.Reader.ReadAsync(token);
+        }
+        catch (ChannelClosedException)
+        {
+            throw _closeReason is { } reason
+                ? new IOException(reason.Message, reason)
+                : new IOException("设备通道已关闭。");
+        }
     }
 
-    internal void Complete()
+    internal void Complete(Exception? reason = null)
     {
-        if (_control.Writer.TryComplete()) _closed.Cancel();
+        if (Interlocked.Exchange(ref _completed, 1) != 0) return;
+        // 唤醒等待读取和等待取消的任务前，先发布同一个终止原因。
+        _closeReason = reason;
+        _control.Writer.TryComplete();
+        _closed.Cancel();
     }
 
     public void Dispose()

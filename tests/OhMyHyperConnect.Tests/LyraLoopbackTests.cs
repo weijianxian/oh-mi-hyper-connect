@@ -14,8 +14,9 @@ using OhMyHyperConnect.Transfer.Protocol;
 namespace OhMyHyperConnect.Tests;
 
 [TestClass]
-public sealed class LyraLoopbackTests : IDisposable
+public sealed partial class LyraLoopbackTests : IDisposable
 {
+    private const byte NetworkingSlot = 128;
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("omhc-lyra-");
     private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(20));
 
@@ -208,7 +209,7 @@ public sealed class LyraLoopbackTests : IDisposable
         Assert.AreSame(sync, session.StartClipboardAsync(() => Assert.Fail()));
         clipboard.Copy("启用前的内容");
         await using var link = await XiaomiKcpServerLink.StartAsync(endpoint, IPAddress.Loopback, token);
-        await NegotiateAsync(link, pc, phone, false, token, async (auth, slot) =>
+        await NegotiateAsync(link, pc, phone, false, token, async (auth, slot, _) =>
         {
             await ready.Task.WaitAsync(token);
             clipboard.Copy("电脑的新内容");
@@ -248,7 +249,7 @@ public sealed class LyraLoopbackTests : IDisposable
         await using var session = new DeviceSession(target, new XiaomiTransferTransport(account), clipboard);
         var sync = session.StartClipboardAsync(() => ready.SetResult());
         await using var link = await XiaomiKcpServerLink.StartAsync(endpoint, IPAddress.Loopback, token);
-        await NegotiateAsync(link, pc, phone, false, token, async (network, slot) =>
+        await NegotiateAsync(link, pc, phone, false, token, async (network, slot, _) =>
         {
             await ready.Task.WaitAsync(token);
             var firstFrame = new TaskCompletionSource<H264Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -346,9 +347,11 @@ public sealed class LyraLoopbackTests : IDisposable
     }
 
     [TestMethod]
-    [DataRow(true, true)]
-    [DataRow(false, false)]
-    public async Task PhonePreparedCastWaitsForUserAndIsClaimedOnlyOnce(bool quickPort, bool waitForHeartbeat)
+    [DataRow(true, true, false)]
+    [DataRow(false, false, false)]
+    [DataRow(false, false, true)]
+    public async Task PhonePreparedCastWaitsForUserAndIsClaimedOnlyOnce(
+        bool quickPort, bool waitForHeartbeat, bool staleControl)
     {
         var token = _deadline.Token;
         using var issuer = new TestXiaomiAuthority();
@@ -361,7 +364,7 @@ public sealed class LyraLoopbackTests : IDisposable
         await using var client = await connecting;
 
         const uint full = 0x123456;
-        await using var media = await PreparePhoneCastAsync(link, pc, phone, full, token, quickPort);
+        await using var media = await PreparePhoneCastAsync(link, pc, phone, full, token, quickPort, staleControl);
         // 一种情况等候手机保活，另一种在 ServerInfo 返回后立即点击，覆盖 400 ms 就绪期。
         if (waitForHeartbeat)
             Assert.AreEqual("0000000000", Convert.ToHexString(await media.ReceiveAsync(token)));
@@ -377,6 +380,7 @@ public sealed class LyraLoopbackTests : IDisposable
         await Assert.ThrowsAsync<OperationCanceledException>(() => screen.WaitAsync(token));
         var closed = XiaomiLyraProtocol.DecodeLogical(await next);
         Assert.AreEqual(full, closed.Full);
+        Assert.AreEqual((byte)3, closed.Remote);
         Assert.IsNotNull(LogicalInner.Parser.ParseFrom(closed.Body.Span).Close);
     }
 
@@ -443,12 +447,21 @@ public sealed class LyraLoopbackTests : IDisposable
             XiaomiLyraProtocol.PairTrust, 10_000, phone.Uid), token);
 
     private static async Task<XiaomiMediaClient> PreparePhoneCastAsync(XiaomiKcpServerLink link,
-        XiaomiLyraAccount pc, XiaomiLyraAccount phone, uint full, CancellationToken token, bool quickPort = true)
+        XiaomiLyraAccount pc, XiaomiLyraAccount phone, uint full, CancellationToken token,
+        bool quickPort = true, bool staleControl = false)
     {
         await SendCastSyncAsync(link, phone, full, token);
         var sync = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
         Assert.AreEqual(full, sync.Full);
         Assert.AreEqual(XiaomiLyraProtocol.CastService, LogicalInner.Parser.ParseFrom(sync.Body.Span).Sync.Service);
+        if (staleControl)
+        {
+            // 手机以槽位 3 建链。相同 full 下其他槽位的空认证帧和关闭帧都不属于本次握手。
+            await link.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(4, sync.Local, full, false, [0x08, 0x06]), token);
+            var close = new LogicalInner { Kind = 4, Close = new LogicalClose() };
+            await link.SendAsync(XiaomiLyraProtocol.EncodeLogical(4, sync.Local, full, false, close), token);
+            await link.SendAsync(XiaomiLyraProtocol.EncodeLogical(sync.Remote, 127, full, false, close), token);
+        }
         using var auth = new XiaomiLyraAuth(phone, pc.DeviceType, pc.ShortId);
         var payload = auth.ClientNotify();
         while (!auth.Complete)
@@ -456,7 +469,9 @@ public sealed class LyraLoopbackTests : IDisposable
             await link.SendAsync(XiaomiLyraProtocol.EncodeAuthExchange(sync.Remote, sync.Local, full, payload, 73), token);
             var response = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
             Assert.AreEqual(full, response.Full);
+            Assert.AreEqual(sync.Remote, response.Remote);
             var exchange = LogicalInner.Parser.ParseFrom(response.Body.Span).Auth;
+            Assert.IsNotNull(exchange);
             Assert.AreEqual(73UL, exchange.Kind);
             payload = auth.Handle(exchange.Payload.Span)!;
         }
@@ -482,6 +497,12 @@ public sealed class LyraLoopbackTests : IDisposable
         Assert.AreEqual(0UL, LogicalInner.Parser.ParseFrom(auth.Decrypt(accepted.Body.Span)).ServiceResponse.Status);
         if (!quickPort)
         {
+            if (staleControl)
+            {
+                // 服务已获准，此时缺少目标槽位的明文 Close 不能抢在有效的端口请求前关掉通道。
+                await link.SendAsync(XiaomiLyraProtocol.EncodeLogical(sync.Remote, 0, full, false,
+                    new LogicalInner { Kind = 4, Close = new LogicalClose { Reason = 52019 } }), token);
+            }
             // 独立的加密 PeerPortRequest 早于服务 ACK，手机在收到端口应答后才确认。
             var early = XiaomiLyraClient.BuildChannelControl(2, port.ToByteArray());
             await link.SendAsync(XiaomiLyraProtocol.EncodeSdkData(sync.Local, true, auth.Encrypt(early)), token);
@@ -553,11 +574,11 @@ public sealed class LyraLoopbackTests : IDisposable
 
     private static async Task NegotiateAsync(XiaomiKcpServerLink link, XiaomiLyraAccount client,
         XiaomiLyraAccount peer, bool published, CancellationToken token,
-        Func<XiaomiLyraAuth, byte, Task>? clipboard = null)
+        Func<XiaomiLyraAuth, byte, NetworkDevice, Task>? clipboard = null, DeviceService? peerService = null)
     {
-        const byte slot = 128;
         var request = XiaomiLyraProtocol.DecodePhysical(await link.ReceiveAsync(token)).SyncRequest!;
         Assert.AreEqual(client.ShortId, request.Device.ShortId.ToStringUtf8());
+        Assert.AreEqual((ulong)client.DeviceType, request.Device.DeviceType);
         var physical = new PhysicalFrameInner
         {
             Kind = 2,
@@ -577,11 +598,11 @@ public sealed class LyraLoopbackTests : IDisposable
         }.ToByteArray()), token);
 
         using var auth = XiaomiLyraAuth.CreateServer(peer, client.DeviceType, client.ShortId);
-        var sync = await AcceptServiceAsync(link, peer, auth, slot, XiaomiLyraProtocol.NetworkingService, token);
+        var sync = await AcceptServiceAsync(link, peer, auth, NetworkingSlot, XiaomiLyraProtocol.NetworkingService, token);
 
         var (kind, body) = XiaomiLyraProtocol.Unmesh(await link.ReceiveAsync(token));
         Assert.AreEqual((byte)4, kind);
-        Assert.AreEqual(slot, body[0]);
+        Assert.AreEqual(NetworkingSlot, body[0]);
         var device = NetworkingEnvelope.Parser.ParseFrom(auth.Decrypt(body.AsSpan(1)).AsSpan(1)).Sync.Device;
         Assert.AreEqual(published, device.Services.Any(item => item.Name == "miLyraShare"));
         var cast = device.Services.SingleOrDefault(item => item.App == "com.xiaomi.mirror" && item.Name == "cast");
@@ -598,10 +619,11 @@ public sealed class LyraLoopbackTests : IDisposable
             Assert.IsTrue(device.Services.Any(item => item.App == "pcmanager" && item.Name == "universalClipboard"));
             capabilities.Services.Add(new DeviceService { App = "com.milink.service", Name = "universalClipboard" });
         }
+        if (peerService != null) capabilities.Services.Add(peerService);
         var networking = XiaomiLyraProtocol.EncodeNetworkingReply(0, 1, capabilities);
         await link.SendAsync(XiaomiLyraProtocol.EncodeNetworkingData(
             sync.Local, true, auth.Encrypt([0, .. networking])), token);
-        if (clipboard != null) await clipboard(auth, sync.Local);
+        if (clipboard != null) await clipboard(auth, sync.Local, device);
     }
 
     private static async Task<byte[]> ReceiveServiceAsync(XiaomiKcpServerLink link, CancellationToken token)
@@ -616,19 +638,22 @@ public sealed class LyraLoopbackTests : IDisposable
     }
 
     private static async Task<LogicalDecoded> AcceptServiceAsync(XiaomiKcpServerLink link, XiaomiLyraAccount peer,
-        XiaomiLyraAuth auth, byte slot, string name, CancellationToken token, bool ackOnly = false)
+        XiaomiLyraAuth auth, byte slot, string name, CancellationToken token, bool ackOnly = false, ulong status = 0,
+        uint? expectedTrust = null, ulong? firstExchangeId = null)
     {
         var sync = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
         var request = LogicalInner.Parser.ParseFrom(sync.Body.Span).Sync;
         Assert.AreEqual(name, request.Service);
-        Assert.AreEqual(name == XiaomiLyraProtocol.ShareTransferService ? 48UL : 16UL, request.Trust);
+        var highTrust = name is XiaomiLyraProtocol.ShareTransferService or XiaomiLyraProtocol.SharedChannelService;
+        Assert.AreEqual(expectedTrust ?? (highTrust ? 48U : 16U), request.Trust);
         await link.SendAsync(XiaomiLyraProtocol.EncodeServiceSyncReply(
-            slot, sync.Local, sync.Full, name, peer.Uid), token);
+            slot, sync.Local, sync.Full, name, peer.Uid, expectedTrust ?? XiaomiLyraProtocol.PairTrust), token);
         // Networking 和后续 CAST / 文件通道占用不同的交换编号。手机回复时指定自己的编号。
-        var exchangeId = name == XiaomiLyraProtocol.NetworkingService ? 1UL : 2UL;
+        var exchangeId = firstExchangeId ?? (name == XiaomiLyraProtocol.NetworkingService ? 1UL : 2UL);
         while (!auth.Complete)
         {
             var frame = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
+            Assert.AreEqual(sync.Full, frame.Full);
             Assert.AreEqual(slot, frame.Remote);
             var exchange = LogicalInner.Parser.ParseFrom(frame.Body.Span).Auth;
             Assert.AreEqual(exchangeId, exchange.Kind);
@@ -637,19 +662,25 @@ public sealed class LyraLoopbackTests : IDisposable
             await link.SendAsync(XiaomiLyraProtocol.EncodeAuthExchange(slot, sync.Local, sync.Full, reply, exchangeId), token);
         }
         var service = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
+        Assert.AreEqual(sync.Full, service.Full);
+        Assert.IsTrue(service.Encrypted);
         Assert.AreEqual(slot, service.Remote);
         var clear = LogicalInner.Parser.ParseFrom(auth.Decrypt(service.Body.Span));
         Assert.AreEqual(name, clear.ServiceRequest.Service);
+        Assert.AreEqual(request.Trust, clear.ServiceRequest.Trust);
         if (ackOnly)
         {
             // Kind=3，成功时可省略整个可选的 Ack 字段。
+            var response = new LogicalInner { Kind = 3 };
+            if (status != 0) response.Ack = new LogicalAck { StatusCode = checked((uint)status) };
             await link.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
-                slot, sync.Local, sync.Full, true, auth.Encrypt([0x08, 0x03])), token);
+                slot, sync.Local, sync.Full, true, auth.Encrypt(response.ToByteArray())), token);
             return sync;
         }
-        var accepted = new LogicalInner { Kind = 2, ServiceResponse = new ServiceResponse { Status = 0 } };
+        var accepted = new LogicalInner { Kind = 2, ServiceResponse = new ServiceResponse { Status = status } };
         await link.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
             slot, sync.Local, sync.Full, true, auth.Encrypt(accepted.ToByteArray())), token);
+        if (status != 0) return sync;
         var ack = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
         Assert.AreEqual(slot, ack.Remote);
         Assert.AreEqual(3UL, LogicalInner.Parser.ParseFrom(auth.Decrypt(ack.Body.Span)).Kind);

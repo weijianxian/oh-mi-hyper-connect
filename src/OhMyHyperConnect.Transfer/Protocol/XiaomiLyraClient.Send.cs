@@ -37,12 +37,14 @@ internal sealed partial class XiaomiLyraClient
             portReceived = true;
             var media = await XiaomiMediaClient.ConnectAsync(
                 _localIp, _endpoint.Address, port, sdkId, key, setup.Token);
+            MediaTrace.Log.Service(service, "KCP ready");
             return new ServiceChannel(this, logical, media);
         }
         catch (Exception error)
         {
             await TryCloseLogicalAsync(logical);
-            if (service == XiaomiLyraProtocol.CastService && !cancellationToken.IsCancellationRequested)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (service == XiaomiLyraProtocol.CastService)
             {
                 var reason = portReceived
                     ? "手机已分配投屏通道端口，但未完成 KCP 关联，请检查局域网连接。"
@@ -56,10 +58,28 @@ internal sealed partial class XiaomiLyraClient
     async Task<(uint SdkId, ushort Port, byte[] Key)> StartSdkAsync(
         XiaomiLogical logical, CancellationToken cancellationToken)
     {
+        var key = RandomNumberGenerator.GetBytes(32);
+        try
+        {
+            var port = await RequestSdkPortAsync(logical, key, cancellationToken);
+            return (port.SdkId, (ushort)port.Port, key);
+        }
+        catch (Exception error)
+        {
+            CryptographicOperations.ZeroMemory(key);
+            // 对端的 Close 可同时唤醒控制队列和取消令牌，两条路径都保留本次拒绝码。
+            if (error is OperationCanceledException or IOException && logical.Rejection is { } rejection)
+                throw rejection;
+            throw;
+        }
+    }
+
+    async Task<PeerPortResponse> RequestSdkPortAsync(
+        XiaomiLogical logical, byte[] key, CancellationToken cancellationToken)
+    {
         var sdkId = BinaryPrimitives.ReadUInt32BigEndian(
             RandomNumberGenerator.GetBytes(4)) & 0x7fff_ffff;
         if (sdkId == 0) sdkId = 1;
-        var key = RandomNumberGenerator.GetBytes(32);
         var request = new PeerPortRequest
         {
             Id = sdkId,
@@ -74,13 +94,13 @@ internal sealed partial class XiaomiLyraClient
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         foreach (var seconds in new[] { 4, 8, 8 })
         {
+            MediaTrace.Log.Service(logical.Service, "-> SDK PeerPortRequest");
             await SendSdkDataAsync(logical, logical.Auth!.Encrypt(control), timeout.Token);
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
             attempt.CancelAfter(TimeSpan.FromSeconds(seconds));
             try
             {
-                var port = await WaitForPortAsync(logical, sdkId, attempt.Token);
-                return (port.SdkId, (ushort)port.Port, key);
+                return await WaitForPortAsync(logical, sdkId, attempt.Token);
             }
             catch (OperationCanceledException) when (attempt.IsCancellationRequested && !timeout.IsCancellationRequested)
             {
@@ -89,12 +109,18 @@ internal sealed partial class XiaomiLyraClient
         throw new TimeoutException("等待设备分配媒体端口超时。");
     }
 
-    private static async Task<PeerPortResponse> WaitForPortAsync(
+    private async Task<PeerPortResponse> WaitForPortAsync(
         XiaomiLogical logical, uint sdkId, CancellationToken token)
     {
         while (true)
         {
             var packet = await logical.ReadAsync(token);
+            // 最终 ACK 后紧跟的 Close 可能在握手任务切换到端口协商前就已入队。
+            if (packet[0] >> 3 == 2)
+            {
+                HandleLogicalControl(logical, XiaomiLyraProtocol.DecodeLogical(packet));
+                continue;
+            }
             var decoded = DecodeDataPacket(packet);
             if (decoded is not { Kind: 5, Value: var frame } || frame.Slot != logical.Local ||
                 logical.Phase != 3 || logical.Auth is not { Complete: true } auth) continue;
@@ -120,6 +146,7 @@ internal sealed partial class XiaomiLyraClient
                 port.RequestId != sdkId || port.SdkId == 0 ||
                 port.Port is 0 or > ushort.MaxValue)
                 continue;
+            MediaTrace.Log.Service(logical.Service, $"<- PeerPortResponse port={port.Port}");
             return port;
         }
     }
