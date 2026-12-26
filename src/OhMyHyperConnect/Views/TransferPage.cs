@@ -24,7 +24,7 @@ internal sealed class TransferPage
     {
         SignInButton = AccountView.SignIn(signIn);
         var devices = ItemList.Cards(8, model, nameof(model.DeviceCards), () => model.DeviceCards,
-            device => FileDropTarget.Create(DeviceRow(device, chooseFiles), () => device, drop, device.Sender));
+            device => FileDropTarget.Create(DeviceRow(device, chooseFiles, history), () => device, drop, device.Sender));
         var targets = new Grid
         {
             Children =
@@ -53,7 +53,7 @@ internal sealed class TransferPage
     private bool IsPending(DeviceViewModel device) =>
         _pendingExpansion != null && _pendingExpansion.TryGetTarget(out var pending) && pending == device;
 
-    private Expander DeviceRow(DeviceViewModel device, RoutedEventHandler chooseFiles)
+    private Expander DeviceRow(DeviceViewModel device, RoutedEventHandler chooseFiles, TransferHistory history)
     {
         var name = new TextBlock
         {
@@ -72,7 +72,7 @@ internal sealed class TransferPage
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Header = header
         }.Bind(AutomationProperties.NameProperty, device, nameof(device.DeviceName));
-        row.Content = FileSelection(device, chooseFiles, row);
+        row.Content = FileSelection(device, chooseFiles, row, history);
         row.Loaded += (_, _) =>
         {
             _rows[device] = row;
@@ -85,7 +85,8 @@ internal sealed class TransferPage
         return row;
     }
 
-    private static StackPanel FileSelection(DeviceViewModel device, RoutedEventHandler chooseFiles, Expander row)
+    private static StackPanel FileSelection(DeviceViewModel device, RoutedEventHandler chooseFiles, Expander row,
+        TransferHistory history)
     {
         var sender = device.Sender;
         var files = ItemList.Files(sender.Files, "待发送文件", 228)
@@ -118,17 +119,29 @@ internal sealed class TransferPage
             Tag = new FileSendRequest(device, FileSendAction.ChooseRecipients)
         }.Bind(Control.IsEnabledProperty, sender, nameof(sender.CanSend));
         recipients.Click += chooseFiles;
+        var retry = new MenuFlyoutItem { Visibility = Visibility.Collapsed };
+        var menu = new MenuFlyout
+        {
+            Items =
+            {
+                recipients, retry,
+                new MenuFlyoutItem { Text = "清空待发列表", Command = sender.ClearFilesCommand }
+            }
+        };
+        menu.Opening += (_, _) =>
+        {
+            var count = sender.QueuedRetry?.Failures.Count ?? 0;
+            retry.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            retry.Text = $"仅重试失败设备 ({count})…";
+        };
+        retry.Click += async (_, _) =>
+        {
+            if (sender.CanSend && sender.QueuedRetry is { } batch) await history.RetryBatchAsync(batch);
+        };
         var options = new Button
         {
             Content = Glyph("\uE712", 16),
-            Flyout = new MenuFlyout
-            {
-                Items =
-                {
-                    recipients,
-                    new MenuFlyoutItem { Text = "清空待发列表", Command = sender.ClearFilesCommand }
-                }
-            }
+            Flyout = menu
         }.Named("更多发送选项").Tip("更多发送选项")
             .Bind(Control.IsEnabledProperty, sender, nameof(sender.CanSend));
         var add = Inline(4, choose, folder, paste, options);

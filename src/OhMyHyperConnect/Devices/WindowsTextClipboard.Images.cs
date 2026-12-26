@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using OhMyHyperConnect.Core.Devices;
 using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
 
 namespace OhMyHyperConnect.Devices;
 
@@ -53,11 +55,16 @@ internal sealed partial class WindowsTextClipboard
         int length = prefix + stride * (int)height;
         if ((nuint)length > size) return null;
         var bmp = new byte[FileHeaderBytes + length];
-        "BM"u8.CopyTo(bmp);
-        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(2), bmp.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(10), FileHeaderBytes + prefix);
+        WriteBmpHeader(bmp, bmp.Length, FileHeaderBytes + prefix);
         Marshal.Copy(pointer, bmp, FileHeaderBytes, length);
         return bmp;
+    }
+
+    private static void WriteBmpHeader(Span<byte> header, int length, int pixelOffset)
+    {
+        "BM"u8.CopyTo(header);
+        BinaryPrimitives.WriteInt32LittleEndian(header[2..], length);
+        BinaryPrimitives.WriteInt32LittleEndian(header[10..], pixelOffset);
     }
 
     private static Guid DecoderFor(ReadOnlySpan<byte> data)
@@ -74,10 +81,11 @@ internal sealed partial class WindowsTextClipboard
         return BitmapDecoder.BmpDecoderId;
     }
 
-    private static async Task<ClipboardBitmap?> DecodeImageAsync(ReadOnlyMemory<byte> data, CancellationToken token)
+    private static async Task<ClipboardBitmap?> DecodeImageAsync(ReadOnlyMemory<byte> data, CancellationToken token,
+        Guid? expectedCodec = null)
     {
         var codec = DecoderFor(data.Span);
-        if (codec == Guid.Empty) return null;
+        if (codec == Guid.Empty || expectedCodec != null && codec != expectedCodec) return null;
         token.ThrowIfCancellationRequested();
         try
         {
@@ -98,6 +106,38 @@ internal sealed partial class WindowsTextClipboard
             return new ClipboardBitmap(width, height, pixels);
         }
         catch (Exception error) when (InvalidImage(error)) { return null; }
+    }
+
+    internal static async Task<RandomAccessStreamReference?> CreateBitmapReferenceAsync(
+        ReadOnlyMemory<byte> data, Guid expectedCodec, CancellationToken token)
+    {
+        if (data.Length is 0 or > ClipboardContent.MaxImageBytes) return null;
+        var bitmap = await DecodeImageAsync(data, token, expectedCodec);
+        if (bitmap == null) return null;
+
+        // 只把已转正的像素和本机生成的 BMP 头交给系统。延迟粘贴时无需重开原文件。
+        var stream = new InMemoryRandomAccessStream();
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var header = new byte[FileHeaderBytes + DibV5Bytes];
+            WriteBmpHeader(header, header.Length + bitmap.Pixels.Length, header.Length);
+            bitmap.DibHeader().CopyTo(header, FileHeaderBytes);
+            if (await stream.WriteAsync(header.AsBuffer()).AsTask(token) != header.Length ||
+                await stream.WriteAsync(bitmap.Pixels.AsBuffer()).AsTask(token) != bitmap.Pixels.Length)
+                throw new InvalidOperationException("剪贴板位图写入不完整。");
+
+            token.ThrowIfCancellationRequested();
+            stream.Seek(0);
+            // 成功后由引用持有内存流，供剪贴板按需读取。
+            return RandomAccessStreamReference.CreateFromStream(stream);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+        finally { Array.Clear(bitmap.Pixels); }
     }
 
     private static async Task<byte[]?> EncodePngAsync(byte[] data, CancellationToken token)

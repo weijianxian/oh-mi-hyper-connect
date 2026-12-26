@@ -7,8 +7,8 @@ using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Devices;
 
-/// <summary>主实例按需注册一次。每次手机订阅各自持有一组通知，最后一组清理后注销。</summary>
-internal sealed class WindowsPhoneNotifications
+/// <summary>主实例按需注册一次。手机订阅和文件互传各自持有通知组，最后一组清理后注销。</summary>
+internal sealed partial class WindowsPhoneNotifications
 {
     private const string UnsupportedMessage = "当前环境不支持 Windows 通知，请以普通用户身份重新运行应用。";
     private static readonly string HideContentMarker = Path.Combine(
@@ -19,13 +19,15 @@ internal sealed class WindowsPhoneNotifications
     private (bool Hidden, bool Readable)? _privacy;
 
     // 设置页和所有设备会话共用本机偏好。读取失败时保持隐藏，避免下一条通知悄悄恢复预览。
-    private (bool Hidden, bool Readable) Privacy => _privacy ??= ReadMarker();
+    private (bool Hidden, bool Readable) Privacy => _privacy ??= ReadMarker(HideContentMarker, fallback: true);
 
-    private static (bool Hidden, bool Readable) ReadMarker()
+    private static (bool Enabled, bool Readable) ReadMarker(string path, bool fallback)
     {
         try
         {
-            File.GetAttributes(HideContentMarker);
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                return (fallback, false);
             return (true, true);
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
@@ -34,8 +36,18 @@ internal sealed class WindowsPhoneNotifications
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            return (true, false);
+            return (fallback, false);
         }
+    }
+
+    private static void WriteMarker(string path, bool enabled)
+    {
+        if (enabled)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var marker = File.Open(path, FileMode.OpenOrCreate, FileAccess.Write);
+        }
+        else File.Delete(path);
     }
 
     internal Task<(bool Hidden, bool Readable)> ReadPrivacyAsync() => Task.Run(() =>
@@ -47,12 +59,7 @@ internal sealed class WindowsPhoneNotifications
     {
         lock (_gate)
         {
-            if (hidden)
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(HideContentMarker)!);
-                using var marker = File.Open(HideContentMarker, FileMode.OpenOrCreate, FileAccess.Write);
-            }
-            else File.Delete(HideContentMarker);
+            WriteMarker(HideContentMarker, hidden);
             _privacy = (hidden, true);
         }
     });
@@ -114,14 +121,14 @@ internal sealed class WindowsPhoneNotifications
         }
     }
 
-    private static AppNotificationManager Register()
+    private AppNotificationManager Register()
     {
         if (!AppNotificationManager.IsSupported())
             throw new NotificationUnavailableException(UnsupportedMessage);
 
         // 先订阅再注册，Windows 才会将点击送回当前进程。
         var manager = AppNotificationManager.Default;
-        manager.NotificationInvoked += IgnoreActivation;
+        manager.NotificationInvoked += OnNotificationInvoked;
         try
         {
             manager.Register();
@@ -129,14 +136,9 @@ internal sealed class WindowsPhoneNotifications
         }
         catch (Exception error)
         {
-            manager.NotificationInvoked -= IgnoreActivation;
+            manager.NotificationInvoked -= OnNotificationInvoked;
             throw new NotificationUnavailableException($"注册 Windows 通知失败（0x{error.HResult:X8}），请重启应用后重试。");
         }
-    }
-
-    private static void IgnoreActivation(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
-    {
-        // 手机通知仅供阅读，点击时不解析参数或触发操作。
     }
 
     private static void EnsureEnabled(AppNotificationManager manager)
@@ -166,7 +168,7 @@ internal sealed class WindowsPhoneNotifications
         _manager = null;
         try { manager.Unregister(); }
         catch (Exception error) { System.Diagnostics.Trace.TraceWarning($"注销 Windows 通知失败（0x{error.HResult:X8}）。"); }
-        finally { manager.NotificationInvoked -= IgnoreActivation; }
+        finally { manager.NotificationInvoked -= OnNotificationInvoked; }
     }
 
     private async Task CloseAsync(AppNotificationManager manager, string group)
@@ -182,7 +184,7 @@ internal sealed class WindowsPhoneNotifications
         }
         catch (Exception error)
         {
-            System.Diagnostics.Trace.TraceWarning($"清除手机通知组失败（0x{error.HResult:X8}）。");
+            System.Diagnostics.Trace.TraceWarning($"清除 Windows 通知组失败（0x{error.HResult:X8}）。");
         }
         finally { Release(); }
     }

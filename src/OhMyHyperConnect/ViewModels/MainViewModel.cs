@@ -13,6 +13,7 @@ namespace OhMyHyperConnect.ViewModels;
     nameof(AccountNickname), nameof(AccountAvatar), nameof(AccountDisplayName), nameof(AccountButtonName),
     nameof(AccountStatus), nameof(ShowAccountStatus), nameof(IsChangingAccount), nameof(IsSignedIn), nameof(IsSignedOut),
     nameof(Destination), nameof(CanUseReceiveFolder), nameof(AutoReceive), nameof(CanChangeAutoReceive),
+    nameof(SeparateReceiveFolders), nameof(CanChangeSeparateReceiveFolders),
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
     nameof(RememberedClipboardEnabled), nameof(RememberedNotificationsEnabled), nameof(RememberedLocalRingEnabled),
@@ -31,6 +32,7 @@ public sealed partial class MainViewModel(
 {
     private readonly Dictionary<Guid, TransferItemViewModel> _transfersById = [];
     private readonly Dictionary<string, FileSendViewModel> _senders = new(StringComparer.Ordinal);
+    internal FileSendHistory SendHistory { get; } = new();
     private readonly List<(string StableId, Task Work)> _disconnecting = [];
     private readonly LocalRingAudio _localRingAudio = new();
     private TransferSession? _session;
@@ -105,8 +107,7 @@ public sealed partial class MainViewModel(
     {
         try
         {
-            Destination = await Task.Run(() => receiveSettings.LoadReceiveFolderAsync(token), token) ?? Destination;
-            CanUseReceiveFolder = true;
+            await RestoreReceiveSettingsAsync(token);
             if (await Task.Run(() => account.RestoreAsync(token), token))
             {
                 token.ThrowIfCancellationRequested();
@@ -140,7 +141,7 @@ public sealed partial class MainViewModel(
         token.ThrowIfCancellationRequested();
         try
         {
-            _session = new TransferSession(transport, Destination, confirm) { AutoReceive = autoReceive };
+            _session = CreateTransferSession(autoReceive);
             AutoReceive = autoReceive;
             _catalog = new DeviceCatalog(cached);
             UpdateDeviceSelection();
@@ -249,7 +250,7 @@ public sealed partial class MainViewModel(
             UpdateDeviceSelection();
         }
 
-        // 会话按创建顺序追加任务，终态记录一直保留到退出登录。
+        // 会话按创建顺序追加任务，手动移除终态记录时同步更新索引。
         var recentChanged = false;
         foreach (var snapshot in _session.Transfers)
         {
@@ -276,13 +277,7 @@ public sealed partial class MainViewModel(
             return;
         }
 
-        OnPropertyChanged(nameof(DeviceTransfers));
-        // 互传页保留最近两条和全部进行中的任务，进度变化只更新原有卡片。
-        var recent = Transfers.Where((item, index) => index < 2 || item.IsActive).ToArray();
-        if (!RecentTransfers.SequenceEqual(recent))
-        {
-            RecentTransfers = recent;
-        }
+        UpdateTransferSummaries();
     }
 
     private void UpdateDeviceCards(IReadOnlyList<TransferDevice> devices)
@@ -332,7 +327,7 @@ public sealed partial class MainViewModel(
             sender = new FileSendViewModel(session, message =>
             {
                 if (_session == session) Error = message;
-            });
+            }) { History = SendHistory };
             _senders.Add(device.StableId, sender);
         }
         return new DeviceViewModel(device, openDevice(device), sender, RememberClipboard, RememberNotifications,
@@ -364,6 +359,7 @@ public sealed partial class MainViewModel(
 
         session.Changed -= OnSessionChanged;
         _session = null;
+        SendHistory.Clear();
         using var profileCancellation = _profileCancellation;
         _profileCancellation = null;
         var cancelProfile = profileCancellation?.CancelAsync() ?? Task.CompletedTask;
@@ -394,5 +390,5 @@ public sealed partial class MainViewModel(
         }
     }
 
-    public async ValueTask DisposeAsync() => await StopSessionAsync();
+    public async ValueTask DisposeAsync() => await Task.WhenAll(CloseReceiveSettingsAsync(), StopSessionAsync());
 }

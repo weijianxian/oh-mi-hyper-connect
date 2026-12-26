@@ -41,6 +41,10 @@ internal sealed class SettingsPage
                     new Button { Content = "打开文件夹" }.OnClick(openFolder)
                         .Bind(Control.IsEnabledProperty, model, nameof(model.CanUseReceiveFolder))
                         .Bind(ToolTipService.ToolTipProperty, model, nameof(model.Destination))))));
+        var separateFolders = ToggleSetting("\uE8B7", "每批接收文件单独建文件夹",
+            ShortcutToggle()
+                .Bind(Control.IsEnabledProperty, model, nameof(model.CanChangeSeparateReceiveFolders))
+                .Bind(ToggleSwitch.IsOnProperty, model, nameof(model.SeparateReceiveFolders), BindingMode.TwoWay));
         const string autoReceiveLabel = "自动接收同账号设备的文件";
         var autoReceive = Card(Columns(16, [Auto, Star, Auto],
             Glyph("\uE896", 22),
@@ -65,7 +69,7 @@ internal sealed class SettingsPage
             ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo));
         View = Page(Stack(24,
             Stack(8, Heading("账号和设备"), Stack(4, identity, deviceName.View)),
-            Stack(8, Heading("文件互传"), Stack(4, folder, autoReceive)),
+            Stack(8, Heading("文件互传"), Stack(4, folder, separateFolders, autoReceive)),
             Stack(8, Heading("系统"), SystemSettings),
             Stack(8, Heading("关于"), Stack(4, about, updates.View))));
     }

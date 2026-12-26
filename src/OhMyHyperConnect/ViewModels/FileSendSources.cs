@@ -1,9 +1,8 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.ViewModels;
-
-internal readonly record struct FileSourceStamp(uint Volume, ulong Index, long Length, long Created, long LastWrite);
 
 /// <summary>逐层检查发送源。适配器按路径重新打开文件，发送结束前须阻止改名和替换。</summary>
 internal sealed class FileSendSources : IDisposable, IAsyncDisposable

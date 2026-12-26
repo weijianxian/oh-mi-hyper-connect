@@ -39,11 +39,12 @@ public sealed partial class MainWindow : Window
             action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
-        var history = new TransferHistory(ViewModel, OpenFolder_Click);
+        var history = new TransferHistory(ViewModel, OpenFolder_Click, SendFromHistoryAsync,
+            ShowDialogAsync, _lifetime.Token);
         _refreshButton = DevicePicker.Refresh(ViewModel);
         _devices = new DevicesPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop, showTestNotification);
         _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
-        _history = history.All();
+        _history = history.All(out _revealTransfer);
         _cloudPage = CreateCloudPage(cloud);
         _updates = new UpdateSetting(_lifetime.Token);
         _deviceName = new DeviceNameSetting(deviceNameStore, ShowDialogAsync, _lifetime.Token);
@@ -60,6 +61,7 @@ public sealed partial class MainWindow : Window
         _navigation.SelectedItem = _transferItem;
         AppWindow.Closing += AppWindow_Closing;
         InitializeTray();
+        InitializeTaskbarProgress();
     }
 
     public MainViewModel ViewModel { get; }
@@ -296,18 +298,28 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OpenFolder_Click(object sender, RoutedEventArgs args) =>
-        await OpenDestinationAsync(sender is Button { Tag: string path } ? path : ViewModel.Destination);
+    private async void OpenFolder_Click(object sender, RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: TransferItemViewModel item })
+        {
+            var record = new TransferHistory.Record(ViewModel, item);
+            if (item.Received && record.IsCurrent && item.Destination is { } path && Path.IsPathFullyQualified(path))
+                await OpenDestinationAsync(path, record);
+            return;
+        }
+        await OpenDestinationAsync(ViewModel.Destination);
+    }
 
-    private async Task OpenDestinationAsync(string destination)
+    private async Task OpenDestinationAsync(string destination, TransferHistory.Record? record = null)
     {
         if (_closing) return;
         try
         {
             var token = _lifetime.Token;
-            await Task.Run(() => Directory.CreateDirectory(destination), token);
+            if (record == null) await Task.Run(() => Directory.CreateDirectory(destination), token);
             var folder = await StorageFolder.GetFolderFromPathAsync(destination).AsTask(token);
-            if (!await Launcher.LaunchFolderAsync(folder).AsTask(token))
+            if (_closing || record is { IsCurrent: false }) return;
+            if (!await Launcher.LaunchFolderAsync(folder).AsTask(token) && !_closing && record is not { IsCurrent: false })
             {
                 ViewModel.Error = "无法打开接收目录，请在文件资源管理器中查看。";
             }
@@ -317,7 +329,8 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception)
         {
-            if (!_closing && !AppWindow.IsVisible) BringToFront();
+            if (_closing || record is { IsCurrent: false }) return;
+            if (!AppWindow.IsVisible) BringToFront();
             ViewModel.Error = "无法打开接收目录，请检查文件夹位置和访问权限。";
         }
     }
@@ -340,10 +353,12 @@ public sealed partial class MainWindow : Window
     {
         if (_closing) return;
         _closing = true;
+        CloseTaskbarProgress();
         _tray?.Dispose();
         _tray = null;
         _navigation.IsEnabled = false;
-        var cancellation = Task.WhenAll(_lifetime.CancelAsync(), _placement.CloseAsync());
+        var cancellation = Task.WhenAll(_lifetime.CancelAsync(), _placement.CloseAsync(),
+            CloseTransferNotificationsAsync());
         await Task.Yield();
         try
         {

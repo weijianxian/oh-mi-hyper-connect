@@ -8,8 +8,10 @@ namespace OhMyHyperConnect.Transfer;
 public sealed partial class XiaomiAccountService : IReceiveSettingsStore
 {
     private sealed record AutoReceivePreference(string Uid, bool Enabled);
+    private sealed record ReceiveFoldersPreference(bool Separate);
     private readonly SemaphoreSlim _receiveSettingsWrites = new(1, 1);
     private string ReceiveFolderPath => Path.Combine(_directory, "receive-folder.dpapi");
+    private string SeparateReceiveFoldersPath => Path.Combine(_directory, "separate-receive-folders.dpapi");
 
     private string AutoReceivePath(string userId)
     {
@@ -37,6 +39,16 @@ public sealed partial class XiaomiAccountService : IReceiveSettingsStore
         await SaveSettingAsync(ReceiveFolderPath, path, null, cancellationToken).ConfigureAwait(false);
         return path;
     }
+
+    public async Task<bool> LoadSeparateReceiveFoldersAsync(CancellationToken cancellationToken)
+    {
+        var setting = await LoadSettingAsync<ReceiveFoldersPreference>(SeparateReceiveFoldersPath, cancellationToken)
+            .ConfigureAwait(false);
+        return setting?.Separate == true;
+    }
+
+    public Task SaveSeparateReceiveFoldersAsync(bool enabled, CancellationToken cancellationToken) =>
+        SaveSettingAsync(SeparateReceiveFoldersPath, new ReceiveFoldersPreference(enabled), null, cancellationToken);
 
     public async Task<bool> LoadAutoReceiveAsync(CancellationToken cancellationToken)
     {

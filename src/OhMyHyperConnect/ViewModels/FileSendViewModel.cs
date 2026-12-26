@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Diagnostics;
 
 namespace OhMyHyperConnect.ViewModels;
 
@@ -15,12 +16,13 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
 {
     private readonly TransferSession _session = transfers;
     private CancellationTokenSource? _reading;
+    private object? _batchOwner;
     private long _connectionVersion;
 
     internal ObservableCollection<FileItem> Files { get; } = [];
     public bool HasFiles => Files.Count != 0;
     public string FileSummary => FileItem.Summary(Files);
-    public bool CanEditFiles => Target != null && !IsReadingFiles && !IsSending;
+    public bool CanEditFiles => CanReadFiles(null);
     public bool CanSend => CanEditFiles && HasFiles;
     public bool HasNotice => Notice.Length != 0;
 
@@ -46,10 +48,23 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
     [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(ClearFilesCommand), nameof(CancelReadingCommand))]
     public partial bool IsReadingFiles { get; private set; }
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles), nameof(CanSend))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(ClearFilesCommand))]
-    public partial bool IsSending { get; private set; }
+    public bool IsSending => _batchOwner != null;
+
+    private bool CanReadFiles(object? owner) => Target != null && !IsReadingFiles && _batchOwner == owner;
+
+    private static void SetBatchOwner(FileSendViewModel[] members, object? owner)
+    {
+        // 同步通知可能触发另一次发送。先一次性更新所有成员，再刷新按钮和命令。
+        foreach (var member in members) member._batchOwner = owner;
+        foreach (var member in members)
+        {
+            member.OnPropertyChanged(nameof(IsSending));
+            member.OnPropertyChanged(nameof(CanEditFiles));
+            member.OnPropertyChanged(nameof(CanSend));
+            member.SendCommand.NotifyCanExecuteChanged();
+            member.ClearFilesCommand.NotifyCanExecuteChanged();
+        }
+    }
 
     [RelayCommand(CanExecute = nameof(IsReadingFiles))]
     private void CancelReading() => _reading?.Cancel();
@@ -62,6 +77,8 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
         bool sendImmediately, Func<FileSelection, CancellationToken, Task<bool>>? preview,
         CancellationToken token, Action? submitted = null)
     {
+        DiagnosticLog.Info("Transfer",
+            $"准备选择文件：立即发送={sendImmediately}，已有待发={Files.Count}。");
         // 拖放和设备页快速发送只处理本次文件，待发列表由用户单独确认。
         FileSelection? selection = null;
         var ready = await ReadAsync(async ct =>
@@ -83,26 +100,30 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
             selection = batch;
         }, token);
         if (!ready || selection == null) return null;
+        if (DiagnosticLog.Enabled)
+            DiagnosticLog.Info("Transfer",
+                $"文件选择完成：{selection.Files.Count} 个文件，合计 {selection.Files.Sum(file => file.Size)} 字节。");
         if (sendImmediately)
         {
             var result = await SendBatchCoreAsync(selection.Files, [this], fromQueue: false, token, submitted);
             return result.Single;
         }
+            DiagnosticLog.Info("Transfer", $"已加入待发列表：共 {Files.Count} 个文件。");
         foreach (var file in selection.Files) Files.Add(file);
         FilesChanged(selection.Skipped);
         return null;
     }
 
-    private async Task<bool> ReadAsync(Func<CancellationToken, Task> read, CancellationToken token)
+    private async Task<bool> ReadAsync(Func<CancellationToken, Task> read, CancellationToken token, object? owner = null)
     {
-        if (!CanEditFiles || token.IsCancellationRequested) return false;
+        if (!CanReadFiles(owner) || token.IsCancellationRequested) return false;
         var version = _connectionVersion;
         using var reading = CancellationTokenSource.CreateLinkedTokenSource(token);
         _reading = reading;
-        IsReadingFiles = true;
-        reportFileError(null);
         try
         {
+            IsReadingFiles = true;
+            reportFileError(null);
             await read(reading.Token);
             reading.Token.ThrowIfCancellationRequested();
             if (Connected(version)) return true;
@@ -115,11 +136,13 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
         }
         catch (FileSelectionException error)
         {
+            DiagnosticLog.Warning("Transfer", "文件选择失败。");
             reportFileError(error.Message);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
+            DiagnosticLog.Exception("Transfer", "读取待发送文件失败", error);
             reportFileError("文件已不可用，请检查文件权限和路径后重新选择。");
         }
         finally
@@ -149,6 +172,7 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
 
     private void FilesChanged(string skipped = "")
     {
+        _queuedBatchTask = null;
         Notice = FileSelection.Describe(Files) + skipped;
         OnPropertyChanged(nameof(HasFiles));
         OnPropertyChanged(nameof(FileSummary));
@@ -162,78 +186,127 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
         SendBatchAsync(Files.ToArray(), [this], fromQueue: true, token);
 
     internal async Task<bool> SendBatchAsync(IReadOnlyList<FileItem> files,
-        IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token)
+        IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token,
+        FileSendHistory.Batch? retry = null, Func<bool>? isCurrent = null)
     {
-        var result = await SendBatchCoreAsync(files, recipients, fromQueue, token, null);
+        var result = await SendBatchCoreAsync(files, recipients, fromQueue, token, null, retry, isCurrent);
         return result.Completed;
     }
 
     // 快速发送直接返回本次任务的终态，其他并发任务或历史列表刷新不会影响结果。
     private async Task<(bool Completed, TransferSnapshot? Single)> SendBatchCoreAsync(IReadOnlyList<FileItem> files,
-        IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token, Action? submitted)
+        IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token, Action? submitted,
+        FileSendHistory.Batch? retry = null, Func<bool>? isCurrent = null)
     {
         if (!CanEditFiles || files.Count == 0 || recipients.Count == 0 || token.IsCancellationRequested)
             return (false, null);
+        DiagnosticLog.Info("Transfer",
+            $"提交发送：{files.Count} 个文件，{recipients.Count} 台设备，来自待发列表={fromQueue}。");
         if (fromQueue && !Files.SequenceEqual(files))
         {
             reportFileError("待发送列表已变化，请重新选择设备。");
             return (false, null);
         }
 
+        var generation = History?.Generation ?? 0;
+        var sourceVersion = _connectionVersion;
         var targets = recipients.Distinct()
             .Select(sender => (Sender: sender, Version: sender._connectionVersion, Device: sender.Target))
             .ToArray();
-        await using var sources = new FileSendSources();
-        if (!await ReadAsync(ct => Task.Run(() => sources.Verify(files, ct), ct), token)) return (false, null);
-        if (token.IsCancellationRequested) return (false, null);
-        if (targets.Any(item => item.Device == null || item.Sender._session != _session || !item.Sender.CanEditFiles ||
-            !item.Sender.Connected(item.Version)))
+        if (targets.Any(item => item.Device == null || item.Sender._session != _session || !item.Sender.CanEditFiles) ||
+            targets.DistinctBy(item => item.Device!.StableId, StringComparer.Ordinal).Count() != targets.Length)
         {
             reportFileError("所选设备已断开或正在处理其他文件，请重新选择设备。");
             return (false, null);
         }
 
-        // 所有目标均通过检查后再提交。每台设备都有独立的任务 ID、取消入口和结果。
-        var paths = files.Select(file => file.Path).ToArray();
-        foreach (var item in targets) item.Sender.IsSending = true;
+        // 待发列表所属设备可以不在接收方中。文件复核、并行发送及结果登记共用一次占用。
+        var members = targets.Select(item => item.Sender).Append(this).Distinct().ToArray();
+        var owner = new object();
         try
         {
-            submitted?.Invoke();
-            var results = await Task.WhenAll(targets.Select(item => SendOneAsync(item.Sender, item.Device!)));
+            SetBatchOwner(members, owner);
+            await using var sources = new FileSendSources();
+            if (!await ReadAsync(ct => Task.Run(() => sources.Verify(files, ct), ct), token, owner) ||
+                token.IsCancellationRequested || generation != (History?.Generation ?? 0)) return (false, null);
+            if (_batchOwner != owner || !Connected(sourceVersion) ||
+                targets.Any(item => item.Sender._batchOwner != owner || !item.Sender.Connected(item.Version)))
+            {
+                reportFileError("所选设备已断开，请重新选择设备。");
+                return (false, null);
+            }
+
+            var paths = files.Select(file => file.Path).ToArray();
+            var current = isCurrent?.Invoke() != false;
+            var claim = current && retry != null
+                ? History?.BeginRetry(retry, files, targets.Select(item => item.Device!)) : null;
+            if (!current || (retry != null && claim == null))
+            {
+                reportFileError("传输记录已变化，请重新选择。");
+                return (false, null);
+            }
+
+            TransferSnapshot?[] results;
+            using (claim)
+            {
+                submitted?.Invoke();
+                results = await Task.WhenAll(targets.Select(item => SendOneAsync(item.Device!, paths, claim)));
+            }
+            foreach (var result in results)
+            {
+                if (result is null)
+                    DiagnosticLog.Warning("Transfer", "发送未提交。");
+                else if (result.Progress.Phase == TransferPhase.Completed)
+                    DiagnosticLog.Info("Transfer",
+                        $"发送完成：{result.Files.Count} 个文件，{result.Duration?.TotalMilliseconds ?? 0:0} ms。");
+                else if (result.Progress.Phase == TransferPhase.Failed)
+                    DiagnosticLog.Error("Transfer", "发送失败。");
+                else
+                    DiagnosticLog.Warning("Transfer", $"发送结束：{result.Progress.Phase}。");
+            }
+            var failedTask = History?.Remember(generation, files, results, retry);
             var completed = results.Count(result => result?.Progress.Phase == TransferPhase.Completed);
             var allCompleted = completed == targets.Length;
-            if (!allCompleted && targets.Length > 1 && !token.IsCancellationRequested)
-                reportFileError($"已送达 {completed}/{targets.Length} 台设备。请查看传输记录，按需重选未完成的设备。");
-            if (allCompleted && fromQueue && recipients.Contains(this))
+            if (_batchOwner == owner && generation == (History?.Generation ?? 0) && fromQueue && Files.SequenceEqual(files))
             {
-                Files.Clear();
-                FilesChanged();
+                if (targets.Length > 1) _queuedBatchTask = failedTask;
+                if (allCompleted && targets.Any(item => item.Sender == this))
+                {
+                    Files.Clear();
+                    FilesChanged();
+                }
             }
+            if (!allCompleted && targets.Length > 1 && !token.IsCancellationRequested &&
+                generation == (History?.Generation ?? 0))
+                reportFileError(DescribeIncompleteBatch(results, completed, failedTask.HasValue));
             return (allCompleted, results.Length == 1 ? results[0] : null);
         }
         finally
         {
-            if (recipients.Contains(this)) IsSending = false;
+            SetBatchOwner(members.Where(member => member._batchOwner == owner).ToArray(), null);
         }
 
-        async Task<TransferSnapshot?> SendOneAsync(FileSendViewModel sender, TransferDevice target)
+        async Task<TransferSnapshot?> SendOneAsync(TransferDevice target, string[] paths, FileSendHistory.RetryClaim? claim)
         {
             try
             {
-                return await _session.SendAsync(target, paths, token);
+                token.ThrowIfCancellationRequested();
+                if (claim?.CanSubmit(target.StableId) == false) return null;
+                DiagnosticLog.Info("Transfer", $"开始发送：{paths.Length} 个文件。");
+                var sending = _session.SendAsync(target, paths, token);
+                // 核心返回 Task 时已登记独立的任务 ID。随后拒收、取消或异常都由新任务负责。
+                claim?.Submitted(target.StableId);
+                return await sending;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 return null;
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                DiagnosticLog.Exception("Transfer", "发送文件异常", error);
                 reportFileError("无法发送，请检查文件和设备连接后重试。");
                 return null;
-            }
-            finally
-            {
-                if (sender != this) sender.IsSending = false;
             }
         }
     }

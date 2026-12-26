@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Hyperclix.Proto.Features;
+using Microsoft.Win32.SafeHandles;
 using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
@@ -41,10 +42,24 @@ internal sealed class IncomingFile
         string directory, int streamId, Func<CancellationToken, ValueTask<XiaomiFileChunk>> read,
         Action<int> progress, Action verifying, CancellationToken cancellationToken)
     {
+        var result = await SaveCoreAsync(directory, streamId, read, progress, verifying, false, cancellationToken);
+        return result.Path;
+    }
+
+    internal Task<(string Path, ReceivedFile? SavedFile)> SaveWithReceiptAsync(
+        string directory, int streamId, Func<CancellationToken, ValueTask<XiaomiFileChunk>> read,
+        Action<int> progress, Action verifying, CancellationToken cancellationToken) =>
+        SaveCoreAsync(directory, streamId, read, progress, verifying, true, cancellationToken);
+
+    private async Task<(string Path, ReceivedFile? SavedFile)> SaveCoreAsync(
+        string directory, int streamId, Func<CancellationToken, ValueTask<XiaomiFileChunk>> read,
+        Action<int> progress, Action verifying, bool trackIdentity, CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var temporary = Path.Combine(directory, $".{Guid.NewGuid():N}.partial");
         var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
             64 * 1024, FileOptions.Asynchronous | FileOptions.RandomAccess);
+        SafeFileHandle? verified = null;
         try
         {
             await using (file)
@@ -62,12 +77,19 @@ internal sealed class IncomingFile
                     if (!actual.AsSpan().SequenceEqual(_digest))
                         throw new InvalidDataException("文件内容校验失败。");
                 }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (trackIdentity) verified = IncomingFileCommit.Retain(file.SafeFileHandle);
             }
             cancellationToken.ThrowIfCancellationRequested();
-            return Publish(temporary, directory, cancellationToken);
+            using var commit = IncomingFileCommit.TryOpen(verified, temporary, FileInfo.Size);
+            // 提交句柄已接管文件。旧文件系统按路径移动前也要释放额外的属性句柄。
+            verified?.Dispose();
+            verified = null;
+            return Publish(temporary, directory, commit, cancellationToken);
         }
         catch
         {
+            verified?.Dispose();
             try { File.Delete(temporary); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             throw;
@@ -127,7 +149,8 @@ internal sealed class IncomingFile
         ranges.Add((start, end));
     }
 
-    private string Publish(string temporary, string directory, CancellationToken cancellationToken)
+    private (string Path, ReceivedFile? SavedFile) Publish(string temporary, string directory,
+        IncomingFileCommit? commit, CancellationToken cancellationToken)
     {
         var stem = Path.GetFileNameWithoutExtension(FileInfo.Name);
         var extension = Path.GetExtension(FileInfo.Name);
@@ -146,10 +169,21 @@ internal sealed class IncomingFile
             var length = Math.Min(stem.Length, maxStem);
             if (length > 0 && char.IsHighSurrogate(stem[length - 1])) length--;
             var target = Path.Combine(directory, stem[..length] + suffix + extension);
+            if (commit != null)
+            {
+                if (commit.TryRename(target, cancellationToken, out var conflict))
+                    return (target, commit.Receipt(target, FileInfo));
+                if (conflict) continue;
+
+                // 文件系统可能支持查询身份却不支持按句柄重命名。保留原有无覆盖提交方式。
+                commit.Dispose();
+                commit = null;
+                cancellationToken.ThrowIfCancellationRequested();
+            }
             try
             {
                 File.Move(temporary, target, overwrite: false);
-                return target;
+                return (target, null);
             }
             catch (IOException) when (File.Exists(target) || Directory.Exists(target))
             {

@@ -11,12 +11,17 @@ namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal sealed partial class XiaomiLyraClient
 {
-    internal async Task<IReadOnlyList<string>> ReceiveFilesAsync(
+    internal Task<IReadOnlyList<string>> ReceiveFilesAsync(
         Func<IReadOnlyList<TransferFile>, Task<string?>> confirm,
+        Action<TransferProgress> report, CancellationToken cancellationToken) =>
+        ReceiveBatchAsync(ReceiveDestination.FromFolder(confirm), report, cancellationToken);
+
+    internal async Task<IReadOnlyList<string>> ReceiveBatchAsync(
+        Func<IReadOnlyList<TransferFile>, Task<ReceiveDestination?>> confirm,
         Action<TransferProgress> report, CancellationToken cancellationToken)
     {
         await using var media = await AcceptMediaAsync(_fileRequests.Reader, cancellationToken);
-        return await MiExpressTransfer.ReceiveAsync(
+        return await MiExpressTransfer.ReceiveBatchAsync(
             media, _localIp, _endpoint.Address, confirm, report, cancellationToken);
     }
 

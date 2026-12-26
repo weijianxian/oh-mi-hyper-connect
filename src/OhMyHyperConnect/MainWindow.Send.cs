@@ -79,13 +79,37 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task<bool> ChooseRecipientsAsync(DeviceViewModel? source, string[]? paths, CancellationToken token)
+    private async Task SendFromHistoryAsync(TransferHistory.SendRequest request)
     {
-        if (!ViewModel.IsSignedIn || ViewModel.DeviceCards.Count == 0)
+        if (_closing || !request.IsCurrent) return;
+        try
         {
-            ViewModel.Error = "请先连接同一小米账号下的设备。";
+            await ChooseRecipientsAsync(null, null, _lifetime.Token, request);
+        }
+        catch (OperationCanceledException) when (_closing) { }
+        catch (Exception)
+        {
+            if (!_closing && request.IsCurrent) ViewModel.Error = "无法重新发送，请检查文件权限和设备连接。";
+        }
+    }
+
+    private async Task<bool> ChooseRecipientsAsync(DeviceViewModel? source, string[]? paths, CancellationToken token,
+        TransferHistory.SendRequest? history = null)
+    {
+        var failed = history?.FailedTargets;
+        var candidates = ViewModel.DeviceCards.Where(device => failed == null ||
+            failed.ContainsKey(device.Device.StableId)).ToArray();
+        if (!ViewModel.IsSignedIn || ViewModel.IsChangingAccount || candidates.Length == 0)
+        {
+            ViewModel.Error = failed == null ? "请先连接同一小米账号下的设备。" : "发送失败的设备尚未连接，请连接后重试。";
             return false;
         }
+        if (history != null && candidates.All(device => !device.Sender.CanEditFiles))
+        {
+            ViewModel.Error = "接收设备正在处理其他文件，请稍后重试。";
+            return false;
+        }
+        var offered = candidates.ToDictionary(device => device, device => device.Device);
         var preview = new ContentControl
         {
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -96,7 +120,7 @@ public sealed partial class MainWindow
         var choices = new Dictionary<DeviceViewModel, CheckBox>();
         var dialog = new ContentDialog
         {
-            Title = "选择接收设备",
+            Title = failed != null ? "仅重试失败设备" : history != null ? "重新发送文件" : "选择接收设备",
             PrimaryButtonText = "发送",
             IsPrimaryButtonEnabled = false,
             CloseButtonText = "取消",
@@ -107,23 +131,26 @@ public sealed partial class MainWindow
             }.Named("接收设备"))
         };
         IReadOnlyList<FileItem> files = [];
-        foreach (var device in ViewModel.DeviceCards)
+        foreach (var device in candidates)
         {
             var choice = new CheckBox
             {
                 Content = new TextBlock { Text = device.DeviceName, TextTrimming = TextTrimming.CharacterEllipsis },
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                IsChecked = device.Sender.CanEditFiles &&
-                    (device == source || (source == null && ViewModel.DeviceCards.Count == 1))
+                IsChecked = device.Sender.CanEditFiles && (failed != null || device == source ||
+                    (history == null && source == null && candidates.Length == 1))
             }.Tip(device.DeviceName).Named(device.DeviceName)
                 .Bind(Control.IsEnabledProperty, device.Sender, nameof(device.Sender.CanEditFiles));
             choice.Click += (_, _) => UpdateSelection();
             choices.Add(device, choice);
             devices.Children.Add(choice);
         }
+        if (failed != null && failed.Count > candidates.Length)
+            devices.Children.Add(Detail($"另有 {failed.Count - candidates.Length} 台失败设备未连接，可在连接后单独重试。"));
 
         using var reading = CancellationTokenSource.CreateLinkedTokenSource(token);
         ViewModel.PropertyChanged += DevicesChanged;
+        if (history != null) ViewModel.SendHistory.Changed += HistoryChanged;
         var load = LoadPreviewAsync();
         try
         {
@@ -133,16 +160,38 @@ public sealed partial class MainWindow
         finally
         {
             ViewModel.PropertyChanged -= DevicesChanged;
+            if (history != null) ViewModel.SendHistory.Changed -= HistoryChanged;
             reading.Cancel();
             await load;
         }
         token.ThrowIfCancellationRequested();
         var selected = choices.Where(item => item.Value.IsChecked == true).Select(item => item.Key).ToArray();
+        if (history?.IsCurrent == false || !selected.All(SameConnection))
+        {
+            if (ViewModel.IsSignedIn) ViewModel.Error = "传输记录或设备连接已变化，请重新选择。";
+            return false;
+        }
         if (selected.Length == 0 || (source != null && !CanUseTarget(source)) || !selected.All(CanUseTarget))
             return false;
         var owner = source ?? selected[0];
         return await owner.Sender.SendBatchAsync(files, selected.Select(device => device.Sender).ToArray(),
-            fromQueue: source != null, token);
+            fromQueue: source != null, token, history?.Retry, history == null ? null : () => history.IsCurrent);
+
+        bool SameConnection(DeviceViewModel device)
+        {
+            var previous = offered[device];
+            return ViewModel.DeviceCards.Contains(device) && device.Device.Id == previous.Id &&
+                device.Device.StableId == previous.StableId && device.Sender.Target is { } target &&
+                target.Id == previous.Id && target.StableId == previous.StableId;
+        }
+
+        void HistoryChanged()
+        {
+            if (history?.IsCurrent != false) return;
+            if (!_closing && ViewModel.IsSignedIn && !ViewModel.IsChangingAccount)
+                ViewModel.Error = "传输记录已变化，请重新选择。";
+            reading.Cancel();
+        }
 
         void UpdateSelection()
         {
@@ -153,12 +202,13 @@ public sealed partial class MainWindow
 
         void DevicesChanged(object? sender, PropertyChangedEventArgs args)
         {
-            if (args.PropertyName is not (nameof(ViewModel.DeviceCards) or nameof(ViewModel.IsSignedIn))) return;
-            var removed = choices.Keys.Where(device => !ViewModel.DeviceCards.Contains(device)).ToArray();
-            if (!ViewModel.IsSignedIn || removed.Length == choices.Count ||
+            if (args.PropertyName is not (nameof(ViewModel.DeviceCards) or nameof(ViewModel.IsSignedIn)
+                or nameof(ViewModel.IsChangingAccount))) return;
+            var removed = choices.Keys.Where(device => !SameConnection(device)).ToArray();
+            if (!ViewModel.IsSignedIn || ViewModel.IsChangingAccount || removed.Length == choices.Count ||
                 removed.Any(device => device == source || choices[device].IsChecked == true))
             {
-                if (ViewModel.IsSignedIn) ViewModel.Error = "设备已断开，请重新选择接收设备。";
+                if (ViewModel.IsSignedIn && !ViewModel.IsChangingAccount) ViewModel.Error = "设备已断开，请重新选择接收设备。";
                 reading.Cancel();
                 return;
             }
@@ -171,7 +221,13 @@ public sealed partial class MainWindow
             try
             {
                 string description;
-                if (source != null)
+                if (history != null)
+                {
+                    files = await history.ReadFilesAsync(reading.Token);
+                    reading.Token.ThrowIfCancellationRequested();
+                    description = FileSelection.Describe(files);
+                }
+                else if (source != null)
                 {
                     files = source.Sender.Files.ToArray();
                     description = source.Sender.Notice;
@@ -190,7 +246,17 @@ public sealed partial class MainWindow
             catch (OperationCanceledException) when (reading.IsCancellationRequested) { }
             catch (FileSelectionException error)
             {
-                preview.Content = Detail(error.Message).Live();
+                files = [];
+                preview.Content = Detail(history == null ? error.Message : "源文件已变化或无法核对，请重新选择文件。").Live();
+            }
+            catch (Exception error) when (history != null && error is InvalidDataException or
+                IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+                System.Security.SecurityException)
+            {
+                files = [];
+                preview.Content = Detail(error is InvalidDataException
+                    ? "文件已更改或无法核对，请打开接收文件夹重新选择。"
+                    : "源文件已移动、被占用或无权读取，请检查后重试。").Live();
             }
         }
     }

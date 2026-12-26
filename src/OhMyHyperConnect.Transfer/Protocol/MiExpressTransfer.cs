@@ -38,7 +38,10 @@ internal static class MiExpressTransfer
                 files.Select(file => new XiaomiWireFile(file.Name, (ulong)file.Size, file.Id,
                     Convert.ToHexStringLower(file.Sha256), file.MimeType)));
             await control.SendBytesAsync(request, token);
-            report(new TransferProgress(TransferPhase.WaitingForConfirmation, 0, total));
+            report(new TransferProgress(TransferPhase.WaitingForConfirmation, 0, total)
+            {
+                PreparedFiles = files.Select(file => new TransferFile(file.Name, file.Size)).ToArray()
+            });
             var response = FileSendRequestResponseBody.Parser.ParseFrom(
                 await control.WaitEnvelopeAsync(2, OfferTimeout, token));
             CheckRequestId(requestId, response.RequestId);
@@ -97,14 +100,31 @@ internal static class MiExpressTransfer
             throw new InvalidDataException("对端未成功接收文件。");
     }
 
-    internal static async Task<IReadOnlyList<string>> ReceiveAsync(
+    internal static Task<IReadOnlyList<string>> ReceiveAsync(
         IXiaomiMediaChannel media, IPAddress localIp, IPAddress peerIp,
         Func<IReadOnlyList<TransferFile>, Task<string?>> confirm, Action<TransferProgress> report,
+        CancellationToken cancellationToken) =>
+        ReceiveBatchAsync(media, localIp, peerIp, ReceiveDestination.FromFolder(confirm), report, cancellationToken);
+
+    internal static async Task<IReadOnlyList<string>> ReceiveBatchAsync(
+        IXiaomiMediaChannel media, IPAddress localIp, IPAddress peerIp,
+        Func<IReadOnlyList<TransferFile>, Task<ReceiveDestination?>> confirm, Action<TransferProgress> report,
         CancellationToken cancellationToken)
     {
         var saved = new List<string>();
         var control = new XiaomiExpressControl(media);
-        await control.RunAsync(async token =>
+        try
+        {
+            await control.RunAsync(ReceiveCoreAsync, cancellationToken);
+            return saved;
+        }
+        catch (IOException error) when (ReceiveSpaceReservation.IsDiskFull(error))
+        {
+            // 预检之后其他程序仍可能占用空间。
+            throw new ReceiveSpaceException();
+        }
+
+        async Task ReceiveCoreAsync(CancellationToken token)
         {
             const byte laneCount = 8;
             var key = RandomNumberGenerator.GetBytes(16);
@@ -126,7 +146,11 @@ internal static class MiExpressTransfer
             }
 
             token.ThrowIfCancellationRequested();
-            var directory = Directory.CreateDirectory(destination).FullName;
+            using var batch = destination.CreateNew ? ReceiveBatchFolder.Create(destination.Directory, token) : null;
+            var directory = batch is null
+                ? Directory.CreateDirectory(destination.Directory).FullName : destination.Directory;
+            using var space = await ReceiveSpaceReservation.AcquireAsync(directory, batch != null, total, token);
+            token.ThrowIfCancellationRequested();
             await control.SendBytesAsync(
                 XiaomiLyraProtocol.EncodeFileRequestResponse(offer.RequestId, accept: true), token);
             await lanes.WaitConnectedAsync(token);
@@ -144,12 +168,20 @@ internal static class MiExpressTransfer
                 progress.Begin(file.FileInfo.Name);
                 await control.SendRawAsync(
                     XiaomiMiExpress.StreamBegin(control.NextSerial(), stream.Id, 2), token);
-                var path = await file.SaveAsync(directory, stream.Id, lanes.ReadAsync,
-                    progress.Advance, () =>
+                var (path, savedFile) = await file.SaveWithReceiptAsync(directory, stream.Id, lanes.ReadAsync,
+                    count =>
                     {
+                        space?.Written(count);
+                        progress.Advance(count);
+                    }, () =>
+                    {
+                        space?.Flushed();
                         if (remaining.Count == 0) progress.Verifying();
                     }, token);
+                // 提交成功后先记录路径和可核实的身份，再处理取消或发送结束应答。
+                batch?.Keep();
                 saved.Add(path);
+                progress.Saved(path, savedFile, remaining.Count == 0);
                 await control.SendRawAsync(
                     XiaomiMiExpress.StreamEnd(control.NextSerial(), stream.Id), token);
             }
@@ -162,8 +194,7 @@ internal static class MiExpressTransfer
                 throw new InvalidDataException("完成请求与文件清单不符。");
             lanes.CheckFinished();
             await control.SendBytesAsync(XiaomiLyraProtocol.EncodeCompleteResponse(offer.RequestId), token);
-        }, cancellationToken);
-        return saved;
+        }
     }
 
     internal static Dictionary<string, IncomingFile> ParseManifest(FileSendRequestBody request)
@@ -211,10 +242,17 @@ internal static class MiExpressTransfer
 
         internal void Verifying() => Update(TransferPhase.Verifying);
 
-        private void Update(TransferPhase phase)
+        internal void Saved(string path, ReceivedFile? savedFile, bool last) =>
+            Update(last ? TransferPhase.Verifying : TransferPhase.Transferring, path, savedFile);
+
+        private void Update(TransferPhase phase, string? savedPath = null, ReceivedFile? savedFile = null)
         {
             _lastUpdate = Environment.TickCount64;
-            report(new TransferProgress(phase, _done, total, _name));
+            report(new TransferProgress(phase, _done, total, _name)
+            {
+                SavedPath = savedPath,
+                SavedFile = savedFile
+            });
         }
     }
 }

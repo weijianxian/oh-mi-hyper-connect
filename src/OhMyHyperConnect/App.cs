@@ -78,6 +78,8 @@ public sealed partial class App : Application, IXamlMetadataProvider
             clipboard.Dispose();
             _window = null;
         };
+        await _window.InitializeTransferNotificationsAsync(notifications);
+        if (_window == null) return;
         await _window.StartAsync(DesktopLaunch.Parse(Environment.GetCommandLineArgs()[1..]));
 
         void OnActivated(object? sender, AppActivationArguments activation)

@@ -8,8 +8,8 @@ namespace OhMyHyperConnect.Views;
 /// <summary>由宿主传入正在接收手机通知的同一个实例。退出时可等待 PendingSave。</summary>
 internal sealed class NotificationPrivacySetting
 {
-    private const string Label = "隐藏手机通知内容";
-    private const string Description = "开启后，所有设备的新通知只显示应用和设备名称。";
+    private const string Label = "隐藏通知内容";
+    private const string Description = "手机通知只显示应用和设备名称，文件互传通知只显示收发结果。";
     private readonly WindowsPhoneNotifications _notifications;
     private readonly ToggleSwitch _toggle = new ToggleSwitch
     {

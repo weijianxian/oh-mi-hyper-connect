@@ -1,33 +1,15 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.ViewModels;
 using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Views;
 
-internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler openFolder)
+internal sealed partial class TransferHistory(MainViewModel model, RoutedEventHandler openFolder,
+    Func<TransferHistory.SendRequest, Task> sendFromHistory,
+    Func<ContentDialog, CancellationToken, Task<ContentDialogResult>> showDialog, CancellationToken lifetime)
 {
-    internal Grid All()
-    {
-        var empty = Stack(16,
-            Glyph("\uE81C", 36).Themed(static icon => icon.Foreground = Brush("TextFillColorSecondaryBrush")),
-            new TextBlock
-            {
-                Text = "本次会话暂无传输记录",
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap
-            }.Themed(static text => text.Foreground = Brush("TextFillColorSecondaryBrush")));
-        return new Grid
-        {
-            Children =
-            {
-                ItemList.Create(model.Transfers, "本次登录期间的传输记录", TransferCard)
-                    .VisibleWhen(model, nameof(model.HasTransfers)),
-                empty.Centered().VisibleWhen(model, nameof(model.HasNoTransfers))
-            }
-        };
-    }
-
     internal StackPanel ForCurrentDevice() =>
         ItemList.Cards(8, model, nameof(model.DeviceTransfers), () => model.DeviceTransfers, TransferCard);
 
@@ -37,7 +19,9 @@ internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler op
             ItemList.Cards(8, model, nameof(model.RecentTransfers), () => model.RecentTransfers, TransferCard))
             .VisibleWhen(model, nameof(model.HasTransfers));
 
-    private Border TransferCard(TransferItemViewModel item)
+    private Border TransferCard(TransferItemViewModel item) => Card(Summary(item));
+
+    private StackPanel Summary(TransferItemViewModel item, Button? remove = null)
     {
         var summary = Stack(2,
             new TextBlock
@@ -56,12 +40,13 @@ internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler op
             {
                 new Button { Content = "取消", Command = item.CancelCommand }
                     .VisibleWhen(item, nameof(item.IsActive)),
-                new Button { Content = "打开文件夹", Tag = item.Destination }.OnClick(openFolder)
+                new Button { Content = "打开文件夹", Tag = item }.OnClick(openFolder)
                     .Tip(item.Destination ?? string.Empty)
                     .VisibleWhen(item, nameof(item.Received))
             }
         };
-        return Card(Stack(8,
+        if (item.Direction == TransferDirection.Send) AddSendAgainButton(actions, item);
+        var content = Stack(8,
             Columns(12, [Auto, Star, Auto], Glyph(item.Glyph, 20), summary.Centered(), actions.Centered()),
             new ProgressBar().Named(item.Title)
                 .Bind(ProgressBar.ValueProperty, item, nameof(item.Percent))
@@ -69,10 +54,14 @@ internal sealed class TransferHistory(MainViewModel model, RoutedEventHandler op
                 .VisibleWhen(item, nameof(item.IsActive)),
             Columns(8, [Star, Auto],
                 Detail().Bind(TextBlock.TextProperty, item, nameof(item.Status)).Live(),
-                Detail().Bind(TextBlock.TextProperty, item, nameof(item.ProgressText))),
+                Detail().Bind(TextBlock.TextProperty, item, remove != null ? nameof(item.HistoryProgress) : nameof(item.ProgressText))),
             new TextBlock { TextWrapping = TextWrapping.Wrap }
                 .Bind(TextBlock.TextProperty, item, nameof(item.Error))
                 .VisibleWhen(item, nameof(item.Failed))
-                .Themed(static text => text.Foreground = Brush("SystemFillColorCriticalBrush"))));
+                .Themed(static text => text.Foreground = Brush("SystemFillColorCriticalBrush")));
+        if (remove != null)
+            content.Children.Add(Columns(8, [Star, Auto],
+                Detail().Bind(TextBlock.TextProperty, item, nameof(item.Timing)).Centered(), remove));
+        return content;
     }
 }
