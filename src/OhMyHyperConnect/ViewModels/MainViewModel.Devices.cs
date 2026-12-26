@@ -67,6 +67,7 @@ public sealed partial class MainViewModel
 
     private void DismissDeviceQueries()
     {
+        CurrentDevice?.DismissRelay();
         CurrentDevice?.DismissDeviceStatus();
         CancelPowerQuery();
     }

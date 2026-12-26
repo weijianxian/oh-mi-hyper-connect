@@ -10,6 +10,7 @@ internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
     nameof(DeviceName), nameof(ClipboardEnabled), nameof(ClipboardStatus), nameof(CanToggleClipboard),
     nameof(NotificationsEnabled), nameof(NotificationStatus), nameof(CanToggleNotifications),
     nameof(CameraStatus), nameof(CameraAction), nameof(CanToggleCamera),
+    nameof(RelayStatus),
     nameof(ScreenStatus), nameof(ScreenAction), nameof(CanToggleScreen), nameof(IsScreenConnecting)
 ], [])]
 public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session,
@@ -149,6 +150,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     public async ValueTask DisposeAsync()
     {
         _disposed = true;
+        DismissRelay();
         DismissDeviceStatus();
         CanToggleClipboard = false;
         OnPropertyChanged(nameof(CanToggleNotifications));

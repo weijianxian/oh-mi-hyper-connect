@@ -1,0 +1,33 @@
+// 按 HyperClix 的 Mirror CAST 线格式独立声明接力预览字段。
+// 图标、时间戳（含旧版 varint）、Cookie 和目标应用由解析器直接跳过。
+syntax = "proto2";
+package duo.screen;
+option csharp_namespace = "OhMyHyperConnect.Transfer.Protocol";
+
+message RelayForeground {
+  optional bytes display_name = 1;
+  optional bytes description = 3;
+  optional bytes package_name = 4;
+  optional uint32 kind = 5; // 1 是浏览器
+  optional bool hidden = 7;
+  optional bool removed = 12;
+}
+
+message RelayWebPage {
+  optional bytes address = 2;
+  optional uint64 session_id = 5;
+  optional bytes package_name = 6;
+}
+
+// CAST 30 只接收可预览的网页地址、会话和来源，跳过应用签名和目标列表。
+message RelayAppIntent {
+  optional bytes address = 3;
+  optional uint64 session_id = 4;
+  optional bytes package_name = 5;
+}
+
+message RelayReceipt {
+  optional uint64 session_id = 1;
+  optional uint32 event_id = 2;
+  optional int32 result = 4;
+}

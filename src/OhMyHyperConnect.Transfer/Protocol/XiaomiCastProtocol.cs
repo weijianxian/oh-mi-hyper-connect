@@ -162,9 +162,15 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
             // 按帧首字节固定收件箱。跨包期间切换应用或关闭再开启不得把旧帧交给新订阅。
             var notificationStarted = _packetArrived;
             var inbox = _remaining.Span[0] == Notification ? _packetInbox : null;
+            var relay = CaptureRelay(_remaining.Span[0]);
             bool standby = Standby;
             await ReadExactlyAsync(header.Length, header, token);
             var length = PayloadLength(header);
+            if (relay != null)
+            {
+                await ReadRelayAsync(relay, header[0], length, token);
+                continue;
+            }
             // 类型 46 的字段全部可选，手机可省略主桌面、媒体通道和解除静音的零值。
             if (length == 0 && header[0] != AudioFocus) continue;
             if (inbox != null && length <= XiaomiCastNotification.MaxPayload)

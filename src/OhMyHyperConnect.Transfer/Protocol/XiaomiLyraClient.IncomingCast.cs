@@ -106,14 +106,25 @@ internal sealed partial class XiaomiLyraClient
     {
         PendingCast? pending;
         Task preparation;
-        lock (_channelsGate)
+        while (true)
         {
-            token.ThrowIfCancellationRequested();
-            _lifecycle.Token.ThrowIfCancellationRequested();
-            if (CastInUse) throw new InvalidOperationException("该设备已在投屏。");
-            _openingCast = true;
-            pending = _incomingCast;
-            preparation = _incomingCastTask;
+            Task released;
+            lock (_channelsGate)
+            {
+                token.ThrowIfCancellationRequested();
+                _lifecycle.Token.ThrowIfCancellationRequested();
+                if (_relayCastReleased == null)
+                {
+                    if (CastInUse) throw new InvalidOperationException("该设备已在投屏。");
+                    _openingCast = true;
+                    pending = _incomingCast;
+                    preparation = _incomingCastTask;
+                    break;
+                }
+                released = _relayCastReleased.Task;
+            }
+            // 关闭接力后立即投屏时，等临时通道释放，再在锁内重新检查并领取。
+            await released.WaitAsync(token);
         }
         try
         {

@@ -38,6 +38,7 @@ internal static class DeviceCard
             header,
             Feature("\uE7F4", "投屏", model, nameof(model.ScreenStatus), screen),
             Feature("\uE722", "手机相机", model, nameof(model.CameraStatus), CameraWindow.CreateButton(owner, model)),
+            Feature("\uE774", "应用接力", model, nameof(model.RelayStatus), AppRelayView.Create(owner, model)),
             Feature("\uE77F", "剪贴板互通", model, nameof(model.ClipboardStatus), clipboard),
             Feature("\uEA8F", "通知同步", model, nameof(model.NotificationStatus), notifications,
                 Inline(4, NotificationAppPicker.Create(model), NotificationHelp(showTestNotification)))));

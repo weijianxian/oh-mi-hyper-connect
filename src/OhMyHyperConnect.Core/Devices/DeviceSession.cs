@@ -72,7 +72,8 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
     private async Task StopQueriesAsync()
     {
         using (_stopQueries)
-            await Task.WhenAll(_stopQueries.CancelAsync(), _appQueryFinished, _powerQueryFinished).ConfigureAwait(false);
+            await Task.WhenAll(_stopQueries.CancelAsync(), _appQueryFinished, _powerQueryFinished,
+                _relayQueryFinished).ConfigureAwait(false);
     }
 
     public Task<string?> StartClipboardAsync(Action ready)
