@@ -4,12 +4,15 @@ using OhMyHyperConnect.Core.Cloud;
 
 namespace OhMyHyperConnect.ViewModels;
 
-internal enum CloudOperation { Restore, SignIn, Connect, RecheckRoot, Open, Refresh, Disconnect, SignOut }
+internal enum CloudOperation { Restore, SignIn, Connect, RecheckRoot, Open, Refresh, Disconnect, SignOut, SaveFile }
 
 [WinRT.GeneratedBindableCustomProperty([
     nameof(StatusText), nameof(RootPath), nameof(IsSignedIn), nameof(IsConnected), nameof(NeedsFolder),
     nameof(ShowWebLink), nameof(ShowLocalActions), nameof(ShowOtherAccount), nameof(Description),
-    nameof(PrimaryText), nameof(IsIdle), nameof(IsBusy), nameof(CanCancel), nameof(Error), nameof(HasError)
+    nameof(PrimaryText), nameof(IsIdle), nameof(IsBusy), nameof(CanCancel), nameof(Error), nameof(HasError),
+    nameof(ShowQuota), nameof(QuotaText), nameof(HasQuota), nameof(QuotaPercent), nameof(ReadingQuota),
+    nameof(CanReadQuota), nameof(ShowFiles), nameof(FileMessage), nameof(ReadingFiles), nameof(CanGoUp),
+    nameof(CanSaveFile), nameof(FileSaveMessage), nameof(HasFileSaveMessage), nameof(HasSavedFile)
 ], [])]
 public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
 {
@@ -47,7 +50,8 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
     internal partial CloudBridgeStatus Status { get; private set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(StatusText), nameof(IsIdle), nameof(IsBusy), nameof(CanCancel))]
+    [NotifyPropertyChangedFor(nameof(StatusText), nameof(IsIdle), nameof(IsBusy), nameof(CanCancel), nameof(CanReadQuota))]
+    [NotifyPropertyChangedFor(nameof(CanSaveFile), nameof(CanGoUp))]
     internal partial CloudOperation? Operation { get; private set; }
 
     [ObservableProperty]
@@ -69,7 +73,7 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
     public bool IsIdle => Operation == null && !_closed && !_lifetime.IsCancellationRequested;
     public bool IsBusy => Operation != null;
     public bool CanCancel => Operation is CloudOperation.Restore or CloudOperation.Connect
-        or CloudOperation.RecheckRoot or CloudOperation.Refresh;
+        or CloudOperation.RecheckRoot or CloudOperation.Refresh or CloudOperation.SaveFile;
 
     private CloudOperation PrimaryOperation => Status switch
     {
@@ -94,10 +98,12 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         CloudOperation.Connect => "正在连接云盘…",
         CloudOperation.RecheckRoot => "正在重新检查云盘访问权限…",
         CloudOperation.Open => "正在打开小米云盘…",
+        CloudOperation.SaveFile => "正在另存云盘文件…",
         CloudOperation.Refresh => "正在刷新文件列表…",
         CloudOperation.Disconnect => "正在断开云盘连接…",
         CloudOperation.SignOut => "正在退出小米云服务…",
         _ when Status.IsRootProtected => "云盘根目录受保护",
+        _ when IsConnected && !_bridge.HasSnapshot => "已连接，请刷新文件列表",
         _ when IsConnected && Status.ProtectedCount > 0 =>
             $"已连接，{Status.ItemCount:N0} 项可用，{Status.ProtectedCount:N0} 项受保护",
         _ when IsConnected => $"已连接，共 {Status.ItemCount:N0} 项",
@@ -107,7 +113,9 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
 
     private void OnItemAccessChanged() => _dispatch(() =>
     {
-        if (!_closed && !_lifetime.IsCancellationRequested) Status = _bridge.Status;
+        if (_closed || _lifetime.IsCancellationRequested) return;
+        Status = _bridge.Status;
+        UpdateDrive(accessChanged: true);
     });
 
     private void OnAuthorizationExpired() => _dispatch(() =>
@@ -115,6 +123,7 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         if (_closed || _lifetime.IsCancellationRequested) return;
         // 下载失败的通知可能晚于下一次登录，回到 UI 线程再取当前状态。
         Status = _bridge.Status;
+        UpdateDrive();
         if (!IsSignedIn && Operation != CloudOperation.SignIn) RequireSignIn();
     });
 
@@ -147,6 +156,7 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         if (IsSignedIn && !current.IsSignedIn)
         {
             Status = current;
+            UpdateDrive();
             RequireSignIn();
             return Task.CompletedTask;
         }
@@ -160,12 +170,14 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         if (CanCancel && _current != null) await Task.WhenAll(_current.CancelAsync(), _work);
     }
 
-    private async Task RunAsync(CloudOperation operation, string? folder)
+    private async Task RunAsync(CloudOperation operation, string? folder,
+        (CloudFileListing Listing, CloudEntry Entry)? save = null)
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime);
         var token = request.Token;
         _current = request;
         Operation = operation;
+        PauseDrive(operation);
         DismissError();
         try
         {
@@ -187,6 +199,9 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
                     break;
                 case CloudOperation.Open:
                     await _bridge.OpenFolderAsync(token);
+                    break;
+                case CloudOperation.SaveFile when save is { } file:
+                    await SaveFileCoreAsync(file.Listing, file.Entry, token);
                     break;
                 case CloudOperation.Refresh:
                     await Task.Run(() => _bridge.RefreshAsync(token), token);
@@ -225,6 +240,7 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
             Status = _bridge.Status;
             _current = null;
             Operation = null;
+            UpdateDrive(resume: HasFileSaveMessage ? save?.Listing : null);
         }
     }
 
@@ -252,9 +268,10 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         _closed = true;
         _bridge.AuthorizationExpired -= OnAuthorizationExpired;
         _bridge.ItemAccessChanged -= OnItemAccessChanged;
+        SelectDrive(false);
         try
         {
-            await Task.WhenAll(_current?.CancelAsync() ?? Task.CompletedTask, _work);
+            await Task.WhenAll(_current?.CancelAsync() ?? Task.CompletedTask, _work, _quotaWork, _fileWork);
         }
         finally
         {

@@ -171,7 +171,7 @@ public sealed partial class XiaomiCloudDrive
         if (uri.Scheme != Cloud.Scheme || uri.Authority != Cloud.Authority || uri.UserInfo.Length != 0)
             throw InvalidResponse();
         var paceGalleryRequest = uri.AbsolutePath is GallerySearchPath or GalleryResultPath
-            or GalleryImageListPath or GalleryTimelinePath
+            or GalleryImageListPath or GalleryTimelinePath or GalleryTrashPath
             or "/gallery/storage" or "/gallery/image/storage" or "/gallery/video/storage" ||
             uri.AbsolutePath == GalleryDateListPath && uri.Query.Contains("&startDate=", StringComparison.Ordinal);
         if (paceGalleryRequest)
@@ -218,9 +218,10 @@ public sealed partial class XiaomiCloudDrive
             throw new InvalidDataException("小米云盘未能完成请求，请稍后重试。");
         }
 
-        // 仅录音列表的成功空页可省略 data，仍须核对响应头和信封中的账号。
+        // 录音列表和最近删除的成功空页可省略 data，仍须核对响应头和信封中的账号。
         json.TryGetProperty("data", out var data);
-        if (uri.AbsolutePath == RecordingListPath && data.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        if (uri.AbsolutePath is (RecordingListPath or RecordingTrashPath) &&
+            data.ValueKind is (JsonValueKind.Undefined or JsonValueKind.Null))
             data = JsonElement.Parse("{}"u8);
         if (data.ValueKind != JsonValueKind.Object) throw InvalidResponse();
         if (session is not null) VerifyAccount(response, uri, json, data, session.UserId);

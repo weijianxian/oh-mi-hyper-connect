@@ -16,7 +16,12 @@ public sealed partial class MainWindow
     {
         var dispatcher = DispatcherQueue;
         return new CloudPage(new CloudViewModel(bridge, _lifetime.Token, action => dispatcher.TryEnqueue(() => action()),
-            ShowCloudSignInAsync, ChooseCloudFolderAsync, ConfirmCloudSignOutAsync),
+            ShowCloudSignInAsync, ChooseCloudFolderAsync, ConfirmCloudSignOutAsync)
+            {
+                PickDriveFilePath = (name, token) =>
+                    CloudFileBrowser.PickSavePathAsync(AppWindow.Id, _dialogGate, name, token),
+                CreateDriveFileSave = CloudFileSave.Create
+            },
             new CloudLibraryViewModel(OpenCloudItemAsync, VerifyCloudDeviceAsync,
                 token => PickCloudFolderAsync("选择原件的保存位置", "保存到此文件夹", token), CloudMediaFiles.SaveAsync)
             {
@@ -31,7 +36,21 @@ public sealed partial class MainWindow
                 CreateNoteFolderExport = CloudNoteFiles.CreateFolderExport,
                 ShowNoteImage = (library, item, image, token) =>
                     CloudNoteImagePreview.ShowAsync(library, item, image, ShowDialogAsync, token)
-            });
+            }, FindDevicesAsync, ShowTrashAsync, _lifetime.Token);
+
+        async Task ShowTrashAsync(CloudTrashSource source, CancellationToken token)
+        {
+            try { await CloudTrashDialog.OpenAsync(bridge, source, ShowDialogAsync, token); }
+            catch (Exception) when (token.IsCancellationRequested) { }
+            catch (Exception) { ViewModel.Error = "无法打开最近删除窗口，请稍后重试。"; }
+        }
+
+        async Task FindDevicesAsync(CancellationToken token)
+        {
+            try { await CloudFindDevicesDialog.OpenAsync(bridge, ShowDialogAsync, token); }
+            catch (Exception) when (token.IsCancellationRequested) { }
+            catch (Exception) { ViewModel.Error = "无法打开查找设备窗口，请稍后重试。"; }
+        }
     }
 
     private Task RestoreCloudAsync() => _cloudPage.Model.RestoreAsync();

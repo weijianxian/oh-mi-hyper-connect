@@ -342,6 +342,7 @@ public sealed partial class XiaomiCloudDrive
         var operation = path switch
         {
             RecordingListPath => "读取录音列表",
+            RecordingTrashPath => "读取最近删除的录音",
             _ when path.EndsWith("/block/storage", StringComparison.Ordinal) => "读取录音的存储信息",
             _ => "获取录音下载地址"
         };

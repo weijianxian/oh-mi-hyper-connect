@@ -1,7 +1,7 @@
 namespace OhMyHyperConnect.Core.Cloud;
 
 /// <summary>管理独立的云盘登录和同步根。状态只在相应操作完成后发布。</summary>
-public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLocationStore locations)
+public sealed partial class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLocationStore locations)
     : IAsyncDisposable
 {
     private readonly Lock _gate = new();
@@ -13,6 +13,8 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
     private Connection? _connection;
     private readonly HashSet<string> _deniedDownloads = new(StringComparer.Ordinal);
     private CloudBridgeStatus _catalog = new(false, false, null, 0);
+    private CloudSnapshot? _snapshot;
+    private object _fileVersion = new();
 
     public CloudBridgeStatus Status
     {
@@ -34,6 +36,7 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
             {
                 _catalog = value;
                 _deniedDownloads.Clear();
+                _snapshot = null;
             }
         }
     }
@@ -53,6 +56,57 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         get { lock (_gate) return _session?.Library; }
     }
 
+    public bool SupportsQuota => drive is ICloudQuota;
+
+    public async Task<CloudQuota> GetQuotaAsync(CancellationToken cancellationToken)
+    {
+        if (drive is not ICloudQuota provider) throw new NotSupportedException();
+        LoginSession session;
+        lock (_gate) session = _session ?? throw new CloudLoginRequiredException();
+        CloudQuota? result = null;
+        await RunAsync(async token =>
+        {
+            // 排队期间即使重新登录同一账号，也不能沿用上次授权发起的请求。
+            if (!ReferenceEquals(session, _session)) throw new OperationCanceledException();
+            if (Status.IsRootProtected) throw new CloudEncryptionException(isRoot: true);
+            using var request = session.Link(token);
+            result = await provider.GetQuotaAsync(request.Token).ConfigureAwait(false);
+            request.Token.ThrowIfCancellationRequested();
+        }, cancellationToken).ConfigureAwait(false);
+        return result ?? throw new InvalidDataException();
+    }
+
+    private CloudSnapshot? ActiveSnapshot =>
+        _shutdown == null && _session is { Expired.IsCancellationRequested: false } ? _snapshot : null;
+
+    public bool HasSnapshot
+    {
+        get { lock (_gate) return ActiveSnapshot != null; }
+    }
+
+    public bool IsCurrent(CloudFileListing listing)
+    {
+        lock (_gate) return ActiveSnapshot != null && ReferenceEquals(listing.Version, _fileVersion);
+    }
+
+    /// <summary>在当前快照中浏览或全盘查找。locate 表示返回目标所在目录并选中该项。</summary>
+    public CloudFileListing BrowseFiles(CloudEntry? target, bool locate, string query, CancellationToken cancellationToken)
+    {
+        CloudSnapshot snapshot;
+        HashSet<string>? denied;
+        object version;
+        lock (_gate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            snapshot = ActiveSnapshot ?? throw new CloudItemAccessException();
+            version = _fileVersion;
+            denied = _deniedDownloads.Count == 0 ? null : new(_deniedDownloads, StringComparer.Ordinal);
+        }
+        var listing = snapshot.Browse(version, denied, target, locate, query, cancellationToken);
+        if (!IsCurrent(listing)) throw new CloudItemAccessException();
+        return listing;
+    }
+
     private void ReportAccess(CloudBridgeStatus catalog, string id, bool denied)
     {
         lock (_gate)
@@ -63,6 +117,8 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
             if (!catalog.IsConnected || !ReferenceEquals(catalog, _catalog)) return;
             var changed = denied ? _deniedDownloads.Add(id) : _deniedDownloads.Remove(id);
             if (!changed) return;
+            _fileVersion = new();
+            CancelFileSave();
         }
         ItemAccessChanged?.Invoke();
     }
@@ -74,6 +130,8 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
             // 后台复核可能晚于刷新或切换账号。只暂停发起请求的快照，保留已有的单项计数。
             if (_catalog.IsRootProtected || catalog != null && !ReferenceEquals(catalog, _catalog)) return;
             _catalog = _catalog with { IsRootProtected = true };
+            _snapshot = null;
+            CancelFileSave();
         }
         ItemAccessChanged?.Invoke();
     }
@@ -116,7 +174,8 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
                 throw new InvalidOperationException("请先连接云盘目录。");
             using var request = session.Link(token);
             // 已连接时只有完整应用新快照，才能同时恢复按需读取和更新条目计数。
-            Status = await ApplySnapshotAsync(root, request.Token).ConfigureAwait(false);
+            var snapshot = await ApplySnapshotAsync(root, request.Token).ConfigureAwait(false);
+            PublishSnapshot(root, snapshot);
         }, cancellationToken);
 
     public Task DisconnectAsync(CancellationToken cancellationToken) =>
@@ -191,10 +250,10 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         try
         {
             await files.ConnectAsync(root, session.AccountId, connection.DownloadAsync, token).ConfigureAwait(false);
-            var status = await ApplySnapshotAsync(root, token).ConfigureAwait(false);
+            var snapshot = await ApplySnapshotAsync(root, token).ConfigureAwait(false);
             if (remember) await locations.SaveAsync(session.AccountId, folder, token).ConfigureAwait(false);
             connection.PendingRemoval = null;
-            Status = status;
+            PublishSnapshot(root, snapshot);
         }
         catch (Exception error) when (error is not CloudLoginRequiredException)
         {
@@ -203,13 +262,25 @@ public sealed class CloudBridge(ICloudDrive drive, ICloudFiles files, ICloudLoca
         }
     }
 
-    private async Task<CloudBridgeStatus> ApplySnapshotAsync(string root, CancellationToken token)
+    private async Task<CloudSnapshot> ApplySnapshotAsync(string root, CancellationToken token)
     {
+        // 枚举和本地应用都可能中途发现撤权。失败或取消时不能再用旧目录查找文件。
+        lock (_gate) _snapshot = null;
         var snapshot = await CloudSnapshot.ReadAsync(drive, root, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         await files.ApplyAsync(snapshot, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        return new CloudBridgeStatus(true, true, root, snapshot.Entries.Count, snapshot.ProtectedCount);
+        return snapshot;
+    }
+
+    private void PublishSnapshot(string root, CloudSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            Status = new(true, true, root, snapshot.Entries.Count, snapshot.ProtectedCount);
+            _snapshot = snapshot;
+            _fileVersion = new();
+        }
     }
 
     private async Task DetachAsync(bool unregister)

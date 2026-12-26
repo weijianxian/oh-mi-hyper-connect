@@ -1,13 +1,83 @@
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace OhMyHyperConnect.Core.Cloud;
 
+/// <summary>一次快照及其可见范围内的目录或搜索结果。定位和进入子目录均沿用原条目。</summary>
+public sealed class CloudFileListing
+{
+    internal CloudFileListing(object version, CloudEntry? folder, string query,
+        IReadOnlyList<CloudEntry> entries, CloudEntry? selected)
+    {
+        Version = version;
+        Folder = folder;
+        Query = query;
+        Entries = entries;
+        Selected = selected;
+    }
+
+    internal object Version { get; }
+    public CloudEntry? Folder { get; }
+    public string Query { get; }
+    public IReadOnlyList<CloudEntry> Entries { get; }
+    public CloudEntry? Selected { get; }
+}
+
 /// <summary>已完成分页的云盘快照。受保护的内容不可用时，缺席的项目不能视为云端已删除。</summary>
 public sealed record CloudSnapshot(IReadOnlyList<CloudEntry> Entries, int ProtectedCount = 0)
 {
     private const int MaxPathLength = 32767;
+
+    internal CloudFileListing Browse(object version, HashSet<string>? denied, CloudEntry? target,
+        bool locate, string query, CancellationToken token)
+    {
+        // 搜索词只参与文本比较。目录位置必须来自同一份快照，重名后缀以实际映射路径为准。
+        var directory = locate && target != null
+            ? Path.GetDirectoryName(target.RelativePath) ?? "" : target?.RelativePath ?? "";
+        query = query.Trim();
+        var filter = query.Replace('/', Path.DirectorySeparatorChar);
+        var matches = new List<CloudEntry>();
+        CloudEntry? folder = null;
+        CloudEntry? selected = null;
+        foreach (var entry in Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            if (denied?.Contains(entry.Item.Id) == true) continue;
+            if (entry.Item.IsFolder && entry.RelativePath == directory) folder = entry;
+            var path = entry.RelativePath.AsSpan();
+            if (filter.Length == 0)
+            {
+                if (!Path.GetDirectoryName(path).SequenceEqual(directory)) continue;
+                if (locate && ReferenceEquals(entry, target)) selected = entry;
+            }
+            else if (!entry.Item.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                     !path.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+            matches.Add(entry);
+        }
+        if (directory.Length != 0 && folder == null || !ReferenceEquals(target, locate ? selected : folder))
+            throw new CloudItemAccessException();
+
+        var comparer = CultureInfo.CurrentCulture.CompareInfo;
+        try { matches.Sort(Compare); }
+        catch (InvalidOperationException) when (token.IsCancellationRequested)
+        {
+            // List.Sort 会包装比较器抛出的取消异常。
+            throw new OperationCanceledException(token);
+        }
+        token.ThrowIfCancellationRequested();
+        return new CloudFileListing(version, folder, query, matches.AsReadOnly(), selected);
+
+        int Compare(CloudEntry left, CloudEntry right)
+        {
+            token.ThrowIfCancellationRequested();
+            if (left.Item.IsFolder != right.Item.IsFolder) return left.Item.IsFolder ? -1 : 1;
+            var order = comparer.Compare(Path.GetFileName(left.RelativePath.AsSpan()),
+                Path.GetFileName(right.RelativePath.AsSpan()), CompareOptions.IgnoreCase | CompareOptions.NumericOrdering);
+            return order != 0 ? order : string.CompareOrdinal(left.RelativePath, right.RelativePath);
+        }
+    }
 
     internal static string RootPath(string folder, string accountId)
     {
@@ -85,7 +155,7 @@ public sealed record CloudSnapshot(IReadOnlyList<CloudEntry> Entries, int Protec
                 else entries.Add(entry);
             }
         }
-        return new CloudSnapshot(entries, protectedCount);
+        return new CloudSnapshot(entries.AsReadOnly(), protectedCount);
     }
 
     private static async Task<CloudDirectoryListing> ListAsync(
