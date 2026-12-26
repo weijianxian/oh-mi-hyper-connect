@@ -10,6 +10,8 @@ public sealed record CloudServiceItem(string Id, string Name, DateTimeOffset? Mo
 {
     // 受保护的列表项在读取详情时须再次确认，避免误用普通下载地址。
     public bool IsProtected { get; init; }
+    // 相册可能使用修改时间排序。另存原件时单独取用媒体时间。
+    public DateTimeOffset? TakenAt { get; init; }
     public CloudRecordingInfo? Recording { get; init; }
     public CloudNoteMetadata? Note { get; init; }
     public CloudTodo? Todo { get; init; }

@@ -182,6 +182,7 @@ internal sealed class CloudLibraryView
 
     private void ShowAlbum(CloudServiceItem? album)
     {
+        _media.Album = album;
         _filter.Visibility = _section == CloudService.Gallery && album == null
             ? Visibility.Visible : Visibility.Collapsed;
         _albumHeader.Visibility = album != null ? Visibility.Visible : Visibility.Collapsed;
@@ -254,7 +255,9 @@ internal sealed class CloudLibraryView
             else _model.Open(item);
         };
         _media.SetList(list);
-        _results.Children.Add(list);
+        _results.Children.Add(service == CloudService.Gallery && list is GridView gallery
+            ? new CloudGalleryTimeline(gallery, _model).View
+            : list);
     }
 
     private static void SizeGallery(GridView grid)

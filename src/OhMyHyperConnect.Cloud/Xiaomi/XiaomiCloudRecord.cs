@@ -37,6 +37,10 @@ internal sealed class XiaomiCloudRecord : IDisposable
         DecodedLength(info, "recordIV") is 12 or BlockSize &&
         DecodedLength(info, "encryptedRecordKey") == WrappedSize;
 
+    // 文本可使用 12 字节的 IV，原件与缩略图只支持完整的媒体计数器。
+    internal static bool SupportsMedia(JsonElement info) => Supports(info) &&
+        DecodedLength(info, "recordIV") == BlockSize;
+
     private static int DecodedLength(JsonElement info, string name)
     {
         if (!info.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String ||

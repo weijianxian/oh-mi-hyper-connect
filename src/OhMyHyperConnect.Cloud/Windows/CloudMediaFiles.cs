@@ -4,10 +4,14 @@ using OhMyHyperConnect.Core.Cloud;
 namespace OhMyHyperConnect.Cloud;
 
 /// <summary>用户明确选择保存的媒体文件，以及播放器持有期间有效的临时流。</summary>
-public static class CloudMediaFiles
+public static partial class CloudMediaFiles
 {
-    public static async Task<string> SaveAsync(string folder, CloudServiceItem item,
-        Func<Stream, CancellationToken, Task> download, CancellationToken token)
+    public static Task<string> SaveAsync(string folder, CloudServiceItem item,
+        Func<Stream, CancellationToken, Task> download, CancellationToken token) =>
+        SaveFileAsync(folder, item, download, token, backup: false);
+
+    private static async Task<string> SaveFileAsync(string folder, CloudServiceItem item,
+        Func<Stream, CancellationToken, Task> download, CancellationToken token, bool backup)
     {
         token.ThrowIfCancellationRequested();
         var fileName = item.Recording == null ? item.Name : RecordingFileName(item.Name);
@@ -26,16 +30,21 @@ public static class CloudMediaFiles
             for (var copy = 0; ; copy++)
             {
                 token.ThrowIfCancellationRequested();
+                if (backup && copy >= MaxBackupNames) throw TooManyCopies();
                 var name = copy == 0 ? fileName : CloudEntry.CopyName(fileName, copy);
                 var target = Path.Join(folder, name);
+                if (backup && BackupEntryExists(target, out _)) continue;
+                token.ThrowIfCancellationRequested();
                 try
                 {
                     File.Move(temporary, target, overwrite: false);
                     return target;
                 }
-                catch (IOException) when (File.Exists(target) || Directory.Exists(target))
+                catch (IOException)
                 {
-                    // 同名文件可能在下载期间出现。仅重试最后的重命名。
+                    // 同名文件可能在下载期间出现。批量保存还须排除刚出现的链接和占位符。
+                    var occupied = backup ? BackupEntryExists(target, out _) : File.Exists(target) || Directory.Exists(target);
+                    if (!occupied) throw;
                 }
             }
         }

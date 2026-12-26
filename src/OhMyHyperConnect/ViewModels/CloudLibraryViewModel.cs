@@ -379,7 +379,7 @@ internal sealed partial class CloudLibraryViewModel(
     internal static string FailureMessage(Exception error, CloudService? service = null) => error switch
     {
         CloudVerificationRequiredException => "查看此内容需要验证设备。",
-        CloudVerificationException or CloudContentIntegrityException => error.Message,
+        CloudVerificationException or CloudContentIntegrityException or CloudGallerySearchException => error.Message,
         CloudItemAccessException => "当前账号无权查看此内容，请在小米云服务网页版查看。",
         CloudEncryptionException { IsRoot: true, IsUnconfirmed: true } => "暂时无法确认云盘访问权限，请稍后重试。",
         CloudEncryptionException { IsRoot: true } => "云盘根目录受保护，无法核对访问权限，请在小米云服务网页版查看。",

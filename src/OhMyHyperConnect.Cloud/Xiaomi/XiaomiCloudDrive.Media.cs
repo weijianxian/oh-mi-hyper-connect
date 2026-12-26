@@ -19,14 +19,13 @@ public sealed partial class XiaomiCloudDrive
 
     // 缩略图、存储回调和媒体块都由地址自身授权。每次重定向都重新核对目标，不带登录票据。
     private async Task<byte[]> ReadMediaStorageAsync(string address, int limit, CancellationToken token,
-        CloudService? blockService = null)
+        bool isBlock = false, bool fullRecording = false)
     {
-        var isBlock = blockService.HasValue;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(45));
         for (var redirects = 0; redirects <= 5; redirects++)
         {
             var uri = MediaStorageUri(address);
+            if (redirects == 0 || isBlock) timeout.CancelAfter(TimeSpan.FromSeconds(45));
             using var response = await SendAsync(uri, timeout.Token).ConfigureAwait(false);
             if (response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or
                 HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
@@ -42,21 +41,31 @@ public sealed partial class XiaomiCloudDrive
                 throw new CloudItemAccessException();
             }
             RequireOk(response);
+            if (!isBlock)
+                return await ReadLimitedAsync(response.Content, limit, timeout.Token).ConfigureAwait(false);
             var headers = response.Content.Headers;
-            if (isBlock && (headers.ContentLength is { } length && length != limit ||
-                headers.NonValidated.Contains("Content-Range") || IsRecordingErrorType(headers.ContentType?.MediaType) ||
-                headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase))))
+            var validRange = fullRecording
+                ? IsValidRecordingRange(headers, limit)
+                : !headers.NonValidated.Contains("Content-Range");
+            if (headers.ContentLength is { } length && length != limit ||
+                !validRange || IsRecordingErrorType(headers.ContentType?.MediaType) ||
+                headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase)))
                 throw InvalidResponse();
-            return await ReadLimitedAsync(response.Content, limit, timeout.Token,
-                isRecording: blockService == CloudService.Recordings).ConfigureAwait(false);
+            return await ReadBlockBytesAsync(response.Content, limit, timeout).ConfigureAwait(false);
         }
         throw new InvalidDataException("小米云服务存储节点跳转次数过多。");
     }
 
+    // 已在本地核对长度和摘要的原件只复核远端授权与清单，传 null 时不请求内容。
     private async Task<long> DownloadProtectedMediaAsync(CloudService service, JsonElement data,
-        CloudServiceItem item, Stream destination, CancellationToken token)
+        CloudServiceItem item, Stream? destination, CancellationToken token)
     {
-        using var record = OpenRecord(service, data);
+        if (!XiaomiCloudRecord.SupportsMedia(Property(data, "encryptInfo", JsonValueKind.Object)))
+        {
+            if (service == CloudService.Recordings)
+                throw new CloudRecordingException("暂不支持这种受保护的录音格式，请在手机上查看。");
+            throw new CloudEncryptionException();
+        }
         if (item.Size is not long size || size < 0 || item.Sha1 is not { } expected ||
             Field(data, "fileId") is { } fileId && fileId != item.Id)
             throw InvalidResponse();
@@ -68,31 +77,24 @@ public sealed partial class XiaomiCloudDrive
             Sha1(kss) is { } hash && !hash.Equals(expected, StringComparison.OrdinalIgnoreCase))
             throw InvalidResponse();
 
-        var blocks = Property(kss, "blocks", JsonValueKind.Array);
-        if (blocks.GetArrayLength() > 16384) throw InvalidResponse();
-        using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        var blocks = ReadMediaBlocks(kss, size, token);
         var storageKey = MediaStorageKey(kss);
         try
         {
+            using var record = OpenRecord(service, data);
+            token.ThrowIfCancellationRequested();
+            if (destination == null) return 0;
+            var fullRecording = service == CloudService.Recordings && blocks.Count == 1;
+            using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
             long written = 0;
-            foreach (var block in blocks.EnumerateArray())
+            foreach (var block in blocks)
             {
-                token.ThrowIfCancellationRequested();
-                CheckServiceAccess(block);
-                var blockSize = Number(Required(block, "size"));
-                if (blockSize is <= 0 or > 4 * 1024 * 1024 || blockSize > size - written ||
-                    blockSize != size - written && blockSize % 16 != 0)
-                    throw InvalidResponse();
-                var blockHash = Sha1(block) ?? throw InvalidResponse();
-                var address = MediaBlockAddress(block);
-                var bytes = await ReadMediaStorageAsync(address, (int)blockSize, token, blockService: service)
-                    .ConfigureAwait(false);
+                var bytes = await DownloadMediaBlockAsync(block, fullRecording, token).ConfigureAwait(false);
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    if (bytes.Length != blockSize) throw new CloudContentIntegrityException();
                     record.DecryptBlock(bytes, storageKey);
-                    if (!MatchesMediaHash(bytes, blockHash)) throw new CloudContentIntegrityException();
+                    if (!MatchesMediaHash(bytes, block.Hash)) throw new CloudContentIntegrityException();
                     sha1.AppendData(bytes);
                     await destination.WriteAsync(bytes, token).ConfigureAwait(false);
                     written += bytes.Length;
@@ -101,9 +103,9 @@ public sealed partial class XiaomiCloudDrive
             }
 
             token.ThrowIfCancellationRequested();
+            if (written != size) throw new CloudContentIntegrityException();
             record.VerifyEncryptedHash();
-            if (written != size || !Convert.ToHexString(sha1.GetHashAndReset()).Equals(expected,
-                    StringComparison.OrdinalIgnoreCase))
+            if (!Convert.ToHexString(sha1.GetHashAndReset()).Equals(expected, StringComparison.OrdinalIgnoreCase))
                 throw new CloudContentIntegrityException();
             return written;
         }
@@ -119,22 +121,5 @@ public sealed partial class XiaomiCloudDrive
         if (key.ValueKind != JsonValueKind.String || key.GetString() is not { Length: 32 } hex ||
             !hex.All(char.IsAsciiHexDigit)) throw InvalidResponse();
         return Convert.FromHexString(hex);
-    }
-
-    private static string MediaBlockAddress(JsonElement block)
-    {
-        // 部分 KSS 清单直接返回单个 url。两种结构都要通过下一步的存储域名和摘要校验。
-        JsonElement value;
-        if (block.TryGetProperty("urls", out var urls) && urls.ValueKind != JsonValueKind.Null)
-        {
-            if (urls.ValueKind != JsonValueKind.Array || urls.GetArrayLength() == 0) throw InvalidResponse();
-            value = urls[0];
-        }
-        else value = Property(block, "url", JsonValueKind.String);
-        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 } address)
-            throw InvalidResponse();
-        // KSS 清单可能使用旧式 http 地址。仅将初始地址升级为 HTTPS，重定向不允许降级。
-        if (address.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) return "https:" + address[5..];
-        return address.StartsWith("//", StringComparison.Ordinal) ? "https:" + address : address;
     }
 }

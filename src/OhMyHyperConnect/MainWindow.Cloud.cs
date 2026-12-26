@@ -20,6 +20,10 @@ public sealed partial class MainWindow
             new CloudLibraryViewModel(OpenCloudItemAsync, VerifyCloudDeviceAsync,
                 token => PickCloudFolderAsync("选择原件的保存位置", "保存到此文件夹", token), CloudMediaFiles.SaveAsync)
             {
+                SaveMediaBackup = CloudMediaFiles.SaveBackupAsync,
+                PlanMediaBackup = CloudMediaFiles.PlanBackupAsync,
+                ConfirmMediaBackup = (backup, token) =>
+                    CloudMediaBar.ConfirmBackupAsync(backup, ShowDialogAsync, token),
                 PickNoteExportFolder = (count, token) => PickCloudFolderAsync(
                     $"导出 {count} 篇笔记为 Markdown", "导出到此文件夹", token),
                 SaveNoteMarkdown = CloudNoteFiles.SaveAsync,

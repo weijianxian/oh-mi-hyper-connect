@@ -3,14 +3,19 @@ using OhMyHyperConnect.Core.Cloud;
 
 namespace OhMyHyperConnect.ViewModels;
 
-/// <summary>单页筛选与跨页查找使用同一名称和本地日期范围，包含起止两天。</summary>
+/// <summary>日期包含起止两天。云相册区间按东八区分天，其他筛选沿用本机日期。</summary>
 internal sealed record CloudLibraryQuery(string Name = "", DateTimeOffset? From = null, DateTimeOffset? To = null,
-    CloudRecordingKind? RecordingKind = null, bool UseCloudTime = false)
+    CloudRecordingKind? RecordingKind = null, bool UseCloudTime = false, CloudGallerySuggestion? GallerySuggestion = null)
 {
+    internal bool UseGalleryDates { get; init; }
     internal bool IsFiltered => Name.Length != 0 || From.HasValue || To.HasValue || RecordingKind.HasValue;
 
     internal DateTimeOffset? TimeOf(CloudServiceItem item) =>
         UseCloudTime ? item.Modified : item.Recording?.RecordedAt ?? item.Modified;
+
+    internal DateTime? DateOf(CloudServiceItem item) => UseGalleryDates
+        ? CloudGalleryDateRange.DayOf(item.Modified)?.ToDateTime(TimeOnly.MinValue)
+        : TimeOf(item)?.LocalDateTime.Date;
 
     internal bool Matches(CloudServiceItem item) => Matches(item, notes: false);
 
@@ -21,8 +26,7 @@ internal sealed record CloudLibraryQuery(string Name = "", DateTimeOffset? From 
         var extra = notes ? item.Description : item.Recording?.Source;
         if (!item.Name.Contains(Name, comparison) && extra?.Contains(Name, comparison) != true) return false;
         if (From == null && To == null) return true;
-        if (TimeOf(item) is not { } modified) return false;
-        var date = modified.LocalDateTime.Date;
+        if (DateOf(item) is not { } date) return false;
         return (From == null || date >= From.Value.Date) && (To == null || date <= To.Value.Date);
     }
 }
@@ -46,9 +50,7 @@ internal sealed partial class CloudLibraryViewModel
     {
         CloudService.Notes => "全部笔记",
         CloudService.Recordings => "全部录音",
-        CloudService.Gallery when _albumId == "videos" => "全部视频",
-        CloudService.Gallery when _albumId != null => "当前相册",
-        CloudService.Gallery => "全部照片和视频",
+        CloudService.Gallery => SupportsGalleryDates ? $"{GalleryScope}（日期按东八区）" : GalleryScope,
         _ => null
     };
 
@@ -57,6 +59,9 @@ internal sealed partial class CloudLibraryViewModel
         if (Library is not { } library || PageSearchScope == null ||
             Page == null && Service != CloudService.Notes ||
             query.From?.Date > query.To?.Date) return;
+        var useDates = SupportsGalleryDates && query.GallerySuggestion == null &&
+            (query.From != null || query.To != null);
+        if (query.UseGalleryDates != useDates) query = query with { UseGalleryDates = useDates };
         Start(token => SearchPagesAsync(library, query, token));
     }
 
@@ -68,22 +73,31 @@ internal sealed partial class CloudLibraryViewModel
     // 只在 UI 线程预约下一次自动请求。取消后立即重新查找也要遵守间隔。
     private async Task WaitForLibraryRequestAsync(CancellationToken token)
     {
-        var delay = _nextLibraryRequest - Environment.TickCount64;
-        if (delay > 0) await Task.Delay(TimeSpan.FromMilliseconds(delay), token);
-        token.ThrowIfCancellationRequested();
-        _nextLibraryRequest = Environment.TickCount64 + LibraryRequestIntervalMs;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var now = Environment.TickCount64;
+            var delay = _nextLibraryRequest - now;
+            if (delay <= 0)
+            {
+                _nextLibraryRequest = now + LibraryRequestIntervalMs;
+                return;
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(delay), token);
+        }
     }
 
     private async Task SearchPagesAsync(CloudLibrary library, CloudLibraryQuery query, CancellationToken token)
     {
         var service = Service;
         var albumId = _albumId;
-        var scope = PageSearchScope;
+        var scope = SearchScopeFor(query);
         var notes = service == CloudService.Notes;
         if (notes) CloseNote();
         var matches = new PageMatches(query, service);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
-        string? cursor = null;
+        CloudServicePage? previous = null;
+        CloudGalleryDateRange? range = null;
         string? reason;
         var pages = 0;
         FailedPage = null;
@@ -96,7 +110,20 @@ internal sealed partial class CloudLibraryViewModel
             CloudServicePage page;
             try
             {
-                page = await Task.Run(() => library.ListAsync(service, albumId, cursor, token), token);
+                if (query.UseGalleryDates)
+                {
+                    range ??= await ResolveGalleryRangeAsync(library, albumId, query, token);
+                    if (range == null)
+                    {
+                        reason = null;
+                        break;
+                    }
+                    page = await Task.Run(() => library.ListGalleryDatesAsync(range, previous, token), token);
+                }
+                else if (query.GallerySuggestion is { } suggestion)
+                    page = await ReadGallerySearchPageAsync(library, suggestion, previous, token);
+                else
+                    page = await Task.Run(() => library.ListAsync(service, albumId, previous?.NextPage, token), token);
             }
             catch (CloudVerificationRequiredException)
             {
@@ -125,7 +152,7 @@ internal sealed partial class CloudLibraryViewModel
                 reason = $"已达到 {SearchPageLimit} 页上限，仅显示已查页面的结果。";
                 break;
             }
-            cursor = page.NextPage;
+            previous = page;
         }
 
         token.ThrowIfCancellationRequested();
@@ -171,6 +198,7 @@ internal sealed partial class CloudLibraryViewModel
             _integrityFailure |= page.HasIntegrityFailure;
             RequiresVerification |= page.RequiresVerification;
             if (_remainingCharacters < 0) return CapacityLimit;
+            var before = _seen.Count;
             foreach (var item in page.Items)
             {
                 token.ThrowIfCancellationRequested();
@@ -190,6 +218,8 @@ internal sealed partial class CloudLibraryViewModel
                 if (Count == SearchItemLimit) return ResultLimit;
                 _matches.Add(item.Id, item);
             }
+            if (query.UseGalleryDates && page.Items.Count > 0 && _seen.Count == before && page.NextPage != null)
+                return "云端返回了重复的日期页面，查找未完成。";
             return Count == SearchItemLimit && page.NextPage != null ? ResultLimit : null;
         }
 

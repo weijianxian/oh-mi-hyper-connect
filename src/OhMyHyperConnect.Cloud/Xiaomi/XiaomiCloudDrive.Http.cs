@@ -109,7 +109,7 @@ public sealed partial class XiaomiCloudDrive
             token.ThrowIfCancellationRequested();
             if (isRecording)
             {
-                // 录音列表与分块共用有界读取。超限和格式错误仍按无效响应处理，断流单独上报。
+                // 录音接口的 JSON 有界读取，超限和格式错误按无效响应处理，断流单独上报。
                 var reason = error switch
                 {
                     HttpRequestException request => request.HttpRequestError,
@@ -170,6 +170,12 @@ public sealed partial class XiaomiCloudDrive
         var uri = new Uri(Cloud, path);
         if (uri.Scheme != Cloud.Scheme || uri.Authority != Cloud.Authority || uri.UserInfo.Length != 0)
             throw InvalidResponse();
+        var paceGalleryRequest = uri.AbsolutePath is GallerySearchPath or GalleryResultPath
+            or GalleryImageListPath or GalleryTimelinePath
+            or "/gallery/storage" or "/gallery/image/storage" or "/gallery/video/storage" ||
+            uri.AbsolutePath == GalleryDateListPath && uri.Query.Contains("&startDate=", StringComparison.Ordinal);
+        if (paceGalleryRequest)
+            await WaitForGalleryRequestAsync(token).ConfigureAwait(false);
         string? cookie = null;
         if (session is not null)
         {
@@ -196,6 +202,7 @@ public sealed partial class XiaomiCloudDrive
             if (isItem) throw new CloudItemAccessException();
             throw new CloudLoginRequiredException();
         }
+        if (paceGalleryRequest && code == "503") throw BlockGalleryRequests();
         if (recording && code == "308")
             throw new CloudRecordingException("当前账号的录音存储在其他区域，请在小米云服务网页版查看。");
         if (recording && code == "50202")

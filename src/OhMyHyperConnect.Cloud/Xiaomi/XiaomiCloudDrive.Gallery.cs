@@ -29,6 +29,20 @@ public sealed partial class XiaomiCloudDrive
         _gallerySources.TryGetValue(item, out var source) && source.UserId == _session?.UserId &&
         source.Lifetime == _lifetime.Token ? source : null;
 
+    // 仅用于相册分页和展示。缺省值只适用于字段缺失，显式 null 或异常值交由调用方处理。
+    private static bool? GalleryFlag(JsonElement entry, string name, bool? whenMissing = null)
+    {
+        if (!entry.TryGetProperty(name, out var flag)) return whenMissing;
+        return flag.ValueKind switch
+        {
+            JsonValueKind.True or JsonValueKind.False => flag.GetBoolean(),
+            JsonValueKind.Number => flag.GetRawText() switch { "1" => true, "0" => false, _ => null },
+            JsonValueKind.String when flag.ValueEquals("true") || flag.ValueEquals("1") => true,
+            JsonValueKind.String when flag.ValueEquals("false") || flag.ValueEquals("0") => false,
+            _ => null
+        };
+    }
+
     private static bool IsPrivateAlbum(string? id) => id?.Trim().TrimStart('0') == "1000";
 
     private static bool InPrivateAlbum(JsonElement entry) =>
@@ -87,68 +101,72 @@ public sealed partial class XiaomiCloudDrive
 
             var data = await ReadServiceDataAsync(path, token).ConfigureAwait(false);
             if (IsRemovedGalleryEntry(data) || IsRestrictedGalleryEntry(data)) throw new CloudItemAccessException();
-            var userId = _session?.UserId ?? throw new CloudLoginRequiredException();
-            if (!data.TryGetProperty("isLastPage", out var last) ||
-                last.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                throw InvalidResponse();
-            var more = !last.GetBoolean();
+            var more = !(GalleryFlag(data, "isLastPage") ?? throw InvalidResponse());
             if (!data.TryGetProperty(albums ? "albums" : "galleries", out var rows))
                 return more ? throw IncompleteList() : new CloudServicePage([]);
             if (rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > GalleryPageSize ||
                 more && (rows.GetArrayLength() == 0 || index == int.MaxValue))
                 throw IncompleteList();
 
-            var items = new List<CloudServiceItem>(rows.GetArrayLength());
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            var protectedCount = 0;
-            var requiresVerification = false;
-            var hasIntegrityFailure = false;
-            var service = albums ? CloudService.Albums : CloudService.Gallery;
-            foreach (var row in rows.EnumerateArray())
-            {
-                token.ThrowIfCancellationRequested();
-                if (row.ValueKind != JsonValueKind.Object) throw InvalidResponse();
-                if (IsRemovedGalleryEntry(row)) continue;
-                if (IsRestrictedGalleryEntry(row, allowRecordEnvelope: true) ||
-                    albums && IsPrivateAlbum(Field(row, "id")))
-                {
-                    protectedCount++;
-                    continue;
-                }
-                var group = albums ? null : GalleryAlbumId(row, albumId == "videos" ? null : albumId);
-                try
-                {
-                    using var record = HasRecordEnvelope(row) ? OpenRecord(service, row) : null;
-                    // 有的媒体只在详情中提供信封。仍须走受保护原件的分块接口。
-                    var isProtected = record != null || IsEncryptedMedia(row);
-                    var item = ParseGalleryItem(row, albums) with { IsProtected = isProtected };
-                    if (item.Id == "0" || !ids.Add(item.Id)) throw InvalidResponse();
-                    var thumbnail = albums ? AlbumCover(row, item.Id, isProtected) :
-                        GalleryThumbnail(row, "thumbnailInfo", item.Id, group, isProtected);
-                    var preview = albums ? null :
-                        GalleryThumbnail(row, "bigThumbnailInfo", item.Id, group, isProtected);
-                    _gallerySources.Add(item, new GallerySource(userId, _lifetime.Token, service, group,
-                        thumbnail, preview));
-                    items.Add(item);
-                }
-                catch (CloudVerificationRequiredException)
-                {
-                    protectedCount++;
-                    requiresVerification = true;
-                }
-                catch (CloudContentIntegrityException)
-                {
-                    protectedCount++;
-                    hasIntegrityFailure = true;
-                }
-            }
-            return new CloudServicePage(items, more ? (index + 1).ToString(CultureInfo.InvariantCulture) : null,
-                protectedCount)
-            {
-                RequiresVerification = requiresVerification,
-                HasIntegrityFailure = hasIntegrityFailure
-            };
+            var nextPage = more ? (index + 1).ToString(CultureInfo.InvariantCulture) : null;
+            return ParseGalleryRows(rows, albums, albumId, nextPage, token);
         }, cancellationToken);
+
+    // 智能搜索和普通相册共用权限判断、解密及原始条目的下载授权。
+    private CloudServicePage ParseGalleryRows(JsonElement rows, bool albums, string? albumId, string? nextPage,
+        CancellationToken token)
+    {
+        var userId = _session?.UserId ?? throw new CloudLoginRequiredException();
+        var items = new List<CloudServiceItem>(rows.GetArrayLength());
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var protectedCount = 0;
+        var requiresVerification = false;
+        var hasIntegrityFailure = false;
+        var service = albums ? CloudService.Albums : CloudService.Gallery;
+        foreach (var row in rows.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            if (row.ValueKind != JsonValueKind.Object) throw InvalidResponse();
+            if (IsRemovedGalleryEntry(row)) continue;
+            if (IsRestrictedGalleryEntry(row, allowRecordEnvelope: true) ||
+                albums && IsPrivateAlbum(Field(row, "id")))
+            {
+                protectedCount++;
+                continue;
+            }
+            var group = albums ? null : GalleryAlbumId(row, albumId == "videos" ? null : albumId);
+            try
+            {
+                using var record = HasRecordEnvelope(row) ? OpenRecord(service, row) : null;
+                // 有的媒体只在详情中提供信封。仍须走受保护原件的分块接口。
+                var isProtected = record != null || IsEncryptedMedia(row);
+                var item = ParseGalleryItem(row, albums) with { IsProtected = isProtected };
+                if (item.Id == "0" || !ids.Add(item.Id)) throw InvalidResponse();
+                var thumbnail = albums ? AlbumCover(row, item.Id, isProtected) :
+                    GalleryThumbnail(row, "thumbnailInfo", item.Id, group, isProtected);
+                var preview = albums ? null :
+                    GalleryThumbnail(row, "bigThumbnailInfo", item.Id, group, isProtected);
+                _gallerySources.Add(item, new GallerySource(userId, _lifetime.Token, service, group,
+                    thumbnail, preview));
+                items.Add(item);
+            }
+            catch (CloudVerificationRequiredException)
+            {
+                protectedCount++;
+                requiresVerification = true;
+            }
+            catch (CloudContentIntegrityException)
+            {
+                protectedCount++;
+                hasIntegrityFailure = true;
+            }
+        }
+        return new CloudServicePage(items, nextPage, protectedCount)
+        {
+            RequiresVerification = requiresVerification,
+            HasIntegrityFailure = hasIntegrityFailure
+        };
+    }
 
     private static CloudServiceItem ParseGalleryItem(JsonElement row, bool album)
     {
@@ -165,8 +183,8 @@ public sealed partial class XiaomiCloudDrive
 
         var type = Required(row, "type");
         if (type is not ("image" or "video")) throw InvalidResponse();
-        return new CloudServiceItem(id, name, modified, Number(Required(row, "size")), Sha1(row),
-            IsVideo: type == "video");
+        return new CloudServiceItem(id, name, modified, Number(Required(row, "size")), Sha1(row)?.ToLowerInvariant(),
+            IsVideo: type == "video") { TakenAt = GalleryTakenAt(row) };
     }
 
     private GalleryImage? AlbumCover(JsonElement row, string albumId, bool isProtected)
@@ -187,7 +205,7 @@ public sealed partial class XiaomiCloudDrive
         string? albumId, bool isProtected)
     {
         if (IsRemovedGalleryEntry(info) || IsRestrictedGalleryEntry(info, allowRecordEnvelope: true) ||
-            info.TryGetProperty("isUrl", out var flag) && flag.ValueKind != JsonValueKind.True ||
+            GalleryFlag(info, "isUrl", whenMissing: true) != true ||
             Field(info, addressField) is not { Length: > 0 } address)
             return null;
         if (mediaId != null && Field(info, "id") is { } id && id != mediaId) throw InvalidResponse();
@@ -196,7 +214,9 @@ public sealed partial class XiaomiCloudDrive
         // 封面、小图和大图各自授权。原件信封不能证明缩略图的来源或解密参数。
         if (!HasRecordEnvelope(info))
             return isProtected || IsEncryptedMedia(info) ? null : new GalleryImage(address, default);
-        if (Sha1(info) == null && string.IsNullOrEmpty(Field(info.GetProperty("encryptInfo"), "encryptedSha1")))
+        var envelope = info.GetProperty("encryptInfo");
+        if (!XiaomiCloudRecord.SupportsMedia(envelope) ||
+            Sha1(info) == null && string.IsNullOrEmpty(Field(envelope, "encryptedSha1")))
             return null;
         // 缩略图仅在实际展示时领取密钥。缺少封面权限时仍能进入普通相册。
         return new GalleryImage(address, info.Clone());
@@ -238,39 +258,7 @@ public sealed partial class XiaomiCloudDrive
         ArgumentNullException.ThrowIfNull(item);
         ArgumentNullException.ThrowIfNull(destination);
         if (!destination.CanWrite) throw new ArgumentException("请指定可写入的目标流。", nameof(destination));
-        return ExecuteAsync(async token =>
-        {
-            var source = CurrentGallerySource(item) ?? throw new CloudItemAccessException();
-            if (item.Size is not { } size || item.Sha1 is not { } hash)
-                throw new InvalidDataException("相册原件缺少长度或 SHA-1 校验信息。");
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var kind = item.IsVideo ? "video" : "image";
-            var id = CheckedId(item.Id);
-            var blocksPath = FormattableString.Invariant($"/gallery/{kind}/storage?id={id}&ts={now}");
-            var path = item.IsProtected
-                ? blocksPath
-                : FormattableString.Invariant($"/gallery/storage?ts={now}&id={id}&callBack=download");
-            var data = await ReadServiceDataAsync(path, token, allowRecordEnvelope: true).ConfigureAwait(false);
-            VerifyGalleryStorage(data, item, source, allowRecordEnvelope: true);
-            var needsBlocks = item.IsProtected || HasRecordEnvelope(data) || IsEncryptedMedia(data);
-            if (needsBlocks && !item.IsProtected && !data.TryGetProperty("kss", out _))
-            {
-                // 普通条目也可能在详情中首次要求验证，此时重新获取分块清单。
-                data = await ReadServiceDataAsync(blocksPath, token, allowRecordEnvelope: true).ConfigureAwait(false);
-                VerifyGalleryStorage(data, item, source, allowRecordEnvelope: true);
-            }
-            if (HasRecordEnvelope(data))
-                return await DownloadProtectedMediaAsync(CloudService.Gallery, data, item, destination, token)
-                    .ConfigureAwait(false);
-            if (needsBlocks) throw new CloudEncryptionException(isUnconfirmed: true);
-            var bytes = await ReadMediaStorageAsync(Required(data, "url"), 64 * 1024, token).ConfigureAwait(false);
-            var payload = ParseGalleryCallback(bytes);
-            VerifyGalleryStorage(payload, item, source);
-            var uri = MediaStorageUri(Property(payload, "url", JsonValueKind.String).GetString()!);
-            var meta = Property(payload, "meta", JsonValueKind.String).GetString();
-            if (string.IsNullOrWhiteSpace(meta) || meta.Any(char.IsControl)) throw InvalidResponse();
-            return await DownloadContentAsync(uri, size, hash, destination, token, meta).ConfigureAwait(false);
-        }, cancellationToken);
+        return ExecuteAsync(token => ReadGalleryOriginalAsync(item, destination, token), cancellationToken);
     }
 
     private void VerifyGalleryStorage(JsonElement data, CloudServiceItem item, GallerySource source,

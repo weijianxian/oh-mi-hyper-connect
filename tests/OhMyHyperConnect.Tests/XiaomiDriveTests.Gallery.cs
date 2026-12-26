@@ -135,8 +135,10 @@ public sealed partial class XiaomiDriveTests
         Assert.AreEqual(3, first.ProtectedCount);
         Assert.AreEqual("1", first.NextPage);
         Assert.AreEqual(new CloudServiceItem("9007199254740993", "原片.mp4",
-            DateTimeOffset.FromUnixTimeMilliseconds(1700000000000L), 3100000000L, FileItem.Sha1, IsVideo: true),
-            first.Items.Single());
+            DateTimeOffset.FromUnixTimeMilliseconds(1700000000000L), 3100000000L, FileItem.Sha1, IsVideo: true)
+            {
+                TakenAt = DateTimeOffset.FromUnixTimeMilliseconds(1700000000000L)
+            }, first.Items.Single());
         var last = await drive.ListGalleryAsync(false, null, first.NextPage, default);
         Assert.IsNull(last.NextPage);
         Assert.IsEmpty(last.Items);
@@ -144,6 +146,7 @@ public sealed partial class XiaomiDriveTests
         var photo = album.Items.Single();
         Assert.IsFalse(photo.IsVideo);
         Assert.AreEqual(first.Items[0].Modified, photo.Modified);
+        Assert.AreEqual(first.Items[0].TakenAt, photo.TakenAt);
         await Assert.ThrowsAsync<InvalidDataException>(() => drive.DownloadGalleryAsync(photo, Stream.Null, default));
 
         _routes[GalleryMedia] = request =>

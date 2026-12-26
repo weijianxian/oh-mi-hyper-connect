@@ -14,15 +14,22 @@ internal sealed partial class CloudMediaBar
     private readonly Flyout _searchOptions = new();
     private readonly Flyout _details = new();
     private readonly Button _filter = new() { Content = "筛选和排序" };
-    private readonly Button _search = new() { Content = "跨页查找" };
+    private readonly Button _search = new Button { Content = "跨页查找" }.Named("跨页查找").Tip("跨页查找");
+    private readonly FontIcon _searchIcon = Glyph("\uE721", 16);
+    private readonly FontIcon _gallerySearchIcon = Glyph("\uE773", 16);
     private readonly TextBlock _scope = SingleLine().Live();
     private readonly TextBlock _incomplete = Detail().Live();
     private readonly Button _select = new() { Content = "多选" };
     private readonly CheckBox _all = new() { Content = "全选本页", IsThreeState = true, MinWidth = 0 };
     private readonly Button _save = new() { Style = Style("AccentButtonStyle") };
+    private readonly CheckBox _incremental = new CheckBox { Content = "增量保存", MinWidth = 0 }
+        .Tip("核对同名文件及其编号副本，长度和 SHA-1 均一致时跳过。");
+    private readonly CheckBox _preserveTime = new CheckBox { MinWidth = 0 }
+        .Tip("将本次新保存原件的修改时间设为拍摄或录制时间。");
+    private readonly ComboBox _layout = new ComboBox().Named("原件保存布局");
     private readonly TextBlock _count = SingleLine().Live();
     private readonly Grid _browse;
-    private readonly Grid _selection;
+    private readonly StackPanel _selection;
     private readonly ProgressBar _bar = new ProgressBar().Named("保存原件进度");
     private readonly TextBlock _current = SingleLine().Live();
     private readonly TextBlock _bytes = Detail().Centered();
@@ -38,6 +45,7 @@ internal sealed partial class CloudMediaBar
     private CloudMediaFilter Filter => _model.PageSearch == null ? _pageFilter : _resultFilter;
 
     internal StackPanel View { get; }
+    internal CloudServiceItem? Album { get; set; }
 
     internal CloudMediaBar(CloudLibraryViewModel model)
     {
@@ -56,7 +64,8 @@ internal sealed partial class CloudMediaBar
         _statistics.Flyout = _totals;
         _totals.Opening += (_, _) => ShowRecordingTotals();
         _totals.Closed += (_, _) => _totals.Content = null;
-        _browse = Columns(8, [Auto, Auto, Star, Auto], _filter, _search, _count, Inline(4, _statistics, _select));
+        _browse = Columns(8, [Auto, Auto, Star, Auto], _filter,
+            Inline(4, _search, CreateGallerySearchButton()), _count, Inline(4, _statistics, _select));
         _browse.SizeChanged += (_, args) => UpdateFilterButton(args.NewSize.Width);
 
         var exit = new Button { Content = Glyph("\uE711", 14), Style = Style("SubtleButtonStyle") }
@@ -72,9 +81,15 @@ internal sealed partial class CloudMediaBar
             if (_list is not { SelectionMode: ListViewSelectionMode.Multiple } list) return;
             var selected = new HashSet<CloudServiceItem>(list.SelectedItems.OfType<CloudServiceItem>(),
                 ReferenceEqualityComparer.Instance);
-            model.SaveMedia(list.Items.OfType<CloudServiceItem>().Where(selected.Contains).ToArray());
+            var options = new CloudMediaBackupOptions(_incremental.IsChecked == true, _preserveTime.IsChecked == true);
+            var layout = _layout.SelectedIndex >= 0 ? (CloudMediaLayout)_layout.SelectedIndex : CloudMediaLayout.Flat;
+            model.SaveMedia(list.Items.OfType<CloudServiceItem>().Where(selected.Contains).ToArray(), options, layout, Album);
         };
-        _selection = Columns(6, [Star, Auto, Auto], _all, _save, exit);
+        _selection = Stack(2, Columns(6, [Star, Auto, Auto], _all, _save, exit));
+        if (model.CanPreviewMedia)
+            _selection.Children.Add(Columns(12, [Auto, Star], Detail("保存布局").Centered(), _layout));
+        if (model.SaveMediaBackup != null || model.CanPreviewMedia)
+            _selection.Children.Add(Columns(12, [Auto, Star], _incremental, _preserveTime));
         _progress = Stack(4, Columns(8, [Star, Auto], _current, _bytes), _bar);
         var details = new Button { Content = "详情", Flyout = _details }.Named("查看原件保存结果");
         _details.Opening += (_, _) => ShowDetails();
@@ -102,6 +117,7 @@ internal sealed partial class CloudMediaBar
 
     internal void SetList(ListViewBase? list)
     {
+        CloseGallerySearch();
         _filters.Hide();
         _searchOptions.Hide();
         _totals.Hide();
@@ -109,6 +125,20 @@ internal sealed partial class CloudMediaBar
         if (_list != null) _list.SelectionChanged -= SelectionChanged;
         _list = list;
         if (list != null) list.SelectionChanged += SelectionChanged;
+        _incremental.IsChecked = _preserveTime.IsChecked = false;
+        _incremental.Visibility = _model.Library?.SupportsMediaAccessCheck == true
+            ? Visibility.Visible : Visibility.Collapsed;
+        var recordings = _model.Service == CloudService.Recordings;
+        _preserveTime.Content = recordings ? "保留录制时间" : "保留拍摄时间";
+        if (_model.CanPreviewMedia)
+        {
+            _layout.ItemsSource = new[]
+            {
+                "平铺到所选文件夹", recordings ? "按录制年月" : "按拍摄年月",
+                recordings ? "按录音类型" : Album != null ? "按当前相册" : "按媒体类型"
+            };
+            _layout.SelectedIndex = (int)CloudMediaLayout.Flat;
+        }
         if (_model.Page == null) _pageFilter = new CloudMediaFilter();
         // 刷新或验证后沿用同一查询，在结果中设置的二次筛选也跟着保留。
         if (!ReferenceEquals(_resultQuery, _model.PageSearch?.Query))
@@ -133,7 +163,7 @@ internal sealed partial class CloudMediaBar
             return;
         }
         var query = search.Query;
-        var summary = $"{_model.PageSearchScope} · 已查 {search.Pages} 页";
+        var summary = $"{_model.SearchScopeFor(query)} · 已查 {search.Pages} 页";
         if (_model.Service == CloudService.Notes) summary += $" · 匹配 {_model.Page?.Items.Count ?? 0} 篇";
         if (query.RecordingKind is { } kind) summary += $" · {CloudRecordingInfo.NameOf(kind)}";
         if (_model.Service == CloudService.Recordings && (query.From != null || query.To != null))
@@ -190,13 +220,20 @@ internal sealed partial class CloudMediaBar
     private void UpdateFilterButton(double width)
     {
         var label = Filter.IsDefault ? "筛选和排序" : "调整筛选和排序";
-        _filter.Content = width < 400 ? Filter.IsDefault ? "筛选" : "已筛选" : label;
+        _filter.Content = width < 490 ? Filter.IsDefault ? "筛选" : "已筛选" : label;
         _filter.Tip(label).Named(label);
+        _search.Content = width < 370 ? _searchIcon : "跨页查找";
+        _gallerySearch.Content = width < 490 ? _gallerySearchIcon : "智能搜索";
     }
 
     private void SetSelecting(bool selecting)
     {
         if (_list == null) return;
+        if (!selecting)
+        {
+            _incremental.IsChecked = _preserveTime.IsChecked = false;
+            if (_model.CanPreviewMedia) _layout.SelectedIndex = (int)CloudMediaLayout.Flat;
+        }
         if (!selecting && _list.SelectionMode == ListViewSelectionMode.Multiple) _list.SelectedItems.Clear();
         _list.IsItemClickEnabled = !selecting;
         _list.IsMultiSelectCheckBoxEnabled = true;
@@ -222,8 +259,10 @@ internal sealed partial class CloudMediaBar
         View.Visibility = _list != null || saving || _model.MediaResult != null || noteSearch
             ? Visibility.Visible : Visibility.Collapsed;
         _progress.Visibility = saving ? Visibility.Visible : Visibility.Collapsed;
+        _result.Visibility = _model.IsIdle && _model.MediaResult != null ? Visibility.Visible : Visibility.Collapsed;
         _selection.Visibility = selecting && !saving ? Visibility.Visible : Visibility.Collapsed;
         _browse.Visibility = _list != null && !selecting && !saving ? Visibility.Visible : Visibility.Collapsed;
+        UpdateGallerySearch();
         _select.Visibility = _model.CanSelectMedia ? Visibility.Visible : Visibility.Collapsed;
         _search.Visibility = _model.PageSearchScope != null ? Visibility.Visible : Visibility.Collapsed;
         _search.IsEnabled = _model.IsIdle;
@@ -236,8 +275,9 @@ internal sealed partial class CloudMediaBar
         if (!selecting) return;
         int count = _list.SelectedItems.Count;
         _all.IsEnabled = _model.IsIdle;
+        _incremental.IsEnabled = _preserveTime.IsEnabled = _layout.IsEnabled = _model.IsIdle;
         _all.IsChecked = count == 0 ? false : count == _list.Items.Count ? true : null;
-        _save.Content = $"保存原件 ({count})";
+        _save.Content = _model.CanPreviewMedia ? $"预览并保存 ({count})" : $"保存原件 ({count})";
         _save.IsEnabled = _model.IsIdle && count > 0;
     }
 
@@ -247,13 +287,15 @@ internal sealed partial class CloudMediaBar
         {
             if (state.Bytes == 0)
             {
+                var stage = state.Previewing ? "正在预览" : state.Checking ? "正在核对" : "正在保存";
+                var skipped = state.Skipped > 0 ? $"，跳过 {state.Skipped} 项" : "";
                 var failed = state.Failed > 0 ? $"，失败 {state.Failed} 项" : "";
-                _current.Text = $"正在保存 {state.Completed + 1}/{state.Total}{failed} · {state.Item.Name}";
+                _current.Text = $"{stage} {state.Completed + 1}/{state.Total}{skipped}{failed} · {state.Item.Name}";
                 _current.Tip(_current.Text);
                 _bar.Maximum = state.Total;
                 UpdateControls();
             }
-            _bytes.Text = state.Item.Size is { } size
+            _bytes.Text = state.Checking || state.Previewing ? "" : state.Item.Size is { } size
                 ? $"{FileItem.FormatSize(state.Bytes)} / {FileItem.FormatSize(size)}" : FileItem.FormatSize(state.Bytes);
             var fraction = state.Item.Size is long total && total > 0 ? (double)state.Bytes / total : 0;
             _bar.Value = state.Completed + Math.Min(fraction, 0.99);
@@ -271,54 +313,58 @@ internal sealed partial class CloudMediaBar
         _details.Hide();
         if (_model.MediaResult is not { } result)
         {
-            _result.Visibility = Visibility.Collapsed;
             _summary.Text = _path.Text = "";
             ToolTipService.SetToolTip(_path, null);
             UpdateControls();
             return;
         }
 
-        var pending = result.Total - result.Paths.Count - result.Failures.Count;
-        var summary = result.Canceled ? "已取消" : pending > 0 ? "已停止" : "";
+        var summary = result.Canceled ? "已取消" : result.Pending > 0 ? "已停止" : "";
         if (summary.Length != 0) summary += "，";
-        summary += $"已保存 {result.Paths.Count} 项";
+        summary += $"本次保存 {result.Paths.Count} 项";
+        if (result.Skipped.Count != 0) summary += $"，跳过 {result.Skipped.Count} 项";
         if (result.Failures.Count != 0) summary += $"，失败 {result.Failures.Count} 项";
-        if (pending != 0) summary += $"，未完成 {pending} 项";
+        if (result.Pending != 0) summary += $"，未完成 {result.Pending} 项";
+        if (result.TimeWarnings.Count != 0) summary += $"，{result.TimeWarnings.Count} 项未保留时间";
         _summary.Text = summary;
-        _path.Text = result.Paths.Count == 1 ? result.Paths[0] : result.Folder;
+        var successful = result.Paths.Count + result.Skipped.Count;
+        _path.Text = successful == 1 ? result.Paths.FirstOrDefault() ?? result.Skipped[0] : result.Folder;
         _path.Tip(_path.Text);
-        _path.Visibility = result.Paths.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        _result.Visibility = Visibility.Visible;
-
+        _path.Visibility = successful == 0 ? Visibility.Collapsed : Visibility.Visible;
         // 已提交的文件不参与手动重试。详情复核后被撤下的条目也不会重新勾选。
         SetSelecting(result.Remaining.Count > 0);
         if (_list != null && result.Remaining.Count > 0)
         {
+            _incremental.IsChecked = result.Options.Incremental;
+            _preserveTime.IsChecked = result.Options.PreserveTime;
+            if (_model.CanPreviewMedia) _layout.SelectedIndex = (int)result.Layout;
             _list.SelectedItems.Clear();
             foreach (var item in result.Remaining) _list.SelectedItems.Add(item);
         }
         UpdateControls();
     }
 
+    private sealed record ResultLine(string Text, bool IsHeading = false);
+
     private void ShowDetails()
     {
         if (_model.MediaResult is not { } result) return;
-        var content = Stack(8, Heading(_summary.Text));
-        if (result.Failures.Count > 0) AddSection("保存失败", result.Failures);
-        if (result.Paths.Count > 0) AddSection("已保存的原件", result.Paths);
-        var scroll = Page(content);
-        scroll.Width = Math.Clamp(View.XamlRoot.Size.Width - 96, 210, 440);
-        scroll.MaxHeight = Math.Clamp(View.XamlRoot.Size.Height - 96, 144, 420);
-        scroll.Padding = new Thickness(0, 0, 12, 0);
-        _details.Content = scroll;
+        var lines = new List<ResultLine> { new(_summary.Text, true) };
+        AddSection("保存失败", result.Failures);
+        AddSection("已保存，未保留时间", result.TimeWarnings);
+        AddSection("本次保存的原件", result.Paths);
+        AddSection("已跳过 · 长度和 SHA-1 一致", result.Skipped);
+        var list = ItemList.Create(lines, "原件保存结果", line => line.IsHeading ? Heading(line.Text) :
+            new TextBlock { Text = line.Text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
+            Math.Clamp(View.XamlRoot.Size.Height - 96, 144, 420));
+        list.Width = Math.Clamp(View.XamlRoot.Size.Width - 96, 210, 440);
+        _details.Content = list;
 
-        void AddSection(string title, IReadOnlyList<string> lines)
+        void AddSection(string title, IReadOnlyList<string> entries)
         {
-            content.Children.Add(Heading(title));
-            content.Children.Add(new TextBlock
-            {
-                Text = string.Join("\n", lines), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true
-            });
+            if (entries.Count == 0) return;
+            lines.Add(new ResultLine(title, true));
+            foreach (var entry in entries) lines.Add(new ResultLine(entry));
         }
     }
 }
