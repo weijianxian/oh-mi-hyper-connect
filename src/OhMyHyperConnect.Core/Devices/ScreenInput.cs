@@ -1,4 +1,5 @@
 using System.Text;
+using System.Threading.Channels;
 
 namespace OhMyHyperConnect.Core.Devices;
 
@@ -9,6 +10,9 @@ public enum ScreenKey
 }
 
 public enum ScreenPointerAction { Press, Drag, Release, ScrollUp, ScrollDown, ScrollLeft, ScrollRight }
+
+/// <summary>手机的媒体静音要求。桌面版本仅在本次投屏内递增，用于丢弃换屏前的本机播放状态。</summary>
+public readonly record struct ScreenAudioFocus(int DesktopVersion, bool Muted);
 
 /// <summary>一次按键包含按下和抬起，指针坐标使用已显示的视频像素。</summary>
 public abstract record ScreenInput
@@ -21,6 +25,9 @@ public abstract record ScreenInput
     {
         public const int MaxLength = 4096;
     }
+
+    /// <summary>向当前投屏窗口交付已有的媒体焦点快照，并请求手机重发状态。</summary>
+    public sealed record SyncAudioFocus(ChannelWriter<ScreenAudioFocus> Updates) : ScreenInput;
 }
 
 public readonly record struct ScreenPoint(int X, int Y)

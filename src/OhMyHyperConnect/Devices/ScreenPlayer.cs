@@ -4,9 +4,9 @@ using System.Threading.Channels;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using OhMyHyperConnect.Core.Devices;
+using Windows.Graphics.Imaging;
 using Windows.Media.Core;
 using Windows.Media.MediaProperties;
-using Windows.Media.Playback;
 
 namespace OhMyHyperConnect.Devices;
 
@@ -15,20 +15,28 @@ internal sealed class ScreenPlayer : IDisposable
     private readonly MediaPlayerElement _element;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action _onFailed;
+    private readonly Action _onAudioAvailable;
+    private readonly Action _onAudioFailed;
     private readonly Lock _gate = new();
     private MpegTsDemuxer? _demuxer;
     private readonly Action<int, int> _onPlaying;
     private Playback? _current;
     private Playback? _attached; // 只在 UI 线程访问
+    private AudioPlayback? _audio;
+    private CancellationTokenSource? _capture;
+    private bool _hasAudio;
     private bool _receivedMedia;
 
-    public ScreenPlayer(MediaPlayerElement element, Action<int, int> onPlaying, Action onFailed)
+    public ScreenPlayer(MediaPlayerElement element, Action<int, int> onPlaying, Action onFailed,
+        Action onAudioAvailable, Action onAudioFailed)
     {
         _element = element;
         _dispatcher = element.DispatcherQueue;
         _onPlaying = onPlaying;
         _onFailed = onFailed;
-        _demuxer = new MpegTsDemuxer(QueueFrame);
+        _onAudioAvailable = onAudioAvailable;
+        _onAudioFailed = onAudioFailed;
+        _demuxer = new MpegTsDemuxer(QueueFrame, QueueAudio);
     }
 
     public string FirstFrameTimeoutMessage
@@ -74,6 +82,96 @@ internal sealed class ScreenPlayer : IDisposable
         _current.Write(frame);
     }
 
+    private void QueueAudio(ReadOnlySpan<byte> frame, bool discontinuous)
+    {
+        if (!_hasAudio)
+        {
+            _hasAudio = true;
+            _dispatcher.TryEnqueue(() =>
+            {
+                lock (_gate)
+                {
+                    if (_demuxer == null) return;
+                    // 识别到首个可播放的 AAC 帧后，等用户打开声音再继续组帧。
+                    if (_audio == null) _demuxer.SetAudioHandler(null);
+                }
+                _onAudioAvailable();
+            });
+        }
+        // 默认静音。不创建解码器，也不把静音时收到的音频带到下一次播放。
+        _audio?.Write(frame, discontinuous);
+    }
+
+    public void SetVolume(double volume)
+    {
+        if (volume <= 0)
+        {
+            Mute();
+            return;
+        }
+        AudioPlayback audio;
+        lock (_gate)
+        {
+            if (_demuxer == null || !_hasAudio) return;
+            if (_audio == null)
+            {
+                _demuxer.SetAudioHandler(QueueAudio);
+                _audio = new AudioPlayback(this);
+            }
+            audio = _audio;
+        }
+        try
+        {
+            audio.SetVolume(Math.Min(1, volume));
+        }
+        catch (Exception)
+        {
+            AudioFailed(audio);
+        }
+    }
+
+    private void AudioFailed(AudioPlayback failed)
+    {
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (_audio != failed) return;
+            Mute();
+            _onAudioFailed();
+        });
+    }
+
+    private void Mute()
+    {
+        AudioPlayback? audio;
+        lock (_gate)
+        {
+            audio = _audio;
+            _audio = null;
+            if (audio != null) _demuxer?.SetAudioHandler(null);
+        }
+        Release(audio);
+    }
+
+    public async Task<SoftwareBitmap> CaptureAsync(CancellationToken token)
+    {
+        var playback = _attached;
+        lock (_gate)
+        {
+            if (playback == null || playback != _current || _capture != null)
+                throw new InvalidOperationException();
+        }
+        using var capture = CancellationTokenSource.CreateLinkedTokenSource(token);
+        _capture = capture;
+        try
+        {
+            return await playback.CaptureAsync(capture.Token);
+        }
+        finally
+        {
+            _capture = null;
+        }
+    }
+
     private void Attach()
     {
         Playback? next;
@@ -115,6 +213,7 @@ internal sealed class ScreenPlayer : IDisposable
         }
         _dispatcher.TryEnqueue(() =>
         {
+            Mute();
             Detach();
             _onFailed();
         });
@@ -123,21 +222,28 @@ internal sealed class ScreenPlayer : IDisposable
     private void Stop()
     {
         _demuxer = null;
+        _audio?.Complete();
         _current?.Complete();
         _current = null;
     }
 
     private void Detach()
     {
+        _capture?.Cancel();
         var previous = _attached;
         _attached = null;
+        Release(previous);
+    }
+
+    private static void Release(IDisposable? previous)
+    {
         try
         {
             previous?.Dispose();
         }
-        catch (Exception error) when (error is ObjectDisposedException or COMException)
+        catch (Exception error) when (previous is AudioPlayback || error is ObjectDisposedException or COMException)
         {
-            // 窗口关闭或解码失败时，系统可能已关闭媒体对象。
+            // 系统可能已关闭媒体对象。音频输出设备失效时也要继续处理焦点变化和视频。
         }
     }
 
@@ -145,26 +251,22 @@ internal sealed class ScreenPlayer : IDisposable
     {
         lock (_gate)
             Stop();
+        Mute();
         Detach();
     }
 
-    private sealed class Playback(ScreenPlayer owner, int width, int height) : IDisposable
+    private sealed class Playback(ScreenPlayer owner, int width, int height)
+        : ScreenPlayback<H264Frame>(6, BoundedChannelFullMode.Wait)
     {
-        private static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(500);
-        private readonly Channel<H264Frame> _frames = Channel.CreateBounded<H264Frame>(6);
-        private readonly SemaphoreSlim _sampleGate = new(1, 1);
         private bool _waitingForKeyFrame;
         private int _rendered;
         private TimeSpan? _origin;
-        private MediaStreamSource? _stream;
-        private MediaSource? _source;
-        private MediaPlayer? _player;
 
         public bool Matches(H264Frame frame) => frame.Width == width && frame.Height == height;
 
         public void Write(H264Frame frame)
         {
-            if (!_waitingForKeyFrame && _frames.Writer.TryWrite(frame))
+            if (!_waitingForKeyFrame && Frames.Writer.TryWrite(frame))
                 return;
 
             // 解码跟不上时保留已排队的连续帧，等下一个 IDR 再跳到直播位置。
@@ -172,18 +274,13 @@ internal sealed class ScreenPlayer : IDisposable
             if (_waitingForKeyFrame)
                 return;
             Drain();
-            _frames.Writer.TryWrite(frame with { Discontinuous = true });
+            Frames.Writer.TryWrite(frame with { Discontinuous = true });
         }
 
-        public void Complete()
+        public Task<SoftwareBitmap> CaptureAsync(CancellationToken token)
         {
-            _frames.Writer.TryComplete();
-            Drain();
-        }
-
-        private void Drain()
-        {
-            while (_frames.Reader.TryRead(out _)) { }
+            if (Volatile.Read(ref _rendered) == 0 || Player == null) throw new InvalidOperationException();
+            return ScreenCapture.CopyAsync(Player, width, height, token);
         }
 
         public void Start()
@@ -193,125 +290,66 @@ internal sealed class ScreenPlayer : IDisposable
             video.Height = (uint)height;
             video.FrameRate.Numerator = 30;
             video.FrameRate.Denominator = 1;
-            _stream = new MediaStreamSource(new VideoStreamDescriptor(video))
-            {
-                IsLive = true,
-                CanSeek = false,
-                BufferTime = TimeSpan.Zero
-            };
-            _stream.Starting += static (_, args) => args.Request.SetActualStartPosition(TimeSpan.Zero);
-            _stream.SampleRequested += SampleRequested;
-            _stream.SampleRendered += SampleRendered;
-            _stream.Closed += Closed;
-            _source = MediaSource.CreateFromMediaStreamSource(_stream);
-            _player = new MediaPlayer { RealTimePlayback = true };
-            _player.MediaFailed += MediaFailed;
-            owner._element.SetMediaPlayer(_player);
-            owner._element.Source = _source;
-            _player.Play();
+            base.Start(new VideoStreamDescriptor(video), 0, owner._element);
         }
 
-        private void SampleRequested(MediaStreamSource sender, MediaStreamSourceSampleRequestedEventArgs args)
+        protected override MediaStreamSample CreateSample(H264Frame frame)
         {
-            _ = SupplySampleAsync(args.Request);
+            _origin ??= frame.Timestamp;
+            var sample = MediaStreamSample.CreateFromBuffer(frame.Data.AsBuffer(), frame.Timestamp - _origin.Value);
+            sample.Duration = frame.Duration;
+            sample.KeyFrame = frame.IsKeyFrame;
+            sample.Discontinuous = frame.Discontinuous;
+            return sample;
         }
 
-        private async Task SupplySampleAsync(MediaStreamSourceSampleRequest request)
-        {
-            bool entered = false;
-            try
-            {
-                var deferral = request.GetDeferral();
-                try
-                {
-                    // 预取请求可能重叠，首个 IDR 和后续预测帧必须按出队顺序交付。
-                    while (!await _sampleGate.WaitAsync(ProgressInterval).ConfigureAwait(false))
-                        request.ReportSampleProgress(0);
-                    entered = true;
-                    var frame = await ReadFrameAsync(request).ConfigureAwait(false);
-                    _origin ??= frame.Timestamp;
-                    var sample = MediaStreamSample.CreateFromBuffer(frame.Data.AsBuffer(), frame.Timestamp - _origin.Value);
-                    sample.Duration = frame.Duration;
-                    sample.KeyFrame = frame.IsKeyFrame;
-                    sample.Discontinuous = frame.Discontinuous;
-                    request.Sample = sample;
-                }
-                finally
-                {
-                    deferral.Complete();
-                }
-            }
-            catch (ChannelClosedException)
-            {
-                // 停止或切换尺寸时，以空样本结束尚未完成的请求。
-            }
-            catch (Exception)
-            {
-                owner.Fail(this);
-            }
-            finally
-            {
-                if (entered) _sampleGate.Release();
-            }
-        }
+        protected override void OnFailed() => owner.Fail(this);
 
-        private async ValueTask<H264Frame> ReadFrameAsync(MediaStreamSourceSampleRequest request)
-        {
-            if (_frames.Reader.TryRead(out var frame))
-                return frame;
-
-            // 等待恢复关键帧时，持续向媒体管线报告进度。每次超时仍等待同一次读取。
-            var pending = _frames.Reader.ReadAsync().AsTask();
-            while (true)
-            {
-                try
-                {
-                    return await pending.WaitAsync(ProgressInterval).ConfigureAwait(false);
-                }
-                catch (TimeoutException)
-                {
-                    request.ReportSampleProgress(0);
-                }
-            }
-        }
-
-        private void SampleRendered(MediaStreamSource sender, MediaStreamSourceSampleRenderedEventArgs args)
+        protected override void OnRendered()
         {
             if (Interlocked.Exchange(ref _rendered, 1) == 0)
                 owner.Played(this, width, height);
         }
+    }
 
-        private void Closed(MediaStreamSource sender, MediaStreamSourceClosedEventArgs args) =>
-            owner.Fail(this);
+    private readonly record struct AudioFrame(byte[] Data, long Sequence, bool Discontinuous);
 
-        private void MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args) =>
-            owner.Fail(this);
+    private sealed class AudioPlayback(ScreenPlayer owner)
+        : ScreenPlayback<AudioFrame>(8, BoundedChannelFullMode.DropOldest)
+    {
+        private const int SampleRate = 48_000;
+        private long _received;
+        private long _expected;
+        private long _played;
 
-        public void Dispose()
+        public void SetVolume(double volume)
         {
-            using var player = _player;
-            using var source = _source;
-            if (_stream != null)
+            if (Player != null)
             {
-                _stream.SampleRequested -= SampleRequested;
-                _stream.SampleRendered -= SampleRendered;
-                _stream.Closed -= Closed;
-            }
-            if (player == null)
+                Player.Volume = volume;
                 return;
-            player.MediaFailed -= MediaFailed;
-            if (owner._element.MediaPlayer != player)
-                return;
-            try
-            {
-                if (player.PlaybackSession.CanPause)
-                    player.Pause();
             }
-            finally
-            {
-                owner._element.Source = null;
-                owner._element.SetMediaPlayer(null);
-            }
+            var format = AudioEncodingProperties.CreateAacAdts(SampleRate, 2, 128_000);
+            Start(new AudioStreamDescriptor(format), volume);
+        }
+
+        public void Write(ReadOnlySpan<byte> frame, bool discontinuous) =>
+            Frames.Writer.TryWrite(new AudioFrame(frame.ToArray(), _received++, discontinuous));
+
+        protected override void OnFailed() => owner.AudioFailed(this);
+
+        protected override MediaStreamSample CreateSample(AudioFrame frame)
+        {
+            // 以实际送往解码器的采样数计时。队列溢出或 PTS 跳变时直接恢复到直播位置。
+            static TimeSpan Position(long frames) =>
+                TimeSpan.FromTicks(frames * 1024 * TimeSpan.TicksPerSecond / SampleRate);
+
+            var start = Position(_played++);
+            var sample = MediaStreamSample.CreateFromBuffer(frame.Data.AsBuffer(), start);
+            sample.Duration = Position(_played) - start;
+            sample.Discontinuous = _played == 1 || frame.Discontinuous || frame.Sequence != _expected;
+            _expected = frame.Sequence + 1;
+            return sample;
         }
     }
 }

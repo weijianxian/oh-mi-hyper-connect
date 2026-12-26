@@ -10,6 +10,8 @@ internal static class WfdReceiver
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan ProbeRetryDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan FirstPacketTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan MediaTimeout = TimeSpan.FromSeconds(30);
     private static readonly byte[] RtpProbe = [0x80, 33, 0, 0, 0, 0, 0, 0, 0x58, 0x43, 0x4c, 0x42];
     private static readonly byte[] ReceiverReport = [0x80, 201, 0, 1, 0x58, 0x43, 0x4c, 0x42];
@@ -35,17 +37,8 @@ internal static class WfdReceiver
             using var rtp = sockets.Rtp;
             using var rtcp = sockets.Rtcp;
             var rtsp = new WfdRtsp(client.GetStream());
-            session = new WfdSession(rtsp, peer, ((IPEndPoint)rtp.LocalEndPoint!).Port, PrepareMediaAsync);
-
-            // PLAY 前用接收套接字向 SETUP 明确返回的端口各发一包，让 Windows 建立双向 UDP 流。
-            // 部分 Android WFD 实现把零字节数据报视为断开，RTP 探测保留完整包头。
-            async ValueTask PrepareMediaAsync(WfdRtp media, CancellationToken token)
-            {
-                if (media.RtpEndpoint is { } rtpTarget)
-                    await TrySendUdpAsync(rtp, RtpProbe, rtpTarget, token).ConfigureAwait(false);
-                if (media.RtcpEndpoint is { } rtcpTarget)
-                    await TrySendUdpAsync(rtcp, ReceiverReport, rtcpTarget, token).ConfigureAwait(false);
-            }
+            session = new WfdSession(rtsp, peer, ((IPEndPoint)rtp.LocalEndPoint!).Port,
+                (media, token) => ProbeAsync(rtp, rtcp, media, token));
 
             try
             {
@@ -67,9 +60,7 @@ internal static class WfdReceiver
                 { AwaitingPlay: true } => "等待手机开始推流超时（RTSP PLAY）。",
                 { Playing: false, Media.ReceivedMedia: true } => "投屏暂停后等待手机保活超时。",
                 { Playing: false } => "手机投屏 RTSP 协商超时。",
-                { Media.ReceivedFromPeer: false } => "手机已确认推流，未收到视频数据，请检查局域网和防火墙设置。",
-                { Media.ReceivedOnExpectedPort: false } => "手机的视频来源端口与投屏协商结果不符，请重新投屏。",
-                { Media.ReceivedMedia: false } => "已收到手机数据，但无法识别 RTP 视频包，请重新投屏。",
+                { Media: { ReceivedMedia: false } media } => FirstPacketFailure(media),
                 _ => "手机投屏数据接收超时。"
             };
             throw new ScreenConnectionException(reason, error);
@@ -81,12 +72,20 @@ internal static class WfdReceiver
             {
                 null => "无法建立投屏网络连接，请检查两端的局域网连接。",
                 { Media.ReceivedMedia: true } => "手机画面传输中断，请重新投屏。",
+                { Playing: true, Media: { } media } when error is EndOfStreamException => FirstPacketFailure(media),
                 { Playing: true } => "已连接手机，接收投屏数据失败，请检查网络。",
                 _ => "与手机协商投屏格式失败，请重新投屏。"
             };
             throw new ScreenConnectionException(reason, error);
         }
     }
+
+    internal static string FirstPacketFailure(WfdRtp media) => media switch
+    {
+        { ReceivedFromPeer: false } => "手机已确认推流，但未收到视频数据。请检查手机 VPN 是否允许局域网直连，以及电脑防火墙是否允许本应用接收 UDP。",
+        { ReceivedOnExpectedPort: false } => "手机的 UDP 源端口与协商结果不符，无法确认视频流。请在手机 VPN 中设置局域网直连后重试。",
+        _ => "已收到手机数据，但无法识别 RTP 视频包，请重新投屏。"
+    };
 
     private static (Socket Rtp, Socket Rtcp) BindPair(IPAddress address)
     {
@@ -121,6 +120,16 @@ internal static class WfdReceiver
         error.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionRefused
             or SocketError.HostUnreachable;
 
+    // 用接收套接字向 SETUP 明确返回的端口发送探测，让 Windows 建立双向 UDP 流。
+    // 部分 Android WFD 实现把零字节数据报视为断开，RTP 探测保留完整包头。
+    private static async ValueTask ProbeAsync(Socket rtp, Socket rtcp, WfdRtp media, CancellationToken token)
+    {
+        if (media.RtpEndpoint is { } rtpTarget)
+            await TrySendUdpAsync(rtp, RtpProbe, rtpTarget, token).ConfigureAwait(false);
+        if (media.RtcpEndpoint is { } rtcpTarget)
+            await TrySendUdpAsync(rtcp, ReceiverReport, rtcpTarget, token).ConfigureAwait(false);
+    }
+
     private static async ValueTask TrySendUdpAsync(Socket socket, ReadOnlyMemory<byte> packet,
         IPEndPoint target, CancellationToken token)
     {
@@ -144,6 +153,7 @@ internal static class WfdReceiver
         var rtcpBuffer = new byte[65536];
         var endpoint = rtp.LocalEndPoint!;
         var started = false;
+        Task? retry = null;
 
         async Task<SocketReceiveFromResult> ReadUdpAsync(Socket socket, Memory<byte> buffer)
         {
@@ -175,6 +185,7 @@ internal static class WfdReceiver
                 {
                     { AwaitingSetup: true } => control,
                     { AwaitingPlay: true } => await Task.WhenAny(control, reports).ConfigureAwait(false),
+                    _ when retry != null => await Task.WhenAny(control, reports, media, retry).ConfigureAwait(false),
                     _ => await Task.WhenAny(control, reports, media).ConfigureAwait(false),
                 };
                 token.ThrowIfCancellationRequested();
@@ -184,15 +195,32 @@ internal static class WfdReceiver
                     if (message is null)
                     {
                         if (!started) throw new EndOfStreamException("投屏设备在协商期间断开连接。");
+                        if (session.Playing && session.Media is { ReceivedMedia: false })
+                            throw new EndOfStreamException("手机在首个视频包到达前断开连接。");
                         return;
                     }
                     var wasPlaying = session.Playing;
                     if (!await session.HandleAsync(message, token).ConfigureAwait(false)) return;
                     started |= session.Playing;
                     // 播放期间只让有效 TS 续期，暂停期间改由 RTSP 保活续期。
-                    if (started && (!session.Playing || !wasPlaying))
+                    if (session.Playing && !wasPlaying && session.Media is { ReceivedMedia: false })
+                    {
+                        deadline.CancelAfter(FirstPacketTimeout);
+                        retry = Task.Delay(ProbeRetryDelay, token);
+                    }
+                    else if (started && (!session.Playing || !wasPlaying))
+                    {
+                        retry = null;
                         deadline.CancelAfter(MediaTimeout);
+                    }
                     control = rtsp.ReadAsync(token);
+                }
+                else if (ready == retry)
+                {
+                    // 手机可能在 PLAY 后才开始接收探测。仅补发一次，不延长首包期限。
+                    retry = null;
+                    await ProbeAsync(rtp, rtcp, session.Media!, token).ConfigureAwait(false);
+                    await session.RequestIdrAsync(token).ConfigureAwait(false);
                 }
                 else if (ready == reports)
                 {
@@ -210,6 +238,7 @@ internal static class WfdReceiver
                     if (session.Playing && session.Media!.TryRead(sender, rtpBuffer.AsMemory(0, packet.ReceivedBytes),
                         Environment.TickCount64, out var payload, out var requestIdr))
                     {
+                        retry = null;
                         deadline.CancelAfter(MediaTimeout);
                         onTransportStream(payload);
                         if (requestIdr) await session.RequestIdrAsync(token).ConfigureAwait(false);

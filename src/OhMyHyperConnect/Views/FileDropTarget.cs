@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using OhMyHyperConnect.ViewModels;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Views;
@@ -16,6 +17,18 @@ internal static class FileDropTarget
     {
         var status = new StackPanel();
         if (rowSender != null) status.Children.Add(ReadingStatus(rowSender));
+        var area = CreateArea(content, current, (device, args) =>
+        {
+            drop(device, args);
+            if (rowSender == null && device.Sender.IsReadingFiles) TrackDrop(status, device);
+        });
+        return Rows([Auto, Star], status, area);
+    }
+
+    // 投屏画面只叠加拖放描边，避免读取状态改变视频尺寸和反控坐标。
+    internal static Grid CreateArea(FrameworkElement content, Func<DeviceViewModel?> current,
+        Action<DeviceViewModel, DragEventArgs> drop)
+    {
         var outline = new Border
         {
             IsHitTestVisible = false,
@@ -31,20 +44,24 @@ internal static class FileDropTarget
         };
         bool? hasFiles = null;
         DeviceViewModel? highlighted = null;
+        var busy = false;
         area.DragOver += (_, args) =>
         {
             // 每次拖动只读一次数据格式。悬停期间只在目标变化时更新界面。
             hasFiles ??= args.DataView.Contains(StandardDataFormats.StorageItems);
-            var device = hasFiles.Value ? current() : null;
-            if (device is not { Sender.CanEditFiles: true }) device = null;
+            var target = hasFiles.Value ? current() : null;
+            var device = target is { Sender.CanEditFiles: true } ? target : null;
+            var unavailable = target?.Sender.Target != null && device == null;
             args.Handled = true;
             args.AcceptedOperation = device == null ? DataPackageOperation.None : DataPackageOperation.Copy;
-            if (device == highlighted) return;
+            if (device == highlighted && unavailable == busy) return;
 
             highlighted = device;
+            busy = unavailable;
             outline.Opacity = device == null ? 0 : 1;
-            if (device != null && args.DragUIOverride is { } preview)
-                preview.Caption = $"发送到 {device.DeviceName}（文件夹先预览）";
+            if (args.DragUIOverride is { } preview)
+                preview.Caption = device != null ? $"发送到 {device.DeviceName}（文件夹先预览）" :
+                    busy ? "设备正在处理其他文件" : "";
         };
         area.DragLeave += (_, _) => Clear();
         area.Unloaded += (_, _) => Clear();
@@ -57,19 +74,51 @@ internal static class FileDropTarget
             {
                 args.AcceptedOperation = DataPackageOperation.Copy;
                 drop(device, args);
-                if (rowSender == null && device.Sender.IsReadingFiles) TrackDrop(status, device);
             }
             else
                 args.AcceptedOperation = DataPackageOperation.None;
         };
-        return Rows([Auto, Star], status, area);
+        return area;
 
         void Clear()
         {
             hasFiles = null;
             highlighted = null;
+            busy = false;
             outline.Opacity = 0;
         }
+    }
+
+    internal static async Task<string[]> ReadPathsAsync(DragEventArgs args, CancellationToken token)
+    {
+        // 取完路径即释放资源管理器的拖放会话，目录展开、确认和传输在此之后进行。
+        var deferral = args.GetDeferral();
+        try
+        {
+            var paths = await StoragePathsAsync(args.DataView, token);
+            if (paths.Length == 0) throw new FileSelectionException("没有读到拖入的文件，请使用文件选择器重试。");
+            return paths;
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    internal static async Task<string[]> StoragePathsAsync(DataPackageView data, CancellationToken token)
+    {
+        if (!data.Contains(StandardDataFormats.StorageItems)) return [];
+        var items = await data.GetStorageItemsAsync().AsTask(token);
+        if (items.Count > FileSelection.MaxEntries) throw FileSelection.TooManyEntries();
+        var paths = new string[items.Count];
+        for (var i = 0; i < items.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var item = items[i];
+            paths[i] = item.IsOfType(StorageItemTypes.File) || item.IsOfType(StorageItemTypes.Folder)
+                ? item.Path : string.Empty;
+        }
+        return paths;
     }
 
     // 设备页共用一个拖放区域，读取时的取消按钮只控制放下文件时的设备。

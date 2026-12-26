@@ -58,8 +58,9 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
         SelectFilesAsync(_ => Task.FromResult(paths.Take(FileSelection.MaxEntries + 1).ToArray()),
             sendImmediately, null, token);
 
-    internal async Task SelectFilesAsync(Func<CancellationToken, Task<string[]>> readPaths, bool sendImmediately,
-        Func<FileSelection, CancellationToken, Task<bool>>? preview, CancellationToken token)
+    internal async Task<TransferSnapshot?> SelectFilesAsync(Func<CancellationToken, Task<string[]>> readPaths,
+        bool sendImmediately, Func<FileSelection, CancellationToken, Task<bool>>? preview,
+        CancellationToken token, Action? submitted = null)
     {
         // 拖放和设备页快速发送只处理本次文件，待发列表由用户单独确认。
         FileSelection? selection = null;
@@ -81,14 +82,15 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
             }
             selection = batch;
         }, token);
-        if (!ready || selection == null) return;
+        if (!ready || selection == null) return null;
         if (sendImmediately)
         {
-            await SendBatchAsync(selection.Files, [this], fromQueue: false, token);
-            return;
+            var result = await SendBatchCoreAsync(selection.Files, [this], fromQueue: false, token, submitted);
+            return result.Single;
         }
         foreach (var file in selection.Files) Files.Add(file);
         FilesChanged(selection.Skipped);
+        return null;
     }
 
     private async Task<bool> ReadAsync(Func<CancellationToken, Task> read, CancellationToken token)
@@ -162,25 +164,33 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
     internal async Task<bool> SendBatchAsync(IReadOnlyList<FileItem> files,
         IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token)
     {
+        var result = await SendBatchCoreAsync(files, recipients, fromQueue, token, null);
+        return result.Completed;
+    }
+
+    // 快速发送直接返回本次任务的终态，其他并发任务或历史列表刷新不会影响结果。
+    private async Task<(bool Completed, TransferSnapshot? Single)> SendBatchCoreAsync(IReadOnlyList<FileItem> files,
+        IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token, Action? submitted)
+    {
         if (!CanEditFiles || files.Count == 0 || recipients.Count == 0 || token.IsCancellationRequested)
-            return false;
+            return (false, null);
         if (fromQueue && !Files.SequenceEqual(files))
         {
             reportFileError("待发送列表已变化，请重新选择设备。");
-            return false;
+            return (false, null);
         }
 
         var targets = recipients.Distinct()
             .Select(sender => (Sender: sender, Version: sender._connectionVersion, Device: sender.Target))
             .ToArray();
         await using var sources = new FileSendSources();
-        if (!await ReadAsync(ct => Task.Run(() => sources.Verify(files, ct), ct), token)) return false;
-        if (token.IsCancellationRequested) return false;
+        if (!await ReadAsync(ct => Task.Run(() => sources.Verify(files, ct), ct), token)) return (false, null);
+        if (token.IsCancellationRequested) return (false, null);
         if (targets.Any(item => item.Device == null || item.Sender._session != _session || !item.Sender.CanEditFiles ||
             !item.Sender.Connected(item.Version)))
         {
             reportFileError("所选设备已断开或正在处理其他文件，请重新选择设备。");
-            return false;
+            return (false, null);
         }
 
         // 所有目标均通过检查后再提交。每台设备都有独立的任务 ID、取消入口和结果。
@@ -188,41 +198,38 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
         foreach (var item in targets) item.Sender.IsSending = true;
         try
         {
+            submitted?.Invoke();
             var results = await Task.WhenAll(targets.Select(item => SendOneAsync(item.Sender, item.Device!)));
-            var completed = results.Count(success => success);
-            if (completed < targets.Length)
-            {
-                if (targets.Length > 1 && !token.IsCancellationRequested)
-                    reportFileError($"已送达 {completed}/{targets.Length} 台设备。请查看传输记录，按需重选未完成的设备。");
-                return false;
-            }
-            if (fromQueue && recipients.Contains(this))
+            var completed = results.Count(result => result?.Progress.Phase == TransferPhase.Completed);
+            var allCompleted = completed == targets.Length;
+            if (!allCompleted && targets.Length > 1 && !token.IsCancellationRequested)
+                reportFileError($"已送达 {completed}/{targets.Length} 台设备。请查看传输记录，按需重选未完成的设备。");
+            if (allCompleted && fromQueue && recipients.Contains(this))
             {
                 Files.Clear();
                 FilesChanged();
             }
-            return true;
+            return (allCompleted, results.Length == 1 ? results[0] : null);
         }
         finally
         {
             if (recipients.Contains(this)) IsSending = false;
         }
 
-        async Task<bool> SendOneAsync(FileSendViewModel sender, TransferDevice target)
+        async Task<TransferSnapshot?> SendOneAsync(FileSendViewModel sender, TransferDevice target)
         {
             try
             {
-                var result = await _session.SendAsync(target, paths, token);
-                return result.Progress.Phase == TransferPhase.Completed;
+                return await _session.SendAsync(target, paths, token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                return false;
+                return null;
             }
             catch (Exception)
             {
                 reportFileError("无法发送，请检查文件和设备连接后重试。");
-                return false;
+                return null;
             }
             finally
             {

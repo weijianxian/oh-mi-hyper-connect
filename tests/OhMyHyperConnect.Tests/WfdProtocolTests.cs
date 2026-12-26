@@ -74,6 +74,10 @@ public sealed class WfdProtocolTests
         var unspecified = new WfdRtp(Sender.Address, transport);
         Assert.IsNull(unspecified.RtpEndpoint);
         Assert.IsNull(unspecified.RtcpEndpoint);
+        Assert.IsTrue(unspecified.TryRead(Sender, Packet(1), 0, out _, out _));
+        Assert.IsTrue(unspecified.AcceptSenderReport(new IPEndPoint(Sender.Address, 5001), SenderReport(1)));
+        Assert.IsNull(unspecified.RtpEndpoint);
+        Assert.IsNull(unspecified.RtcpEndpoint);
         var single = new WfdRtp(Sender.Address, transport + ";server_port=5000");
         Assert.AreEqual(Sender, single.RtpEndpoint);
         Assert.IsNull(single.RtcpEndpoint);
@@ -132,14 +136,121 @@ public sealed class WfdProtocolTests
         var otherDevice = new IPEndPoint(IPAddress.Parse("127.0.0.2"), 5000);
         Assert.IsFalse(rtp.TryRead(otherDevice, Packet(1), 0, out _, out _));
         Assert.IsFalse(rtp.ReceivedFromPeer);
+        StringAssert.Contains(WfdReceiver.FirstPacketFailure(rtp), "VPN");
+        StringAssert.Contains(WfdReceiver.FirstPacketFailure(rtp), "防火墙");
         Assert.IsFalse(rtp.TryRead(new IPEndPoint(Sender.Address, 5010), Packet(1), 0, out _, out _));
         Assert.IsTrue(rtp.ReceivedFromPeer);
         Assert.IsFalse(rtp.ReceivedOnExpectedPort);
+        StringAssert.Contains(WfdReceiver.FirstPacketFailure(rtp), "源端口");
         Assert.IsFalse(rtp.TryRead(Sender, Packet(1)[..12], 0, out _, out _));
         Assert.IsTrue(rtp.ReceivedOnExpectedPort);
         Assert.IsFalse(rtp.ReceivedMedia);
+        StringAssert.Contains(WfdReceiver.FirstPacketFailure(rtp), "无法识别 RTP");
         Assert.IsTrue(rtp.TryRead(Sender, Packet(1), 0, out _, out _));
         Assert.IsTrue(rtp.ReceivedMedia);
+    }
+
+    [TestMethod]
+    public void RemappedRtpPreservesEarlyTsAcrossWrapAndPinsOnlyTheReceivePort()
+    {
+        const uint source = 0xabcdef01;
+        var rtp = new WfdRtp(Sender.Address, "RTP/AVP;unicast;server_port=5000-5001;SSRC=AbCdEf01");
+        var mapped = new IPEndPoint(Sender.Address, 35000);
+        var first = Packet(65534, source, count: 2);
+        var second = Packet(65535, source);
+        var third = Packet(0, source);
+        byte[] expected = [.. first[12..], .. second[12..], .. third[12..]];
+        Assert.IsFalse(rtp.TryRead(mapped, first, 0, out var pending, out var idr));
+        Assert.IsTrue(pending.IsEmpty);
+        Assert.IsFalse(idr);
+        Array.Clear(first); // 模拟接收套接字复用缓冲区。
+        Assert.IsFalse(rtp.TryRead(mapped, second, 10, out _, out _));
+        Assert.IsFalse(rtp.TryRead(mapped, second, 11, out _, out _));
+        Assert.IsFalse(rtp.ReceivedMedia);
+        Assert.IsTrue(rtp.TryRead(mapped, third, 20, out var payload, out idr));
+        Assert.IsFalse(idr);
+        CollectionAssert.AreEqual(expected, payload.ToArray());
+        Assert.IsTrue(rtp.ReceivedMedia);
+        Assert.AreEqual(Sender, rtp.RtpEndpoint);
+        Assert.AreEqual(new IPEndPoint(Sender.Address, 5001), rtp.RtcpEndpoint);
+
+        Assert.IsFalse(rtp.TryRead(mapped, third, 21, out _, out _));
+        Assert.IsFalse(rtp.TryRead(Sender, Packet(1, source), 22, out _, out _));
+        Assert.IsFalse(rtp.TryRead(new IPEndPoint(Sender.Address, 35001), Packet(1, source), 23, out _, out _));
+        Assert.IsFalse(rtp.TryRead(mapped, Packet(1, source: 2), 23, out _, out _));
+        Assert.IsTrue(rtp.TryRead(mapped, Packet(1, source), 24, out _, out idr));
+        Assert.IsFalse(idr);
+        Assert.IsTrue(rtp.TryRead(mapped, Packet(3, source), 25, out _, out idr));
+        Assert.IsTrue(idr);
+    }
+
+    [TestMethod]
+    public void OnlyOneContinuousCandidateCanWinBeforeTheNegotiatedPort()
+    {
+        var rtp = new WfdRtp(Sender.Address, "RTP/AVP;unicast;server_port=5000-5001");
+        var mapped = new IPEndPoint(Sender.Address, 35000);
+        var other = new IPEndPoint(Sender.Address, 35001);
+        void Pending(IPEndPoint sender, byte[] packet, long ms)
+        {
+            Assert.IsFalse(rtp.TryRead(sender, packet, ms, out var data, out var idr));
+            Assert.IsTrue(data.IsEmpty);
+            Assert.IsFalse(idr);
+            Assert.IsFalse(rtp.ReceivedMedia);
+        }
+
+        Pending(mapped, Packet(1), 0);
+        Pending(mapped, Packet(2), 1);
+        Pending(other, Packet(3), 2);
+        Pending(other, Packet(4), 3);
+        Pending(other, Packet(5, source: 2), 4);
+        Pending(other, Packet(6, source: 2), 5);
+        var dynamicPayload = Packet(7, source: 2);
+        dynamicPayload[1] = 96;
+        Pending(other, dynamicPayload, 6);
+        Pending(mapped, Packet(8), 7);
+        Pending(mapped, Packet(9), 8);
+        Pending(mapped, Packet(10), 1008);
+        Pending(mapped, Packet(11), 1009);
+        var damaged = Packet(12, count: 2);
+        damaged[12 + 188 + 3] = 0x30;
+        damaged[12 + 188 + 4] = 183; // 适配字段占满整个 TS 包，却仍声称带有载荷。
+        Pending(mapped, damaged, 1010);
+        Pending(mapped, Packet(13), 1011);
+        Pending(mapped, Packet(14), 1012);
+
+        var negotiated = Packet(15);
+        Assert.IsTrue(rtp.TryRead(Sender, negotiated, 1013, out var data, out _));
+        CollectionAssert.AreEqual(negotiated[12..], data.ToArray());
+        for (ushort i = 16; i <= 19; i++)
+            Assert.IsFalse(rtp.TryRead(mapped, Packet(i), 1020, out _, out _));
+    }
+
+    [TestMethod]
+    public void ConsecutivePacketsCannotOverridePeerAddressRtcpPortOrSignaledSource()
+    {
+        const string transport = "RTP/AVP/UDP;unicast;source=127.0.0.2;server_port=5000-5001";
+        var mapped = new IPEndPoint(Sender.Address, 35000);
+        var control = new IPEndPoint(Sender.Address, 5001);
+        void RejectStream(WfdRtp rtp, IPEndPoint sender)
+        {
+            for (ushort i = 0; i < 4; i++)
+                Assert.IsFalse(rtp.TryRead(sender, Packet(i), i, out _, out _));
+            Assert.IsFalse(rtp.ReceivedMedia);
+            Assert.AreEqual(Sender, rtp.RtpEndpoint);
+        }
+
+        var media = new WfdRtp(Sender.Address, transport);
+        RejectStream(media, new IPEndPoint(IPAddress.Parse("127.0.0.2"), 35000));
+        Assert.IsFalse(media.ReceivedFromPeer);
+        RejectStream(media, control);
+        RejectStream(new WfdRtp(Sender.Address, transport + ";ssrc=00000002"), mapped);
+        RejectStream(new WfdRtp(Sender.Address, transport + ";ssrc=broken"), mapped);
+        RejectStream(new WfdRtp(Sender.Address, transport + ";ssrc=00000001;ssrc=00000001"), mapped);
+        Assert.IsTrue(media.AcceptSenderReport(control, SenderReport(2)));
+        RejectStream(media, mapped);
+        Assert.IsFalse(media.TryRead(mapped, Packet(4, source: 2), 4, out _, out _));
+        Assert.IsFalse(media.TryRead(mapped, Packet(5, source: 2), 5, out _, out _));
+        Assert.IsTrue(media.TryRead(mapped, Packet(6, source: 2), 6, out _, out _));
     }
 
     [TestMethod]
@@ -168,15 +279,22 @@ public sealed class WfdProtocolTests
     {
         var rtp = new WfdRtp(Sender.Address, "RTP/AVP/UDP;unicast;server_port=5000-5001");
         var control = new IPEndPoint(Sender.Address, 5001);
-        var report = new byte[28];
-        report[0] = 0x80;
-        report[1] = 200;
-        report[3] = 6;
+        var report = SenderReport(1);
         Assert.IsFalse(rtp.AcceptSenderReport(Sender, report));
         Assert.IsFalse(rtp.AcceptSenderReport(control, report[..^1]));
         Assert.IsTrue(rtp.AcceptSenderReport(control, report));
         report[0] = 0x81;
         Assert.IsFalse(rtp.AcceptSenderReport(control, report));
+    }
+
+    internal static byte[] SenderReport(uint source)
+    {
+        var report = new byte[28];
+        report[0] = 0x80;
+        report[1] = 200;
+        report[3] = 6;
+        BinaryPrimitives.WriteUInt32BigEndian(report.AsSpan(4), source);
+        return report;
     }
 
     internal static byte[] Packet(ushort sequence, uint source = 1, int count = 1)

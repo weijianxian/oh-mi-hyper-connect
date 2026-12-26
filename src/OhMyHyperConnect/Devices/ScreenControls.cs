@@ -7,15 +7,15 @@ using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Views;
 using Windows.Foundation;
 using Windows.System;
-using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Devices;
 
 /// <summary>每个投屏窗口独立接收输入。只有画面获得焦点时才转发键盘事件。</summary>
-internal sealed class ScreenControls
+internal sealed partial class ScreenControls
 {
     internal const int Height = 48;
     private readonly Func<ScreenInput, bool> _send;
+    private readonly Action<double> _setVolume;
     private readonly ScreenIme _ime;
     private readonly ScreenWheel _wheel = new();
     private uint? _pointer;
@@ -26,11 +26,12 @@ internal sealed class ScreenControls
     private long _lastMove;
 
     internal Grid Surface { get; }
-    internal Grid Toolbar { get; }
+    internal CommandBar Toolbar { get; }
 
-    internal ScreenControls(Func<ScreenInput, bool> send)
+    internal ScreenControls(Func<ScreenInput, bool> send, Action<double> setVolume)
     {
         _send = send;
+        _setVolume = setVolume;
         _ime = new ScreenIme(send);
         // 自动输入时让透明层接管指针。手动编辑时仅输入框和发送按钮接管自己的区域。
         Surface = new Grid
@@ -52,20 +53,7 @@ internal sealed class ScreenControls
         };
         Surface.LosingFocus += (_, _) => _wheel.Reset();
 
-        Toolbar = Columns(2, [Star, Star, Star, Auto, Star, Star, Star, Star],
-            KeyButton("\uEDD5", "返回", ScreenKey.Back),
-            KeyButton("\uEA3A", "主屏幕", ScreenKey.Home),
-            KeyButton("\uE739", "最近任务", ScreenKey.RecentApps),
-            new Border { Width = 1, Height = 20, Margin = new Thickness(4, 0, 4, 0) }
-                .Themed(static divider => divider.Background = Brush("DividerStrokeColorDefaultBrush")),
-            IconButton("\uE92E", "输入文字").OnClick((_, _) => _ime.Focus(manual: true)),
-            KeyButton("\uE993", "降低音量", ScreenKey.VolumeDown),
-            KeyButton("\uE995", "提高音量", ScreenKey.VolumeUp),
-            KeyButton("\uE7E8", "电源（短按）", ScreenKey.Power));
-        Toolbar.Height = Height;
-        Toolbar.MaxWidth = 400;
-        Toolbar.Padding = new Thickness(6, 4, 6, 4);
-        Toolbar.Visibility = Visibility.Collapsed;
+        Toolbar = CreateToolbar();
     }
 
     internal void Show(int width, int height)
@@ -78,6 +66,7 @@ internal sealed class ScreenControls
         }
         _width = width;
         _height = height;
+        UpdateCaptureButton();
         Surface.Visibility = Toolbar.Visibility = Visibility.Visible;
         LayoutEditor();
         if (firstFrame) _ime.Focus();
@@ -94,24 +83,6 @@ internal sealed class ScreenControls
         if (ScreenViewport.Fit(Surface.ActualWidth, Surface.ActualHeight, _width, _height) is { } frame)
             _ime.Arrange(frame);
     }
-
-    private static Button IconButton(string glyph, string label) => new Button
-    {
-        Style = Style("SubtleButtonStyle"),
-        Content = Glyph(glyph, 16),
-        AllowFocusOnInteraction = false,
-        HorizontalAlignment = HorizontalAlignment.Stretch,
-        VerticalAlignment = VerticalAlignment.Stretch,
-        Padding = new Thickness(0),
-        MinWidth = 0
-    }.Named(label).Tip(label);
-
-    private Button KeyButton(string glyph, string label, ScreenKey key) =>
-        IconButton(glyph, label).OnClick((_, _) =>
-        {
-            if (key is ScreenKey.Back or ScreenKey.Home or ScreenKey.RecentApps or ScreenKey.Power) _ime.Cancel();
-            _send(new ScreenInput.Key(key));
-        });
 
     private ScreenPoint? Position(PointerRoutedEventArgs args, bool captured)
     {

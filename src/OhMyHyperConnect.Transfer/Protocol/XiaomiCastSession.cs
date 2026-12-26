@@ -1,6 +1,7 @@
-// 参考 HyperClix 37d8b46 (MIT) features/desktop/screen.rs 和 session/actor/sdk.rs。
+// 参考 HyperClix 37d8b46 (MIT) features/desktop/{screen,audio}.rs 和 session/actor/sdk.rs。
 // 备用与活跃状态共享同一条 CAST 控制通道、读取任务和跨包帧缓冲。
 using System.Threading.Channels;
+using Google.Protobuf;
 using Hyperclix.Proto.Mirror;
 using OhMyHyperConnect.Core.Devices;
 
@@ -12,8 +13,11 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
 {
     private readonly XiaomiCastProtocol _protocol = new(channel, notifications, handshakeReply);
     private readonly CancellationTokenSource _reading = new();
-    private Task<ScreenUpdate>? _standbyRead;
+    private Task<IMessage>? _standbyRead;
     private ChannelReader<ScreenInput>? _input;
+    private ChannelWriter<ScreenAudioFocus>? _focusUpdates;
+    private int _desktopVersion;
+    private AudioFocusMsg? _mediaFocus;
     private ulong _sessionId;
     private bool _assigned;
     private ScreenPoint? _pressed;
@@ -23,7 +27,7 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
     internal Task ListenAsync()
     {
         _protocol.Standby = true;
-        return _standbyRead ??= _protocol.ReadDesktopAsync(_reading.Token);
+        return _standbyRead ??= _protocol.ReadControlAsync(_reading.Token);
     }
 
     internal async Task RunAsync(Func<int, CancellationToken, Task> receive, CancellationToken cancellationToken,
@@ -39,7 +43,7 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
 
         // 本机停止后仍需在同一个读取任务上等手机确认关闭，保留已读的半个帧。
         var reading = _reading;
-        Task<ScreenUpdate>? update = _standbyRead;
+        Task<IMessage>? update = _standbyRead;
         _standbyRead = null;
         Task<bool>? inputReady = null;
         var heartbeat = HeartbeatAsync(channel, token);
@@ -49,7 +53,7 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
             while (true)
             {
                 // 等待输入时保留唯一的读包任务。桌面更新优先，按键对与尺寸确认串行发送。
-                update ??= _protocol.ReadDesktopAsync(reading.Token);
+                update ??= _protocol.ReadControlAsync(reading.Token);
                 Task completed;
                 if (video == null) completed = await Task.WhenAny(update, heartbeat);
                 else if (inputReady == null) completed = await Task.WhenAny(update, heartbeat, video);
@@ -71,8 +75,15 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
                     return;
                 }
 
-                var change = await update;
+                var message = await update;
                 update = null;
+                if (message is AudioFocusMsg focus)
+                {
+                    token.ThrowIfCancellationRequested();
+                    ApplyAudioFocus(focus);
+                    continue;
+                }
+                var change = (ScreenUpdate)message;
                 if (change.Configuration == 3)
                 {
                     if (!_assigned)
@@ -102,6 +113,9 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
         }
         finally
         {
+            _focusUpdates?.TryComplete();
+            _focusUpdates = null;
+            _mediaFocus = null;
             await active.CancelAsync();
             await heartbeat.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (_assigned) await TryCloseAsync(update, reading);
@@ -128,11 +142,52 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
         }
         if (change.HasLandscape) _landscape = change.Landscape;
         else if (change.Width > 0 && change.Height > 0) _landscape = change.Width > change.Height;
-        if (newSession) _sessionId = change.SessionId;
+        if (newSession)
+        {
+            if (_assigned)
+            {
+                // 同一 CAST 通道更换了桌面。每个后续快照都带上版本，避免队列合并时漏掉切换。
+                _desktopVersion++;
+                _mediaFocus = null;
+                PublishAudioFocus();
+            }
+            _sessionId = change.SessionId;
+        }
         if (change.Port != 0) _assigned = true;
+        if (_assigned && _mediaFocus is { HasSessionId: true } early && early.SessionId != _sessionId)
+            _mediaFocus = null;
         token.ThrowIfCancellationRequested();
         if (change.Configuration == 1)
             await channel.SendAsync(XiaomiCastProtocol.Acknowledge(_sessionId), token);
+        if (newSession && _focusUpdates != null)
+            await TrySyncAudioFocusAsync(token);
+    }
+
+    private void ApplyAudioFocus(AudioFocusMsg focus)
+    {
+        // 主桌面从打开请求起即为屏幕 0。早于端口的焦点只保留一条，待桌面分配后核对会话。
+        if ((_assigned || _sessionId != 0) && focus.HasSessionId && focus.SessionId != _sessionId) return;
+        bool changed = _mediaFocus?.Muted != focus.Muted;
+        _mediaFocus = focus;
+        if (changed) PublishAudioFocus();
+    }
+
+    // 手机没有报告过静音时，仅由本机的音量决定是否播放。旧设备无需应答查询即可手动调音。
+    private void PublishAudioFocus() =>
+        _focusUpdates?.TryWrite(new ScreenAudioFocus(_desktopVersion, _mediaFocus?.Muted == true));
+
+    private async Task TrySyncAudioFocusAsync(CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            await channel.SendAsync(XiaomiCastProtocol.SyncAudioFocus(_sessionId), timeout.Token, waitForAck: false);
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            // 同步仅用于刷新状态。保留上次手机要求，继续接收主动推送和视频。
+        }
     }
 
     private async Task SendNextInputAsync(ChannelReader<ScreenInput> commands, CancellationToken token)
@@ -145,6 +200,15 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
         }
         switch (inputEvent)
         {
+            case ScreenInput.SyncAudioFocus sync:
+                if (_focusUpdates != sync.Updates)
+                {
+                    _focusUpdates?.TryComplete();
+                    _focusUpdates = sync.Updates;
+                    PublishAudioFocus();
+                }
+                await TrySyncAudioFocusAsync(token);
+                break;
             case ScreenInput.Key key:
                 try
                 {
@@ -200,21 +264,23 @@ internal sealed class XiaomiCastSession(IXiaomiMediaChannel channel,
             await channel.SendAsync(heartbeat, token);
     }
 
-    private async Task TryCloseAsync(Task<ScreenUpdate>? update, CancellationTokenSource reading)
+    private async Task TryCloseAsync(Task<IMessage>? update, CancellationTokenSource reading)
     {
         reading.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            if (update is { IsCompletedSuccessfully: true } && update.Result.Configuration == 3) return;
+            if (update is { IsCompletedSuccessfully: true } && update.Result is ScreenUpdate { Configuration: 3 })
+                return;
             await ReleasePointerAsync(reading.Token);
             await channel.SendAsync(XiaomiCastProtocol.Close(_sessionId), reading.Token);
             // CLOSE_SCREEN 是异步请求。手机在 ON_HIDE 前仍可能要求确认尺寸变化。
             while (true)
             {
-                var change = await (update ?? _protocol.ReadDesktopAsync(reading.Token));
+                var message = update == null ? await _protocol.ReadDesktopAsync(reading.Token) : await update;
+                update = null;
+                if (message is not ScreenUpdate change) continue;
                 if (change.Configuration == 3) return;
                 await ApplyUpdateAsync(change, reading.Token);
-                update = null;
             }
         }
         catch (Exception)

@@ -18,7 +18,11 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
     private const byte Screen = 5;
     private const byte Notification = 10;
     private const byte Command = 12;
+    private const byte AudioFocus = 46;
     private const int MaxPayload = 16 * 1024 * 1024;
+    private const int MaxFocusPayload = 64 * 1024;
+    private static readonly MessageParser<AudioFocusMsg> FocusParser =
+        AudioFocusMsg.Parser.WithDiscardUnknownFields(true);
     private ReadOnlyMemory<byte> _remaining;
     private long _packetArrived;
     private ChannelWriter<XiaomiNotifications.Packet>? _packetInbox;
@@ -102,6 +106,14 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
         return Frame(Screen, message);
     }
 
+    internal static byte[] SyncAudioFocus(ulong sessionId)
+    {
+        // 与主屏输入一样省略零值。update_flag=1 只请求回报，静音和音量由本机处理。
+        var message = new AudioFocusMsg { UpdateFlag = 1 };
+        if (sessionId != 0) message.SessionId = sessionId;
+        return Frame(AudioFocus, message);
+    }
+
     internal static byte[] Close(ulong sessionId)
     {
         var message = new ScreenCommandMsg();
@@ -128,6 +140,14 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
 
     internal async Task<ScreenUpdate> ReadDesktopAsync(CancellationToken token)
     {
+        while (true)
+        {
+            if (await ReadControlAsync(token) is ScreenUpdate update) return update;
+        }
+    }
+
+    internal async Task<IMessage> ReadControlAsync(CancellationToken token)
+    {
         // 一个 SDK 数据包可含多个 CAST 帧。帧头和正文均可能跨包。
         var header = new byte[5];
         while (true)
@@ -145,7 +165,8 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
             bool standby = Standby;
             await ReadExactlyAsync(header.Length, header, token);
             var length = PayloadLength(header);
-            if (length == 0) continue;
+            // 类型 46 的字段全部可选，手机可省略主桌面、媒体通道和解除静音的零值。
+            if (length == 0 && header[0] != AudioFocus) continue;
             if (inbox != null && length <= XiaomiCastNotification.MaxPayload)
             {
                 var data = new byte[length];
@@ -158,6 +179,20 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
                 new XiaomiNotifications.Packet(data, IsCast: true) { Arrived = notificationStarted }.WriteTo(inbox);
                 continue;
             }
+            if (!standby && header[0] == AudioFocus && length <= MaxFocusPayload)
+            {
+                var data = new byte[length];
+                try
+                {
+                    await ReadExactlyAsync(length, data, token);
+                    if (ReadMediaFocus(data) is { } focus) return focus;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(data);
+                }
+                continue;
+            }
             if (header[0] != Screen || standby)
             {
                 await ReadExactlyAsync(length, null, token);
@@ -168,6 +203,21 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
             await ReadExactlyAsync(length, payload, token);
             var update = ScreenUpdate.Parser.ParseFrom(payload);
             if (update.ScreenId == 0 && update.UpdateFlag == 0) return update;
+        }
+    }
+
+    private static AudioFocusMsg? ReadMediaFocus(byte[] data)
+    {
+        try
+        {
+            var focus = FocusParser.ParseFrom(data);
+            // 每台设备只开主桌面，只处理媒体通道的状态回报。
+            return focus.ScreenId == 0 && focus.ChannelType == 0 && focus.UpdateFlag == 0 ? focus : null;
+        }
+        catch (InvalidProtocolBufferException)
+        {
+            // 焦点帧损坏不影响同一通道上的桌面更新和通知。
+            return null;
         }
     }
 

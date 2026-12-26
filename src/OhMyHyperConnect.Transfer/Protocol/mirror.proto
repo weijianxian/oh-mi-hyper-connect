@@ -64,6 +64,15 @@ message InputMsg {
   optional uint32 kind = 5;
 }
 
+// CAST 46。主桌面只同步媒体静音状态，无需读取应用名和音频客户端标识。
+message AudioFocusMsg {
+  optional uint64 session_id = 1;
+  optional uint32 screen_id = 2;
+  optional bool muted = 3;
+  optional uint32 channel_type = 10;
+  optional uint64 update_flag = 11;
+}
+
 // com.xiaomi.mirror 18.06.01-26.11.24，CAST type 10。只读取通知标识与展示文字。
 // 安卓端这些字段为 string，正文保留线格式相同的 bytes，供接收端严格校验 UTF-8。
 message ProtoNotification {

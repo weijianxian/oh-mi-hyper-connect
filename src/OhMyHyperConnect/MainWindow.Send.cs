@@ -1,12 +1,9 @@
 using System.ComponentModel;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.Windows.Storage.Pickers;
-using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.ViewModels;
 using OhMyHyperConnect.Views;
 using Windows.ApplicationModel.DataTransfer;
-using Windows.Storage;
 using Windows.Storage.Streams;
 using static OhMyHyperConnect.Views.Ui;
 
@@ -21,47 +18,12 @@ public sealed partial class MainWindow
         try
         {
             token.ThrowIfCancellationRequested();
-            if (folder)
-            {
-                var picker = new FolderPicker(AppWindow.Id)
-                {
-                    Title = $"选择要发送到 {device.DeviceName} 的文件夹",
-                    CommitButtonText = sendImmediately ? "预览文件" : "添加文件夹"
-                };
-                var result = await picker.PickSingleFolderAsync().AsTask(token);
-                return result == null ? [] : [result.Path];
-            }
-
-            var files = new FileOpenPicker(AppWindow.Id)
-            {
-                Title = $"发送到 {device.DeviceName}",
-                CommitButtonText = sendImmediately ? "发送" : "添加"
-            };
-            var results = await files.PickMultipleFilesAsync().AsTask(token);
-            if (results == null) return [];
-            if (results.Count > FileSelection.MaxEntries) throw FileSelection.TooManyEntries();
-            return results.Select(file => file.Path).ToArray();
+            return await SendPreview.PickPathsAsync(AppWindow.Id, device.DeviceName, folder, sendImmediately, token);
         }
         finally
         {
             _dialogGate.Release();
         }
-    }
-
-    private static async Task<string[]> StoragePathsAsync(DataPackageView data, CancellationToken token)
-    {
-        if (!data.Contains(StandardDataFormats.StorageItems)) return [];
-        var items = await data.GetStorageItemsAsync().AsTask(token);
-        if (items.Count > FileSelection.MaxEntries) throw FileSelection.TooManyEntries();
-        var paths = new string[items.Count];
-        for (var i = 0; i < items.Count; i++)
-        {
-            token.ThrowIfCancellationRequested();
-            var item = items[i];
-            paths[i] = item.IsOfType(StorageItemTypes.File) || item.IsOfType(StorageItemTypes.Folder)
-                ? item.Path : string.Empty;
-        }
-        return paths;
     }
 
     private static async Task<string[]> PasteFilePathsAsync(CancellationToken token)
@@ -72,7 +34,7 @@ public sealed partial class MainWindow
             !await AllowsSharingAsync("CanUploadToCloudClipboard") ||
             !await AllowsSharingAsync("CanIncludeInClipboardHistory"))
             throw new FileSelectionException("剪贴板内容已限制共享，请用文件选择器添加。");
-        var paths = await StoragePathsAsync(data, token);
+        var paths = await FileDropTarget.StoragePathsAsync(data, token);
         if (paths.Length == 0) throw new FileSelectionException("请先在资源管理器中复制文件或文件夹。");
         return paths;
 
@@ -88,29 +50,8 @@ public sealed partial class MainWindow
 
     private async Task<bool> PreviewSendAsync(DeviceViewModel device, FileSelection selection, CancellationToken token)
     {
-        var dialog = new ContentDialog
-        {
-            Title = new TextBlock
-            {
-                Text = $"发送到 {device.DeviceName}？", TextWrapping = TextWrapping.Wrap,
-                MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis
-            }.Tip(device.DeviceName),
-            Content = SendPreview(selection.Files, FileSelection.Describe(selection.Files) + selection.Skipped, 240),
-            PrimaryButtonText = "发送",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close
-        };
+        var dialog = SendPreview.Confirmation(device.DeviceName, selection);
         return await ShowDialogAsync(dialog, token) == ContentDialogResult.Primary;
-    }
-
-    private static StackPanel SendPreview(IReadOnlyList<FileItem> files, string description, double maxHeight)
-    {
-        var preview = Stack(6, Heading(FileItem.Summary(files)));
-        if (description.Length > 0) preview.Children.Add(Detail(description));
-        var items = files.Select(file => file.CanRemove
-            ? new FileItem(new TransferFile(file.FileName, file.Size), file.Path) : file).ToArray();
-        preview.Children.Add(ItemList.Files(items, "本次发送的文件", maxHeight));
-        return preview;
     }
 
     /// <summary>资源管理器选择直接进入预览。仅所有选中设备都已确认完成时返回 true。</summary>
@@ -243,7 +184,7 @@ public sealed partial class MainWindow
                     files = selection.Files;
                     description = FileSelection.Describe(files) + selection.Skipped;
                 }
-                preview.Content = SendPreview(files, description, 168);
+                preview.Content = SendPreview.Create(files, description, 168);
                 UpdateSelection();
             }
             catch (OperationCanceledException) when (reading.IsCancellationRequested) { }

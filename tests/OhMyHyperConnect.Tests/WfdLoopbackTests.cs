@@ -48,6 +48,87 @@ public sealed class WfdLoopbackTests
     }
 
     [TestMethod]
+    public async Task StartupRetryTargetsOnlySetupPortsAndRemappedStreamDeliversItsFirstKeyFrame()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        using var rtp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var rtcp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var mapped = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var firstFrame = new TaskCompletionSource<H264Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var demuxer = new MpegTsDemuxer(frame => firstFrame.TrySetResult(frame));
+        var receiver = WfdReceiver.RunAsync(IPAddress.Loopback, IPAddress.Loopback,
+            ((IPEndPoint)server.LocalEndpoint).Port, data => demuxer.Push(data.Span), token);
+        try
+        {
+            using var source = await server.AcceptTcpClientAsync(token);
+            var stream = source.GetStream();
+            var wire = new WfdRtsp(stream);
+            var port = await NegotiateAsync(stream, wire, ((IPEndPoint)rtp.Client.LocalEndPoint!).Port,
+                ((IPEndPoint)rtcp.Client.LocalEndPoint!).Port, token);
+            var media = new IPEndPoint(IPAddress.Loopback, port);
+            var reports = new IPEndPoint(IPAddress.Loopback, port + 1);
+            var firstProbe = await rtp.ReceiveAsync(token);
+            var firstReport = await rtcp.ReceiveAsync(token);
+
+            // 模拟手机的 VPN 使用同一 IP 上的另一个 UDP 源端口。单个包不足以锁定端口。
+            await mapped.SendAsync(WfdProtocolTests.Packet(1), media, token);
+            var probe = await rtp.ReceiveAsync(token);
+            var report = await rtcp.ReceiveAsync(token);
+            Assert.AreEqual(media, probe.RemoteEndPoint);
+            Assert.AreEqual(reports, report.RemoteEndPoint);
+            CollectionAssert.AreEqual(firstProbe.Buffer, probe.Buffer);
+            CollectionAssert.AreEqual(firstReport.Buffer, report.Buffer);
+            var retry = await ExpectAsync(wire, $"SET_PARAMETER {Url} RTSP/1.0", 5, token);
+            Assert.AreEqual("wfd_idr_request\r\n", retry.Body);
+            await wire.WriteAsync(Ok, 5, Session, "", token);
+
+            var keyFrame = WfdProtocolTests.Packet(10);
+            MpegTsDemuxerTests.SampleKeyFramePacket().CopyTo(keyFrame, 12);
+            await mapped.SendAsync(keyFrame, media, token);
+            await mapped.SendAsync(WfdProtocolTests.Packet(11), media, token);
+            await mapped.SendAsync(WfdProtocolTests.Packet(12), media, token);
+            var frame = await firstFrame.Task.WaitAsync(token);
+            Assert.IsTrue(frame.IsKeyFrame);
+            Assert.AreEqual((1280, 720), (frame.Width, frame.Height));
+            Assert.AreEqual(0, mapped.Available);
+            await wire.WriteAsync($"TEARDOWN {Url} RTSP/1.0", 21, Session, "", token);
+            await ExpectAsync(wire, Ok, 21, token);
+            await receiver.WaitAsync(token);
+        }
+        finally
+        {
+            await deadline.CancelAsync();
+            await receiver.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    [TestMethod]
+    public async Task ControlEofAfterPlayWithoutVideoReportsTheMissingUdpStream()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        var receiver = WfdReceiver.RunAsync(IPAddress.Loopback, IPAddress.Loopback,
+            ((IPEndPoint)server.LocalEndpoint).Port, _ => Assert.Fail(), token);
+        using var source = await server.AcceptTcpClientAsync(token);
+        var stream = source.GetStream();
+        var wire = new WfdRtsp(stream);
+        await NegotiateUntilSetupAsync(stream, wire, token);
+        await wire.WriteAsync(Ok, 2, Session, "", token);
+        await ExpectAsync(wire, $"PLAY {Url} RTSP/1.0", 3, token);
+        await ConfirmPlayAsync(wire, token);
+        source.Client.Shutdown(SocketShutdown.Send);
+        var error = await Assert.ThrowsAsync<ScreenConnectionException>(() => receiver.WaitAsync(token));
+        Assert.IsInstanceOfType<EndOfStreamException>(error.InnerException);
+        StringAssert.Contains(error.Message, "UDP");
+        StringAssert.Contains(error.Message, "局域网直连");
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task ScreenSessionReceivesOnlyNegotiatedMediaAndTearsDown(bool cancelLocally)
@@ -76,11 +157,7 @@ public sealed class WfdLoopbackTests
 
             // SETUP 响应晚于首批 UDP。先从错误端口发一个合法 RTP 包，再从正确端口发媒体和 SR。
             var early = WfdProtocolTests.Packet(7);
-            var senderReport = new byte[28];
-            senderReport[0] = 0x80;
-            senderReport[1] = 200;
-            senderReport[3] = 6;
-            senderReport[7] = 1;
+            var senderReport = WfdProtocolTests.SenderReport(1);
             await rtcp.SendAsync(WfdProtocolTests.Packet(6), media, token);
             await rtp.SendAsync(early, media, token);
             await rtcp.SendAsync(senderReport, reports, token);

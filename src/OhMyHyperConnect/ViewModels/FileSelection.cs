@@ -16,7 +16,7 @@ internal sealed class FileSelection
     private bool _hasFolder;
 
     internal IReadOnlyList<FileItem> Files => _files;
-    internal bool NeedsPreview => _hasFolder || _skipped != 0;
+    internal bool NeedsPreview => _hasFolder || _skipped != 0 || _duplicates != 0 || HasSameName(_files);
     internal string Skipped => (_duplicates, _skipped) switch
     {
         (0, 0) => "",

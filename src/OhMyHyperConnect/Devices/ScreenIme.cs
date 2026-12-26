@@ -48,6 +48,7 @@ internal sealed class ScreenIme
     private int _revision;
 
     private bool AcceptsInput => _active && _focused;
+    internal bool IsEditing => _manual || _composition.OwnsKeys;
     internal Canvas Layer { get; } = new();
     internal Border PointerShield { get; } = new() { Background = new SolidColorBrush(Colors.Transparent) };
 
@@ -183,7 +184,13 @@ internal sealed class ScreenIme
 
     private void KeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (!AcceptsInput || IsLocalShortcut()) return;
+        if (args.Handled || !AcceptsInput || IsLocalShortcut()) return;
+        // 长按 Esc 退出全屏或取消输入时，后续重复按键不能再触发手机返回。
+        if (args.Key == VirtualKey.Escape && args.KeyStatus.WasKeyDown)
+        {
+            args.Handled = true;
+            return;
+        }
         if (args.Key == VirtualKey.Escape && (_composition.OwnsKeys || _manual))
         {
             Cancel();
@@ -220,11 +227,11 @@ internal sealed class ScreenIme
         }
     }
 
-    private static bool IsLocalShortcut()
-    {
-        static bool Down(VirtualKey key) =>
-            (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
-        return Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.LeftWindows) ||
-            Down(VirtualKey.RightWindows);
-    }
+    internal static bool Down(VirtualKey key) =>
+        (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
+
+    internal static bool HasSystemModifier =>
+        Down(VirtualKey.Menu) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows);
+
+    private static bool IsLocalShortcut() => Down(VirtualKey.Control) || HasSystemModifier;
 }

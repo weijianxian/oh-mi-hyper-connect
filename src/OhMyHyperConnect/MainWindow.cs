@@ -245,7 +245,7 @@ public sealed partial class MainWindow : Window
         if (!CanUseTarget(device)) return;
         try
         {
-            await device.Sender.SelectFilesAsync(ct => ReadDropPathsAsync(args, ct), sendImmediately: true,
+            await device.Sender.SelectFilesAsync(ct => FileDropTarget.ReadPathsAsync(args, ct), sendImmediately: true,
                 (batch, ct) => PreviewSendAsync(device, batch, ct), _lifetime.Token);
         }
         catch (OperationCanceledException)
@@ -258,23 +258,6 @@ public sealed partial class MainWindow : Window
         catch (Exception)
         {
             ViewModel.Error = "无法读取拖放的文件，请使用文件选择器重试。";
-        }
-    }
-
-    private static async Task<string[]> ReadDropPathsAsync(DragEventArgs args, CancellationToken token)
-    {
-        // 只在取路径时占用拖放会话，后续磁盘访问和发送无需让资源管理器等待。
-        var deferral = args.GetDeferral();
-        try
-        {
-            var paths = await StoragePathsAsync(args.DataView, token);
-            if (paths.Length == 0)
-                throw new FileSelectionException("没有读到拖入的文件，请使用文件选择器重试。");
-            return paths;
-        }
-        finally
-        {
-            deferral.Complete();
         }
     }
 
