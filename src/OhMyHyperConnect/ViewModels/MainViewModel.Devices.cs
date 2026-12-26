@@ -6,7 +6,7 @@ namespace OhMyHyperConnect.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    private const string PreferenceSaveError = "设备同步设置保存失败，重启后可能恢复之前的设置。请刷新设备重试。";
+    private const string PreferenceSaveError = "设备设置保存失败，重启后可能恢复之前的设置。请刷新设备重试。";
     private sealed record PendingDeviceSave(DeviceCacheSnapshot Snapshot, bool PreferencesChanged);
 
     private DeviceCatalog _catalog = new();
@@ -83,6 +83,20 @@ public sealed partial class MainViewModel
         _catalog.SetPreferredRecipient(stableId, enabled);
         if (previous != _catalog.Snapshot)
             _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
+    }
+
+    internal Action<string, ScreenWindowPlacement> CreateScreenPlacementWriter(DeviceViewModel model)
+    {
+        var session = _session;
+        return (id, placement) =>
+        {
+            if (session == null || _session != session || !IsSignedIn || IsChangingAccount ||
+                !DeviceCards.Contains(model) || model.Device.StableId != id) return;
+            var previous = _catalog.Snapshot;
+            _catalog.SetScreenPlacement(id, placement);
+            if (previous != _catalog.Snapshot)
+                _ = QueueDeviceSaveAsync(_catalog.Snapshot, preferencesChanged: true);
+        };
     }
 
     internal void SetDevicesPageActive(bool active)

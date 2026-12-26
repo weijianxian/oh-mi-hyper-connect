@@ -7,16 +7,18 @@ namespace OhMyHyperConnect.Transfer.Protocol;
 internal sealed partial class XiaomiLyraClient
 {
     internal async Task MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display, CancellationToken token,
-        ChannelReader<ScreenInput>? input = null)
+        ChannelReader<ScreenInput>? input = null, Func<bool>? needsKeyFrame = null, ScreenInvitation? invitation = null)
     {
         var opened = false;
         try
         {
-            await using var session = await OpenCastSessionAsync(token);
+            var request = invitation == null ? null : await WaitForScreenApprovalAsync(invitation, token);
+            await using var session = await OpenCastSessionAsync(token, request);
             opened = true;
             // 投屏控制仅能指定端口。RTSP、RTP 和 RTCP 都绑定本次认证连接的两端地址。
             await session.RunAsync((port, stop) =>
-                WfdReceiver.RunAsync(_localIp, _endpoint.Address, port, display, stop), token, input);
+                WfdReceiver.RunAsync(_localIp, _endpoint.Address, port, display, stop,
+                    needsKeyFrame: needsKeyFrame), token, input, request?.SessionId, request is { Source: null });
         }
         catch (Exception error) when (error is OperationCanceledException or TimeoutException
             or IOException or InvalidDataException or SocketException)

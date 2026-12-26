@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using OhMyHyperConnect.Core.Devices;
+using OhMyHyperConnect.Diagnostics;
 using Windows.Graphics.Imaging;
 using Windows.Media.Core;
 using Windows.Media.MediaProperties;
@@ -26,6 +27,7 @@ internal sealed class ScreenPlayer : IDisposable
     private CancellationTokenSource? _capture;
     private bool _hasAudio;
     private bool _receivedMedia;
+    private long _frameCount;
 
     public ScreenPlayer(MediaPlayerElement element, Action<int, int> onPlaying, Action onFailed,
         Action onAudioAvailable, Action onAudioFailed)
@@ -71,8 +73,17 @@ internal sealed class ScreenPlayer : IDisposable
             Fail(next);
     }
 
+    public bool NeedsKeyFrame()
+    {
+        lock (_gate)
+            return _demuxer?.NeedsKeyFrame == true || _current?.WaitingForKeyFrame == true;
+    }
+
     private void QueueFrame(H264Frame frame)
     {
+        _frameCount++;
+        if (DiagnosticLog.Enabled && (_frameCount <= 3 || _frameCount % 120 == 0))
+            DiagnosticLog.Info("Playback", $"H264 frames={_frameCount} size={frame.Width}x{frame.Height} key={frame.IsKeyFrame} discontinuous={frame.Discontinuous}");
         // 旋转后由新尺寸的 IDR 开始独立的媒体源，避免混用两个解码器的帧。
         if (_current == null || !_current.Matches(frame))
         {
@@ -185,8 +196,9 @@ internal sealed class ScreenPlayer : IDisposable
             _attached = next;
             next.Start();
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            DiagnosticLog.Warning("Playback", $"H264 start {error.GetType().Name} hr=0x{error.HResult:X8}");
             Fail(next);
         }
     }
@@ -258,7 +270,7 @@ internal sealed class ScreenPlayer : IDisposable
     private sealed class Playback(ScreenPlayer owner, int width, int height)
         : ScreenPlayback<H264Frame>(6, BoundedChannelFullMode.Wait)
     {
-        private bool _waitingForKeyFrame;
+        public bool WaitingForKeyFrame { get; private set; }
         private int _rendered;
         private TimeSpan? _origin;
 
@@ -266,12 +278,13 @@ internal sealed class ScreenPlayer : IDisposable
 
         public void Write(H264Frame frame)
         {
-            if (!_waitingForKeyFrame && Frames.Writer.TryWrite(frame))
+            if (!WaitingForKeyFrame && Frames.Writer.TryWrite(frame))
                 return;
 
             // 解码跟不上时保留已排队的连续帧，等下一个 IDR 再跳到直播位置。
-            _waitingForKeyFrame = !frame.IsKeyFrame;
-            if (_waitingForKeyFrame)
+            if (!WaitingForKeyFrame) DiagnosticLog.Warning("Playback", "H264 queue full");
+            WaitingForKeyFrame = !frame.IsKeyFrame;
+            if (WaitingForKeyFrame)
                 return;
             Drain();
             Frames.Writer.TryWrite(frame with { Discontinuous = true });

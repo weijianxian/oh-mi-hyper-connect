@@ -7,6 +7,7 @@ using Microsoft.Windows.Storage.Pickers;
 using OhMyHyperConnect.Core.Cloud;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Devices;
 using OhMyHyperConnect.Dialogs;
 using OhMyHyperConnect.Diagnostics;
 using OhMyHyperConnect.Shell;
@@ -38,8 +39,8 @@ public sealed partial class MainWindow : Window
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Documents;
-        ViewModel = new MainViewModel(account, deviceCache, receiveSettings, transport, openDevice, destination, ConfirmAsync,
-            action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
+        ViewModel = new MainViewModel(account, deviceCache, receiveSettings, transport, openDevice, destination,
+            ConfirmAsync, ConfirmScreenAsync, action => dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
         Title = "Oh My Hyper Connect";
         SystemBackdrop = new MicaBackdrop();
         var history = new TransferHistory(ViewModel, OpenFolder_Click, SendFromHistoryAsync,
@@ -195,6 +196,50 @@ public sealed partial class MainWindow : Window
         {
             ViewModel.Error = "无法显示接收请求，请让对方重新发送。";
             return false;
+        }
+    }
+
+    private async Task<bool> ConfirmScreenAsync(DeviceViewModel card, ScreenInvitation invitation, CancellationToken token)
+    {
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
+        try
+        {
+            return await Task.Factory.StartNew(ShowAsync, request.Token, TaskCreationOptions.DenyChildAttach, _ui)
+                .Unwrap().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception error)
+        {
+            DiagnosticLog.Exception("Screen", "无法处理手机投屏请求", error);
+            return false;
+        }
+
+        async Task<bool> ShowAsync()
+        {
+            var requester = card.Device;
+            bool CanAccept() => !_closing && !request.IsCancellationRequested &&
+                ViewModel.CanAcceptScreen(card, requester);
+
+            if (!CanAccept()) return false;
+            if (!AppWindow.IsVisible ||
+                AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
+                BringToFront();
+            var dialog = new ContentDialog
+            {
+                Title = invitation.IsConnectionRequest ? "开启整屏投屏？" : "接受手机投屏？",
+                Content = invitation.IsConnectionRequest
+                    ? $"“{requester.Name}”请求建立互联连接。开启投屏后，你可以在这台电脑上查看和控制手机的整个屏幕。"
+                    : $"“{requester.Name}”请求共享手机屏幕。接受后，你可以在这台电脑上查看和控制这部手机。",
+                PrimaryButtonText = invitation.IsConnectionRequest ? "开启投屏" : "接受",
+                CloseButtonText = "拒绝",
+                DefaultButton = ContentDialogButton.Close
+            };
+            var result = await ShowDialogAsync(dialog, request.Token);
+            return result == ContentDialogResult.Primary && CanAccept() &&
+                ScreenWindow.TryOpen(ViewModel, card, invitation, request.Token);
         }
     }
 

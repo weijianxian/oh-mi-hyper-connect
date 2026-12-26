@@ -5,7 +5,7 @@ using OhMyHyperConnect.Core.Transfers;
 namespace OhMyHyperConnect.Tests;
 
 [TestClass]
-public sealed class DeviceSessionTests
+public sealed partial class DeviceSessionTests
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
     private static readonly TransferDevice Phone = new("offline/phone", "测试手机");
@@ -752,7 +752,7 @@ public sealed class DeviceSessionTests
         internal TaskCompletionSource<DevicePower?> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private sealed class FakeDevice : IDeviceTransport, ITextClipboard, IRecentAppsTransport, IDevicePowerTransport
+    private class FakeDevice : IDeviceTransport, ITextClipboard, IRecentAppsTransport, IDevicePowerTransport
     {
         public Channel<PowerQuery> PowerQueries { get; } = Channel.CreateUnbounded<PowerQuery>();
 

@@ -11,27 +11,47 @@ namespace OhMyHyperConnect.Transfer.Protocol;
 
 internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
     Func<ChannelWriter<XiaomiNotifications.Packet>?>? notifications = null,
-    Func<ProtoHandshake?>? handshakeReply = null)
+    Func<ProtoHandshake?>? handshakeReply = null,
+    Action<ulong, long>? prepareScreen = null)
 {
     private const byte Mouse = 3;
     private const byte Input = 4;
     private const byte Screen = 5;
     private const byte Notification = 10;
     private const byte Command = 12;
+    private const byte SimpleEvent = 18;
     private const byte AudioFocus = 46;
+    private const byte MirrorPort = 55;
     private const int MaxPayload = 16 * 1024 * 1024;
-    private const int MaxFocusPayload = 64 * 1024;
+    private const int MaxStatusPayload = 64 * 1024;
     private static readonly MessageParser<AudioFocusMsg> FocusParser =
         AudioFocusMsg.Parser.WithDiscardUnknownFields(true);
+    private static readonly MessageParser<UpdateMirrorPort> PortParser =
+        UpdateMirrorPort.Parser.WithDiscardUnknownFields(true);
+    private static readonly MessageParser<RelayReceipt> EventParser =
+        RelayReceipt.Parser.WithDiscardUnknownFields(true);
     private ReadOnlyMemory<byte> _remaining;
     private long _packetArrived;
+    private bool _packetStandby;
     private ChannelWriter<XiaomiNotifications.Packet>? _packetInbox;
-    internal volatile bool Standby;
+    private readonly Lock _standbyGate = new();
+    private bool _standby;
+    private Task? _pendingPacket;
+    private TaskCompletionSource? _claim;
 
-    internal static byte[] Open() => Frame(Command, new ScreenCommandMsg { Command = 4 });
+    internal static byte[] Open(ulong sessionId = 0)
+    {
+        var message = new ScreenCommandMsg { Command = 4 };
+        if (sessionId != 0) message.SessionId = sessionId;
+        return Frame(Command, message);
+    }
+
+    internal static byte[] PrepareResponse(ulong sessionId, bool accepted) =>
+        Frame(SimpleEvent, new RelayReceipt { SessionId = sessionId, EventId = 17, Result = accepted ? 1 : 0 });
 
     // 主桌面的 screen_id 为零。HyperOS 的 proto2 约定省略零值和按键抬起的 down。
-    internal static byte[] Key(ulong sessionId, ScreenKey key, bool down)
+    internal static byte[] Key(ulong sessionId, ScreenKey key, bool down,
+        ScreenKeyModifiers modifiers = ScreenKeyModifiers.None)
     {
         var data = new KeyData
         {
@@ -46,13 +66,29 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
                 ScreenKey.VolumeUp => 24,
                 ScreenKey.VolumeDown => 25,
                 ScreenKey.Power => 26,
+                ScreenKey.A => 29,
+                ScreenKey.C => 31,
+                ScreenKey.V => 50,
+                ScreenKey.X => 52,
+                ScreenKey.Y => 53,
+                ScreenKey.Z => 54,
                 ScreenKey.Enter => 66,
                 ScreenKey.Backspace => 67,
+                ScreenKey.PageUp => 92,
+                ScreenKey.PageDown => 93,
                 ScreenKey.Delete => 112,
+                ScreenKey.MoveHome => 122,
+                ScreenKey.MoveEnd => 123,
+                ScreenKey.Insert => 124,
                 ScreenKey.RecentApps => 187,
                 _ => throw new ArgumentOutOfRangeException(nameof(key))
             }
         };
+        // Android 同时标记修饰键和对应的左侧按键，按下与抬起共用同一份状态。
+        uint meta = 0;
+        if ((modifiers & ScreenKeyModifiers.Shift) != 0) meta |= 0x0041;
+        if ((modifiers & ScreenKeyModifiers.Control) != 0) meta |= 0x3000;
+        if (meta != 0) data.Meta = meta;
         if (down) data.Down = true;
         var message = new InputMsg { Kind = 1, Key = data };
         if (sessionId != 0) message.SessionId = sessionId;
@@ -66,23 +102,24 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
         return Frame(Input, message);
     }
 
-    internal static byte[] Pointer(ulong sessionId, ScreenPointerAction action, ScreenPoint position)
+    internal static byte[] Pointer(ulong sessionId, ScreenPointerAction action, ScreenPoint position,
+        ScreenPointerButton button = ScreenPointerButton.Left)
     {
         var message = new MouseInputMsg();
         if (sessionId != 0) message.SessionId = sessionId;
         if (position.X != 0) message.X = position.X;
         if (position.Y != 0) message.Y = position.Y;
+        var right = button == ScreenPointerButton.Right;
         switch (action)
         {
             case ScreenPointerAction.Press:
-                message.State = 1;
-                break;
             case ScreenPointerAction.Drag:
-                message.Action = 5;
-                message.State = 1;
+                if (action == ScreenPointerAction.Drag) message.Action = 5;
+                else if (right) message.Action = 2;
+                message.State = right ? 512u : 1u;
                 break;
             case ScreenPointerAction.Release:
-                message.Action = 1;
+                message.Action = right ? 3u : 1u;
                 break;
             default:
                 message.Action = action switch
@@ -146,6 +183,31 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
         }
     }
 
+    internal Task<IMessage> ListenAsync(CancellationToken token)
+    {
+        _standby = true;
+        return ReadControlAsync(token);
+    }
+
+    internal async Task ClaimAsync(Task reader, CancellationToken token)
+    {
+        Task ready;
+        lock (_standbyGate)
+        {
+            // 已在等待下一包，可直接用这次读取接收 OPEN 的首个应答。
+            if (_pendingPacket is { IsCompleted: false })
+            {
+                _standby = false;
+                return;
+            }
+            // 握手应答可能暂停读取。让原读循环按备用状态处理积压的独立包，直至再次挂起。
+            _claim = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            ready = _claim.Task;
+        }
+        var completed = await Task.WhenAny(ready, reader).WaitAsync(token);
+        await completed;
+    }
+
     internal async Task<IMessage> ReadControlAsync(CancellationToken token)
     {
         // 一个 SDK 数据包可含多个 CAST 帧。帧头和正文均可能跨包。
@@ -160,12 +222,31 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
                 continue;
             }
             // 按帧首字节固定收件箱。跨包期间切换应用或关闭再开启不得把旧帧交给新订阅。
-            var notificationStarted = _packetArrived;
+            var frameStarted = _packetArrived;
             var inbox = _remaining.Span[0] == Notification ? _packetInbox : null;
             var relay = CaptureRelay(_remaining.Span[0]);
-            bool standby = Standby;
+            bool standby = _packetStandby;
             await ReadExactlyAsync(header.Length, header, token);
             var length = PayloadLength(header);
+            if (standby && header[0] != 0 && MediaTrace.Log.IsEnabled())
+                MediaTrace.Log.Packet($"CAST standby <- type={header[0]} bytes={length}");
+            if (header[0] == SimpleEvent && length is > 0 and <= 64)
+            {
+                var data = new byte[length];
+                try
+                {
+                    await ReadExactlyAsync(length, data, token);
+                    var message = EventParser.ParseFrom(data);
+                    if (message.EventId != 16) continue;
+                    // 事件 16 的字段 4 为请求原因，1 是应用接力，2 才是共享整屏。
+                    var valid = message.CalculateSize() == length && HasValidVarints(data);
+                    MediaTrace.Log.Packet($"CAST <- prepare desktop={message.Result == 2} app={message.Result == 1} standby={standby} valid={valid}");
+                    if (valid && standby && message.Result == 2) prepareScreen?.Invoke(message.SessionId, frameStarted);
+                }
+                catch (InvalidProtocolBufferException) { }
+                finally { CryptographicOperations.ZeroMemory(data); }
+                continue;
+            }
             if (relay != null)
             {
                 await ReadRelayAsync(relay, header[0], length, token);
@@ -182,16 +263,16 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
                     CryptographicOperations.ZeroMemory(data);
                     throw;
                 }
-                new XiaomiNotifications.Packet(data, IsCast: true) { Arrived = notificationStarted }.WriteTo(inbox);
+                new XiaomiNotifications.Packet(data, IsCast: true) { Arrived = frameStarted }.WriteTo(inbox);
                 continue;
             }
-            if (!standby && header[0] == AudioFocus && length <= MaxFocusPayload)
+            if (!standby && (header[0] is AudioFocus or MirrorPort) && length <= MaxStatusPayload)
             {
                 var data = new byte[length];
                 try
                 {
                     await ReadExactlyAsync(length, data, token);
-                    if (ReadMediaFocus(data) is { } focus) return focus;
+                    if (ReadStatus(header[0], data) is { } status) return status;
                 }
                 finally
                 {
@@ -212,25 +293,64 @@ internal sealed partial class XiaomiCastProtocol(IXiaomiMediaChannel channel,
         }
     }
 
-    private static AudioFocusMsg? ReadMediaFocus(byte[] data)
+    // 对只有 varint 的帧，捕获第十字节溢出后重编码长度仍相同的情况。
+    private static bool HasValidVarints(ReadOnlySpan<byte> data)
+    {
+        var continuationBytes = 0;
+        foreach (var value in data)
+        {
+            if (continuationBytes == 9 && value != 1) return false;
+            continuationBytes = value >= 0x80 ? continuationBytes + 1 : 0;
+        }
+        return continuationBytes == 0;
+    }
+
+    private static IMessage? ReadStatus(byte type, byte[] data)
     {
         try
         {
+            if (type == MirrorPort)
+            {
+                var port = PortParser.ParseFrom(data);
+                // 仅接受三个已知标量。字段重复、线类型错误或 uint32 截断都会使重编码后的长度缩短。
+                if (port.ScreenId != 0 || port.SessionId == 0 || port.Port is 0 or > ushort.MaxValue ||
+                    port.CalculateSize() != data.Length || !HasValidVarints(data)) return null;
+                return port;
+            }
             var focus = FocusParser.ParseFrom(data);
             // 每台设备只开主桌面，只处理媒体通道的状态回报。
             return focus.ScreenId == 0 && focus.ChannelType == 0 && focus.UpdateFlag == 0 ? focus : null;
         }
         catch (InvalidProtocolBufferException)
         {
-            // 焦点帧损坏不影响同一通道上的桌面更新和通知。
+            // 可选状态帧损坏时仍能继续接收同一通道上的类型 5 和通知。
             return null;
         }
     }
 
     private async Task FillAsync(CancellationToken token)
     {
-        _remaining = await channel.ReceiveAsync(token);
+        var packet = channel.ReceiveAsync(token);
+        lock (_standbyGate)
+        {
+            if (_standby && !packet.IsCompleted)
+            {
+                _pendingPacket = packet;
+                if (_claim != null)
+                {
+                    _standby = false;
+                    _claim.TrySetResult();
+                }
+            }
+        }
+        _remaining = await packet;
         if (_remaining.IsEmpty) throw new EndOfStreamException("投屏控制通道已关闭。");
+        // 领取备用通道时，已到达的半帧和同包剩余帧都不能分配本次投屏的端口。
+        lock (_standbyGate)
+        {
+            _pendingPacket = null;
+            _packetStandby = _standby;
+        }
         // 桌面更新可能先让读取循环返回。余下的同包通知仍属于此刻的订阅。
         _packetArrived = Stopwatch.GetTimestamp();
         _packetInbox = notifications?.Invoke();

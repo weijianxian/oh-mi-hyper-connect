@@ -73,7 +73,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
     {
         using (_stopQueries)
             await Task.WhenAll(_stopQueries.CancelAsync(), _appQueryFinished, _powerQueryFinished,
-                _relayQueryFinished, _remoteFilesFinished).ConfigureAwait(false);
+                _relayQueryFinished, _remoteFilesFinished, _screenListener ?? Task.CompletedTask).ConfigureAwait(false);
     }
 
     public Task<string?> StartClipboardAsync(Action ready)
@@ -277,17 +277,29 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
         }
     }
 
-    public Task<string?> StartScreenAsync(Action<ReadOnlyMemory<byte>> display)
+    public Task<string?> StartScreenAsync(Action<ReadOnlyMemory<byte>> display, Func<bool>? needsKeyFrame = null,
+        ScreenInvitation? invitation = null)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_shutdown != null, this);
             if (!_cameraTask.IsCompleted) return Task.FromResult<string?>("请先结束这台手机的相机预览。");
+            if (invitation != null && (transport is not IIncomingScreenTransport ||
+                _pendingScreen is not { Cancelled: false } pending || pending.Invitation != invitation ||
+                !_screenTask.IsCompleted))
+                return Task.FromResult<string?>("手机投屏邀请已失效。");
             if (_screenStop != null && !_screenTask.IsCompleted) return _screenTask;
             _screenStop?.Dispose();
             _screenInput = null;
             _screenStop = new CancellationTokenSource();
-            return _screenTask = MirrorScreenAsync(display, _screenStop, _screenTask);
+            // 窗口可能在确认回调返回前启动。领取只在此处执行一次，后台任务使用已领取的对象。
+            if (invitation == null) WithdrawScreenInvitation();
+            else
+            {
+                _pendingScreen!.ClaimedBy = _screenStop;
+                _pendingScreen = null;
+            }
+            return _screenTask = MirrorScreenAsync(display, needsKeyFrame, invitation, _screenStop, _screenTask);
         }
     }
 
@@ -311,6 +323,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
     {
         lock (_gate)
         {
+            WithdrawScreenInvitation();
             if (_screenStop == null) return;
             _screenInput = null;
             _screenTask = CancelAsync(_screenStop, _screenTask);
@@ -318,8 +331,8 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
         }
     }
 
-    private async Task<string?> MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display,
-        CancellationTokenSource stop, Task previous)
+    private async Task<string?> MirrorScreenAsync(Action<ReadOnlyMemory<byte>> display, Func<bool>? needsKeyFrame,
+        ScreenInvitation? invitation, CancellationTokenSource stop, Task previous)
     {
         var token = stop.Token;
         var input = Channel.CreateBounded<ScreenInput>(InputCapacity);
@@ -342,8 +355,10 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
         {
             // 取消后立即重开也要等上一条 CAST 通道关闭，避免占用两路手机投屏。
             await previous.ConfigureAwait(false);
-            await Task.Run(() => transport.MirrorScreenAsync(device, ShowFrame, token, input.Reader), token)
-                .ConfigureAwait(false);
+            await Task.Run(() => invitation == null
+                ? transport.MirrorScreenAsync(device, ShowFrame, token, input.Reader, needsKeyFrame)
+                : ((IIncomingScreenTransport)transport).MirrorScreenAsync(
+                    device, invitation, ShowFrame, token, input.Reader, needsKeyFrame), token).ConfigureAwait(false);
             return null;
         }
         catch (Exception) when (token.IsCancellationRequested) { return null; }

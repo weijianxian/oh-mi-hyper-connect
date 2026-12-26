@@ -260,11 +260,13 @@ public sealed partial class LyraLoopbackTests : IDisposable
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(false, true)]
-    [DataRow(true, false)]
-    [DataRow(true, true)]
-    public async Task ScreenReceivesVideoAndClosesWithoutInterruptingClipboard(bool ackOnly, bool plaintextPort)
+    [DataRow(false, false, 5)]
+    [DataRow(false, true, 5)]
+    [DataRow(true, false, 5)]
+    [DataRow(true, true, 5)]
+    [DataRow(false, false, 55)]
+    public async Task ScreenReceivesVideoAndClosesWithoutInterruptingClipboard(
+        bool ackOnly, bool plaintextPort, int portMessage)
     {
         var token = _deadline.Token;
         using var issuer = new AccountTests.OfflineXiaomi();
@@ -279,11 +281,11 @@ public sealed partial class LyraLoopbackTests : IDisposable
         await using var session = new DeviceSession(target, new XiaomiTransferTransport(account), clipboard);
         var sync = session.StartClipboardAsync(() => ready.SetResult());
         await using var link = await XiaomiKcpServerLink.StartAsync(endpoint, IPAddress.Loopback, token);
-        await NegotiateAsync(link, pc, phone, false, token, async (network, slot, _) =>
+        await NegotiateAsync(link, pc, phone, false, token, async (network, slot, initial) =>
         {
             await ready.Task.WaitAsync(token);
-            var firstFrame = new TaskCompletionSource<H264Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var demuxer = new MpegTsDemuxer(frame => firstFrame.TrySetResult(frame));
+            var frames = Channel.CreateUnbounded<H264Frame>();
+            var demuxer = new MpegTsDemuxer(frame => frames.Writer.TryWrite(frame));
             var screen = session.StartScreenAsync(data => demuxer.Push(data.Span));
             Assert.AreSame(screen, session.StartScreenAsync(_ => Assert.Fail()));
 
@@ -324,9 +326,12 @@ public sealed partial class LyraLoopbackTests : IDisposable
 
             using var server = new TcpListener(IPAddress.Loopback, 0);
             server.Start();
-            var configuration = new ScreenUpdate { SessionId = 42, Port = (uint)((IPEndPoint)server.LocalEndpoint).Port };
+            var rtspPort = (uint)((IPEndPoint)server.LocalEndpoint).Port;
+            IMessage configuration = portMessage == 55
+                ? new UpdateMirrorPort { SessionId = 42, Port = rtspPort }
+                : new ScreenUpdate { SessionId = 42, Port = rtspPort };
             var update = new byte[configuration.CalculateSize() + 5];
-            update[0] = 5;
+            update[0] = (byte)portMessage;
             BinaryPrimitives.WriteInt32LittleEndian(update.AsSpan(1), update.Length - 5);
             configuration.WriteTo(update.AsSpan(5));
             await media.SendAsync(update, token);
@@ -337,12 +342,14 @@ public sealed partial class LyraLoopbackTests : IDisposable
             var wire = new WfdRtsp(stream);
             var port = await WfdLoopbackTests.NegotiateAsync(stream, wire,
                 ((IPEndPoint)rtp.Client.LocalEndPoint!).Port, ((IPEndPoint)rtcp.Client.LocalEndPoint!).Port, token);
+            var receiver = new IPEndPoint(IPAddress.Loopback, port);
             var packet = WfdProtocolTests.Packet(1);
             MpegTsDemuxerTests.SampleKeyFramePacket().CopyTo(packet, 12);
-            await rtp.SendAsync(packet, new IPEndPoint(IPAddress.Loopback, port), token);
-            var frame = await firstFrame.Task.WaitAsync(token);
-            Assert.IsTrue(frame.IsKeyFrame);
-            Assert.AreEqual((1280, 720), (frame.Width, frame.Height));
+            await rtp.SendAsync(packet, receiver, token);
+            var first = await frames.Reader.ReadAsync(token);
+            Assert.IsTrue(first.IsKeyFrame);
+            Assert.AreEqual((1280, 720), (first.Width, first.Height));
+            Assert.AreEqual(TimeSpan.Zero, first.Timestamp);
 
             async Task<byte[]> NextControlAsync()
             {
@@ -353,6 +360,23 @@ public sealed partial class LyraLoopbackTests : IDisposable
             Assert.IsTrue(session.TrySendScreenInput(new ScreenInput.Key(ScreenKey.RecentApps)));
             Assert.AreEqual("040B000000082A1A0508BB0118012801", Convert.ToHexString(await NextControlAsync()));
             Assert.AreEqual("0409000000082A1A0308BB012801", Convert.ToHexString(await NextControlAsync()));
+
+            // 首帧和反控之后再应答 PLAY 触发的 IDR 请求。连续发送 P 帧，覆盖 TS 计数器回绕。
+            await wire.WriteAsync("RTSP/1.0 200 OK", 4, "Session: screen-1", "", token);
+            const int predictedCount = 16;
+            for (var i = 1; i <= predictedCount; i++)
+                await rtp.SendAsync(PredictedScreenPacket(i), receiver, token);
+            for (var i = 1; i <= predictedCount; i++)
+            {
+                var frame = await frames.Reader.ReadAsync(token);
+                Assert.IsFalse(frame.IsKeyFrame);
+                Assert.IsFalse(frame.Discontinuous);
+                Assert.AreEqual((1280, 720), (frame.Width, frame.Height));
+                CollectionAssert.AreEqual(new byte[] { 0, 0, 1, 0x41, 0x9a, 0x20, (byte)i }, frame.Data);
+                // 原首帧样本没有 PTS，第一段沿用 30 fps，随后须按 90 kHz 时钟的 1800 刻度推进。
+                var expected = TimeSpan.FromSeconds(1.0 / 30) + TimeSpan.FromMilliseconds((i - 1) * 20);
+                Assert.AreEqual(expected, frame.Timestamp);
+            }
             session.StopScreen();
             var close = await NextControlAsync();
             Assert.AreEqual("0C02000000082A", Convert.ToHexString(close));
@@ -362,6 +386,7 @@ public sealed partial class LyraLoopbackTests : IDisposable
             StringAssert.StartsWith(teardown.StartLine, "TEARDOWN ");
             await wire.WriteAsync("RTSP/1.0 200 OK", teardown.CSeq, "Session: screen-1", "", token);
             Assert.IsNull(await screen.WaitAsync(token));
+            Assert.IsFalse(frames.Reader.TryPeek(out _));
             var closed = XiaomiLyraProtocol.DecodeLogical(await ReceiveServiceAsync(link, token));
             Assert.AreEqual(cast.Full, closed.Full);
             Assert.AreEqual((byte)129, closed.Remote);
@@ -374,6 +399,26 @@ public sealed partial class LyraLoopbackTests : IDisposable
             Assert.IsNull(await sync.WaitAsync(token));
             Assert.IsFalse(clipboard.Listening);
         });
+    }
+
+    private static byte[] PredictedScreenPacket(int index)
+    {
+        // 与首帧共用 SSRC 和视频 PID 0x1011。样本的 PTS 均小于 2^15，末字节标记帧序。
+        var pts = 3000 + (index - 1) * 1800;
+        var packet = WfdProtocolTests.Packet((ushort)(index + 1));
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(4), (uint)pts);
+        ReadOnlySpan<byte> pes = [
+            0, 0, 1, 0xe0, 0, 15, 0x84, 0x80, 5, 0x21, 0, 1, (byte)(pts >> 7), (byte)((pts << 1) | 1),
+            0, 0, 1, 0x41, 0x9a, 0x20, (byte)index
+        ];
+        var ts = packet.AsSpan(12);
+        ts[1] = 0x50;
+        ts[2] = 0x11;
+        ts[3] = (byte)(0x30 | (index & 15));
+        ts[4] = (byte)(ts.Length - 5 - pes.Length);
+        ts[6..^pes.Length].Fill(0xff);
+        pes.CopyTo(ts[^pes.Length..]);
+        return packet;
     }
 
     [TestMethod]

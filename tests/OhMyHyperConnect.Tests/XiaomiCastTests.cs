@@ -1,4 +1,5 @@
 using System.Threading.Channels;
+using Hyperclix.Proto.Mirror;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Transfer.Protocol;
 
@@ -8,6 +9,9 @@ namespace OhMyHyperConnect.Tests;
 public sealed class XiaomiCastTests
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(8);
+    private const string ScreenUpdatePort = "0505000000086328C438";
+    // CAST 55，session_id=99，省略主屏编号，port=7236。
+    private const string MirrorPort = "3705000000086318C438";
 
     [TestMethod]
     [DataRow(4, true, "0D40186000", 160)]
@@ -24,6 +28,29 @@ public sealed class XiaomiCastTests
         Assert.AreEqual((ulong)supportedMedium, sync.Device.SupportedMedium);
         Assert.AreEqual(wifiProto.Length != 0, sync.Device.HasWifiProto);
         Assert.AreEqual(wifiProto, Convert.ToHexString(sync.Device.WifiProto.Span));
+    }
+
+    [TestMethod]
+    public async Task OnlyUnambiguousDesktopEventFromStandbyCanOfferAScreen()
+    {
+        using var stop = new CancellationTokenSource(Deadline);
+        var channel = new TestChannel();
+        var offered = new List<ulong>();
+        var protocol = new XiaomiCastProtocol(channel, prepareScreen: (id, _) => offered.Add(id));
+        channel.Push("1206000000086110102001" + // 应用
+                     "1206000000086210112002" + // 回执
+                     "12080000000863101020012002" + // 原因重复
+                     "12080000000864101020022800" + // 未知字段
+                     "120F00000008FFFFFFFFFFFFFFFFFF0310102002" + // 会话号溢出
+                     "120600");
+        channel.Push("00000865");
+        channel.Push("10102002120400000010102002"); // 跨包和缺省会话号
+        var reading = protocol.ListenAsync(stop.Token);
+        await protocol.ClaimAsync(reading, stop.Token);
+        channel.Push("120600000008661010200205020000001807");
+        Assert.IsInstanceOfType<ScreenUpdate>(await reading.WaitAsync(stop.Token));
+        CollectionAssert.AreEqual(new ulong[] { 101, 0 }, offered);
+        Assert.IsFalse(channel.HasMore);
     }
 
     [TestMethod]
@@ -214,6 +241,216 @@ public sealed class XiaomiCastTests
     }
 
     [TestMethod]
+    [DataRow(MirrorPort, 7236)]
+    [DataRow("37080000000863100018FFFF03", 65535)] // 显式主屏与端口上界
+    public async Task MirrorPortAloneBindsInputAndCloseToTheAllocatedDesktop(string frame, int expectedPort)
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        var playback = new Playback();
+        var input = Channel.CreateBounded<ScreenInput>(4);
+        var cast = session.RunAsync(playback.ReceiveAsync, stop.Token, input.Reader);
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push(frame);
+        Assert.AreEqual(expectedPort, await playback.Port.Task.WaitAsync(token));
+        await input.Writer.WriteAsync(new ScreenInput.Pointer(ScreenPointerAction.Press, new(0, 0)), token);
+        await channel.ExpectAsync("030400000008632001", token);
+        await stop.CancelAsync();
+        await channel.ExpectAsync("030400000008631801", token);
+        await channel.ExpectAsync("0C020000000863", token);
+        // 关闭期间忽略其他桌面的端口和 ON_HIDE，仍为本次桌面确认尺寸。
+        channel.Push("3705000000086418C538" + "050400000008641803" + "05020000001801" + "05020000001803");
+        await channel.ExpectAsync("050400000008632001", token);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cast.WaitAsync(token));
+        Assert.IsTrue(playback.Stopped);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    [DataRow("2E0400000008631801", true)]
+    [DataRow("2E0400000008641801", false)]
+    public async Task SplitMirrorPortChecksEarlyFocusAndKeepsOneStream(string earlyFocus, bool muted)
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        var playback = new Playback();
+        var input = Channel.CreateBounded<ScreenInput>(4);
+        var focus = Channel.CreateUnbounded<ScreenAudioFocus>();
+        var cast = session.RunAsync(playback.ReceiveAsync, token, input.Reader);
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push(earlyFocus + MirrorPort[..4]);
+        channel.Push(MirrorPort[4..^2]);
+        channel.Push(MirrorPort[^2..] + "0505000000086328C438" + MirrorPort + "05020000001801");
+        Assert.AreEqual(7236, await playback.Port.Task.WaitAsync(token));
+        await channel.ExpectAsync("050400000008632001", token);
+        await input.Writer.WriteAsync(new ScreenInput.SyncAudioFocus(focus.Writer), token);
+        await channel.ExpectAsync("2E0400000008635801", token);
+        Assert.AreEqual(new ScreenAudioFocus(0, muted), await focus.Reader.ReadAsync(token));
+
+        // 迟到的端口、无关的创建通知及指向其他端口的尺寸变化都不能改写会话 99。
+        channel.Push("3705000000086418C538" + "0505000000086428C438" + "05070000000864180128C538" +
+            "05020000001801");
+        await channel.ExpectAsync("050400000008632001", token);
+        // 原流上的旋转切换至会话 100，清除旧焦点并向新桌面同步。
+        channel.Push("050400000008641801" + "2E0400000008631801" + "050400000008641803");
+        await channel.ExpectAsync("050400000008642001", token);
+        await channel.ExpectAsync("2E0400000008645801", token);
+        Assert.AreEqual(new ScreenAudioFocus(1, false), await focus.Reader.ReadAsync(token));
+        await cast.WaitAsync(token);
+        Assert.IsFalse(focus.Reader.TryPeek(out _));
+        await focus.Reader.Completion.WaitAsync(token);
+        Assert.AreEqual(1, playback.Starts);
+        Assert.IsTrue(playback.Stopped);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ClaimDuringHandshakeDoesNotReuseThePortFromTheStandbyPacket(bool samePacket)
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var handshake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var channel = new TestChannel { NextSendWait = handshake.Task };
+        await using var session = new XiaomiCastSession(channel,
+            handshakeReply: () => new ProtoHandshake { ControlVersion = 1 });
+        var playback = new Playback();
+        channel.Push("01050000001801220178" + (samePacket ? MirrorPort : ""));
+        if (!samePacket) channel.Push(MirrorPort);
+        var standby = session.ListenAsync();
+        await channel.ExpectAsync("01020000001801", token);
+        // 在发送握手应答期间领取。旧 55 无论紧随握手还是单独排队都须留在备用期。
+        var cast = session.RunAsync(playback.ReceiveAsync, token);
+        Assert.IsFalse(channel.HasMore);
+        handshake.SetResult();
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push("0505000000082A28C538" + "05020000001803");
+        await cast.WaitAsync(token);
+        Assert.AreEqual(7237, await playback.Port.Task.WaitAsync(token));
+        Assert.IsTrue(standby.IsCompletedSuccessfully);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    public async Task ClaimKeepsTheFirstMirrorPortReceivedByAnAlreadyPendingRead()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        var playback = new Playback();
+        var standby = session.ListenAsync();
+        Assert.IsFalse(standby.IsCompleted);
+        var cast = session.RunAsync(playback.ReceiveAsync, token);
+        await channel.ExpectAsync("0C020000001804", token);
+        channel.Push(MirrorPort + "05020000001803");
+        await cast.WaitAsync(token);
+        Assert.AreEqual(7236, await playback.Port.Task.WaitAsync(token));
+        Assert.AreEqual(1, playback.Starts);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    public async Task StandbyMirrorPortCannotOpenDesktopAndPendingScreenRequiresMatchingSession()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        var playback = new Playback();
+        channel.Push("3705000000086318C538" + "370500");
+        var standby = session.ListenAsync();
+        Assert.IsFalse(standby.IsCompleted);
+        Assert.IsFalse(channel.HasMore);
+        var cast = session.RunAsync(playback.ReceiveAsync, token);
+        await channel.ExpectAsync("0C020000001804", token);
+        // 接续备用期的半帧。类型 5 先指定会话 99，此后只有匹配的类型 55 可以分配端口。
+        channel.Push("0000086318C538" + "050400000008631801" + "3705000000086418C538" + MirrorPort +
+            "05020000001803");
+        await channel.ExpectAsync("050400000008632001", token);
+        await cast.WaitAsync(token);
+        Assert.AreEqual(7236, await playback.Port.Task.WaitAsync(token));
+        Assert.IsTrue(playback.Stopped);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    public async Task MirrorPortAcceptsMaximumSessionAfterPortAndScreen()
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        await using var channel = new TestChannel();
+        var protocol = new XiaomiCastProtocol(channel);
+        // 端口值 08 与会话字段标签相同，字段按 3、2、1 排列。
+        channel.Push("370F0000001808100008FFFFFFFFFFFFFFFFFF01" + "0505000000082A28C438");
+        var update = await protocol.ReadControlAsync(deadline.Token);
+        Assert.IsTrue(update is UpdateMirrorPort { SessionId: ulong.MaxValue, Port: 8 });
+    }
+
+    [TestMethod]
+    [DataRow("370300000018C538")] // 缺少会话
+    [DataRow("3705000000080018C538")] // 零会话
+    [DataRow("370E000000088080808080808080800318C538")] // 会话溢出后仍占十字节
+    [DataRow("370E00000018C5380880808080808080808003")] // 会话在端口之后
+    [DataRow("37070000000863100118C538")] // 副屏
+    [DataRow("3708000000086312010118C538")] // 屏幕编号的线类型不符
+    [DataRow("37020000000863")] // 缺少端口
+    [DataRow("370400000008631800")] // 零端口
+    [DataRow("3706000000086318808004")] // 65536
+    [DataRow("3708000000086318C5B8808010")] // 截断至 uint32 后会变为 7237
+    [DataRow("37070000000863180118C538")] // 重复端口
+    [DataRow("3704000000086318C5")] // 正文内的 varint 截断
+    public async Task InvalidMirrorPortAllowsLegacyAllocationAndLatePortCannotReplaceIt(string invalid)
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        var playback = new Playback();
+        channel.Push(invalid + "0505000000082A28C438" + MirrorPort + "05020000001801" + "05020000001803");
+        await session.RunAsync(playback.ReceiveAsync, token).WaitAsync(token);
+        Assert.AreEqual(7236, await playback.Port.Task.WaitAsync(token));
+        Assert.AreEqual(1, playback.Starts);
+        await channel.ExpectAsync("0C020000001804", token);
+        await channel.ExpectAsync("0504000000082A2001", token);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    [DataRow(ScreenUpdatePort)]
+    [DataRow("050300000028C438" + "05020000000863")] // 先分配端口，再补会话 99
+    [DataRow(MirrorPort)]
+    public async Task AssignedDesktopIgnoresForeignHideAndKeepsItsPortAcrossResize(string allocation)
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        var playback = new Playback();
+        // 会话 100 的 ON_HIDE、端口 7237 的关闭和尺寸变化都不能影响 99 的原流。
+        channel.Push(allocation + "050400000008641803" + "05070000000863180328C538" +
+            "05070000000864180128C538" + "0505000000086428C438" + "05020000001801");
+        // 原端口上的尺寸变化切换到 100。此后忽略 99 的 ON_HIDE，缺省会话的确认沿用 100。
+        channel.Push("05070000000864180128C438" + "050400000008631803" + "05020000001801" +
+            "050400000008641803");
+        await session.RunAsync(playback.ReceiveAsync, token).WaitAsync(token);
+        Assert.AreEqual(7236, await playback.Port.Task.WaitAsync(token));
+        Assert.AreEqual(1, playback.Starts);
+        Assert.IsTrue(playback.Stopped);
+        await channel.ExpectAsync("0C020000001804", token);
+        Assert.IsTrue(channel.HasMore, "其他桌面的 ON_HIDE 提前结束了投屏。");
+        await channel.ExpectAsync("050400000008632001", token);
+        await channel.ExpectAsync("050400000008642001", token);
+        await channel.ExpectAsync("050400000008642001", token);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
     public async Task RotationAcknowledgesTheDesktopAndPhoneCanEndItWithoutAnEcho()
     {
         using var stop = new CancellationTokenSource(Deadline);
@@ -263,6 +500,30 @@ public sealed class XiaomiCastTests
         channel.Push("05020000001803");
         await cast.WaitAsync(stop.Token);
         Assert.IsTrue(playback.Stopped);
+        Assert.IsFalse(channel.HasMore);
+    }
+
+    [TestMethod]
+    [DataRow(MirrorPort, "050400000008631803")] // CLOSE_SCREEN 指向的原会话 99
+    [DataRow(MirrorPort, "050400000008641803")] // 尺寸变化后的当前会话 100
+    [DataRow(ScreenUpdatePort, "050400000008631803")]
+    [DataRow(ScreenUpdatePort, "050400000008641803")]
+    public async Task MirrorPortCloseAcceptsOriginalOrResizedSessionHide(string allocation, string hide)
+    {
+        using var deadline = new CancellationTokenSource(Deadline);
+        var token = deadline.Token;
+        var channel = new TestChannel();
+        await using var session = new XiaomiCastSession(channel);
+        channel.Push(allocation);
+        var cast = session.RunAsync((_, _) => Task.CompletedTask, token);
+        await channel.ExpectAsync("0C020000001804", token);
+        await channel.ExpectAsync("0C020000000863", token);
+        // 切换会话后，其他会话和错误端口的 ON_HIDE 均须忽略。有效回执后的尺寸帧不再应答。
+        channel.Push("050400000008641801" + "050400000008651803" + "05070000000863180328C538" +
+            "05020000001801" + hide + "05020000001801" + "05020000001803");
+        await cast.WaitAsync(token);
+        await channel.ExpectAsync("050400000008642001", token);
+        await channel.ExpectAsync("050400000008642001", token);
         Assert.IsFalse(channel.HasMore);
     }
 
@@ -339,6 +600,7 @@ public sealed class XiaomiCastTests
 
     [TestMethod]
     [DataRow("0501000001")] // 超过 16 MiB
+    [DataRow("3701000001")]
     [DataRow("05FFFFFFFF")]
     [DataRow("050400000028808004")] // 端口 65536
     public async Task RejectsInvalidConfigurationBeforeStartingVideo(string input)
@@ -372,10 +634,12 @@ public sealed class XiaomiCastTests
     private sealed class Playback
     {
         internal TaskCompletionSource<int> Port { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Starts { get; private set; }
         internal bool Stopped { get; private set; }
 
         internal async Task ReceiveAsync(int port, CancellationToken token)
         {
+            Starts++;
             Port.SetResult(port);
             try { await Task.Delay(Timeout.Infinite, token); }
             finally { Stopped = true; }
@@ -388,6 +652,7 @@ public sealed class XiaomiCastTests
         private readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>();
         internal bool HasMore => _outgoing.Reader.TryPeek(out _);
         internal Action? AfterNextSend { get; set; }
+        internal Task? NextSendWait { get; set; }
 
         internal void Push(string hex) => _incoming.Writer.TryWrite(Convert.FromHexString(hex));
 
@@ -397,6 +662,11 @@ public sealed class XiaomiCastTests
         public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken token, bool waitForAck = true)
         {
             await _outgoing.Writer.WriteAsync(data.ToArray(), token);
+            if (NextSendWait is { } wait)
+            {
+                NextSendWait = null;
+                await wait.WaitAsync(token);
+            }
             var sent = AfterNextSend;
             AfterNextSend = null;
             sent?.Invoke();

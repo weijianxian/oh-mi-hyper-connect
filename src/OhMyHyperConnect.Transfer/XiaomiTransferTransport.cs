@@ -22,7 +22,12 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
 
     public Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
         CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null) =>
-        UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token, input), cancellationToken);
+        MirrorScreenAsync(device, display, cancellationToken, input, null);
+
+    public Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
+        CancellationToken cancellationToken, ChannelReader<ScreenInput>? input, Func<bool>? needsKeyFrame) =>
+        UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token, input, needsKeyFrame),
+            cancellationToken);
 
     public Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken) =>
         DiscoverAsync([], cancellationToken);

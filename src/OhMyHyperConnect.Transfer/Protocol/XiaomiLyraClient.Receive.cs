@@ -52,13 +52,23 @@ internal sealed partial class XiaomiLyraClient
     }
 
     private async Task<IXiaomiMediaChannel> AcceptMediaAsync(
+        XiaomiLogical incoming, LogicalSync sync, CancellationToken token) =>
+        await TryAcceptMediaAsync(incoming, sync, token) ??
+            throw new InvalidDataException("该服务不支持请求的连接方式。");
+
+    // 仅 CAST 明确请求切换至 Wi-Fi Direct 时，发送拒绝后释放子路由，由上层评估局域网投屏。
+    private async Task<IXiaomiMediaChannel?> TryAcceptMediaAsync(
         XiaomiLogical incoming, LogicalSync sync, CancellationToken token)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, incoming.Closed);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
-            await AuthenticateIncomingAsync(incoming, sync, timeout.Token);
+            if (!await AuthenticateIncomingAsync(incoming, sync, timeout.Token))
+            {
+                DropLogical(incoming);
+                return null;
+            }
             timeout.CancelAfter(TimeSpan.FromSeconds(30));
             var media = await AcceptIncomingMediaAsync(incoming, timeout.Token);
             return new ServiceChannel(this, incoming, media);
@@ -71,7 +81,7 @@ internal sealed partial class XiaomiLyraClient
         }
     }
 
-    async Task AuthenticateIncomingAsync(
+    async Task<bool> AuthenticateIncomingAsync(
         XiaomiLogical incoming, LogicalSync sync, CancellationToken cancellationToken)
     {
         var notificationRpc = XiaomiNotificationRpc.IsService(incoming.Service);
@@ -81,6 +91,8 @@ internal sealed partial class XiaomiLyraClient
             XiaomiLyraProtocol.EncodeServiceSyncReply(
                 incoming.Local, incoming.Remote, incoming.Full, sync.Service, _account.Uid, trust),
             cancellationToken);
+        if (incoming.Service == XiaomiLyraProtocol.CastService)
+            MediaTrace.Log.Packet($"CAST -> SYNC trust={trust}");
 
         // QuickConnect 可能内嵌首个认证帧。只有经认证保护的请求才可开启媒体通道。
         var inline = sync.KeyIndex == 0 && !sync.Cache.IsEmpty
@@ -98,8 +110,9 @@ internal sealed partial class XiaomiLyraClient
                     ReadEncryptedPortRequest(incoming, packet) is { } early)
                 {
                     incoming.QuickPort = early;
+                    MediaTrace.Log.Packet("CAST <- early PeerPortRequest");
                     incoming.Phase = 3;
-                    return;
+                    return true;
                 }
                 if ((packet[0] >> 3) != 2)
                 {
@@ -124,6 +137,9 @@ internal sealed partial class XiaomiLyraClient
                         ?? throw new InvalidDataException("未认证的逻辑通道。")
                     : decoded.Body.ToArray();
                 body = LogicalInner.Parser.ParseFrom(clear);
+                if (incoming.Service == XiaomiLyraProtocol.CastService)
+                    MediaTrace.Log.Packet($"CAST incoming <- kind={body.Kind} encrypted={decoded.Encrypted} " +
+                        $"upgrade={body.HasUpgrade} status={RejectionStatus(body, decoded.Encrypted)}");
                 if (body.Kind is 1 or 2 or 3 && !decoded.Encrypted)
                     throw new InvalidDataException("设备的服务请求未加密。");
                 if (decoded.Local != 0) peerSlot = decoded.Local;
@@ -171,17 +187,16 @@ internal sealed partial class XiaomiLyraClient
                     if (privateData is { Length: > 0 })
                     {
                         var embedded = LogicalInner.Parser.ParseFrom(privateData);
-                        if (embedded.Kind == 1 && embedded.ServiceRequest is { } request)
-                            await AcceptIncomingServiceAsync(
-                                incoming, request, embedded.HasUpgrade, cancellationToken);
+                        if (embedded.Kind == 1 && embedded.ServiceRequest != null &&
+                            !await AcceptIncomingServiceAsync(incoming, embedded, cancellationToken)) return false;
                     }
                 }
             }
-            else if (body.Kind == 1 && body.ServiceRequest is { } serviceRequest &&
+            else if (body.Kind == 1 && body.ServiceRequest != null &&
                 incoming.Auth?.Complete == true)
             {
                 incoming.Remote = peerSlot;
-                await AcceptIncomingServiceAsync(incoming, serviceRequest, body.HasUpgrade, cancellationToken);
+                if (!await AcceptIncomingServiceAsync(incoming, body, cancellationToken)) return false;
             }
             else if (body.Kind is 2 or 3 && incoming.Phase == 2)
             {
@@ -196,30 +211,46 @@ internal sealed partial class XiaomiLyraClient
                     throw new InvalidDataException("通知通道的服务确认无效。");
                 incoming.Remote = peerSlot;
                 incoming.Phase = 3;
-                return;
+                return true;
             }
             if (!notificationRpc && incoming.QuickPort != null)
             {
                 incoming.Phase = 3;
-                return;
+                return true;
             }
             body = null;
         }
     }
 
-    async Task AcceptIncomingServiceAsync(
-        XiaomiLogical logical, ServiceRequest request, bool upgrade,
+    async Task<bool> AcceptIncomingServiceAsync(
+        XiaomiLogical logical, LogicalInner body,
         CancellationToken cancellationToken)
     {
+        var request = body.ServiceRequest;
         if (!string.Equals(request.Service, logical.Service, StringComparison.Ordinal))
             throw new InvalidDataException("Xiaomi logical service changed mid-handshake");
         if (logical.Service == XiaomiLyraProtocol.CastService && request.Trust != logical.Trust)
             throw new InvalidDataException("投屏请求的信任等级与协商结果不匹配。");
+        if (logical.Service == XiaomiLyraProtocol.CastService)
+        {
+            MediaTrace.Log.Packet($"CAST <- service medium={request.Medium} upgrade={body.HasUpgrade} trust={request.Trust} flag={request.Flag}");
+            if (request.Medium == XiaomiLyraProtocol.MediumP2P)
+            {
+                if (logical.Phase != 0 || !XiaomiCastUpgrade.IsDirectRequest(body) ||
+                    !IsAuthenticatedCast(logical) || !CanOfferLanCast())
+                    throw new InvalidDataException("无法在当前局域网上协商手机投屏。");
+                var rejection = logical.Auth!.Encrypt(XiaomiCastUpgrade.Reject());
+                await _primary.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
+                    logical.Local, logical.Remote, logical.Full, true, rejection), cancellationToken);
+                MediaTrace.Log.Packet("CAST -> service status=52020 fallback=True");
+                return false;
+            }
+        }
         if (logical.Service == XiaomiLyraProtocol.SharedChannelService)
             AuthorizeLocalRingService(logical, request);
         var notificationRpc = XiaomiNotificationRpc.IsService(logical.Service);
         if (notificationRpc)
-            AuthorizeNotificationRpc(logical, request, upgrade);
+            AuthorizeNotificationRpc(logical, request, body.HasUpgrade);
         if (!request.UserData.IsEmpty && UserInfo.Parser.ParseFrom(request.UserData).QuickPeerPort is { Length: > 0 } port)
         {
             var quickPort = PeerPortRequest.Parser.ParseFrom(port);
@@ -243,6 +274,9 @@ internal sealed partial class XiaomiLyraClient
             logical.Local, logical.Remote, logical.Full, true, encrypted),
             cancellationToken);
         logical.Phase = 2;
+        if (logical.Service == XiaomiLyraProtocol.CastService)
+            MediaTrace.Log.Packet($"CAST -> service accepted quickPort={logical.QuickPort != null}");
+        return true;
     }
 
     private static PeerPortRequest? ReadEncryptedPortRequest(XiaomiLogical logical, byte[] packet)
@@ -303,6 +337,8 @@ internal sealed partial class XiaomiLyraClient
                 Version = 1,
             }.ToByteArray());
             await SendSdkDataAsync(logical, logical.Auth!.Encrypt(reply), cancellationToken);
+            if (logical.Service == XiaomiLyraProtocol.CastService)
+                MediaTrace.Log.Packet("CAST -> PeerPortResponse");
             await media.AcceptAssociationAsync(cancellationToken);
             return media;
         }

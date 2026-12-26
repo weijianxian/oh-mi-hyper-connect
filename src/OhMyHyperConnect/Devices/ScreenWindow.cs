@@ -9,7 +9,6 @@ using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.ViewModels;
 using OhMyHyperConnect.Views;
-using Windows.Graphics;
 using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Devices;
@@ -35,14 +34,18 @@ internal sealed partial class ScreenWindow : Window
         Margin = new Thickness(12), MaxWidth = 480
     };
     private ScreenPlayer? _player;
+    private bool _ownsScreen;
     private bool _closed;
     private bool _active;
-    private bool? _landscape;
 
-    private ScreenWindow(DeviceViewModel model)
+    private ScreenWindow(DeviceViewModel model, RememberedDevice? remembered,
+        Action<string, ScreenWindowPlacement>? rememberPlacement)
     {
         _model = model;
         _screenDevice = model.Device;
+        _placement = remembered?.ScreenPlacement is { } saved && remembered.StableId == _screenDevice.StableId
+            ? saved : new ScreenWindowPlacement();
+        _rememberPlacement = rememberPlacement;
         _controls = new ScreenControls(SendControlInput, volume => _player?.SetVolume(volume));
         _controls.FullScreen.Click += (_, _) => ToggleFullScreen();
         _controls.Pin.Click += (_, _) => TogglePin();
@@ -52,22 +55,27 @@ internal sealed partial class ScreenWindow : Window
         Closed += OnClosed;
     }
 
-    internal static void Open(DeviceViewModel model)
+    internal static bool TryOpen(MainViewModel owner, DeviceViewModel model,
+        ScreenInvitation? invitation = null, CancellationToken token = default)
     {
+        if (!model.CanStartScreen || token.IsCancellationRequested) return false;
         ScreenWindow? window = null;
         try
         {
-            window = new ScreenWindow(model);
-            window.Start();
+            var remembered = owner.DeviceChoices.FirstOrDefault(item => item.StableId == model.Device.StableId);
+            window = new ScreenWindow(model, remembered, owner.CreateScreenPlacementWriter(model));
+            if (window.Start(invitation, token)) return true;
         }
         catch (Exception)
         {
-            model.ScreenFailed("无法打开投屏窗口，请重试。");
-            if (window is { _closed: false }) window.Close();
+            if (model.CanStartScreen || window is { _ownsScreen: true })
+                model.ScreenFailed("无法打开投屏窗口，请重试。");
         }
+        if (window is { _closed: false }) window.Close();
+        return false;
     }
 
-    private void Start()
+    private bool Start(ScreenInvitation? invitation, CancellationToken token)
     {
         Title = $"{_model.DeviceName} · 投屏";
         if (AppWindowTitleBar.IsCustomizationSupported())
@@ -80,11 +88,11 @@ internal sealed partial class ScreenWindow : Window
             .Named($"{_model.DeviceName} 的屏幕");
         var viewport = new Grid { Children = { video, _controls.Surface, ConnectingView(), _feedback } };
         AddFileCommands();
+        AddWindowCommands();
         var dropTarget = FileDropTarget.CreateArea(viewport, FileTarget, OnFilesDropped);
         var root = Rows([Star, Auto], dropTarget, _controls.Toolbar);
         root.Background = new SolidColorBrush(Colors.Black);
         root.RequestedTheme = ElementTheme.Dark;
-        root.Loaded += OnLoaded;
         root.PreviewKeyDown += OnShortcut;
         _controls.Surface.PreviewKeyDown += OnPhoneShortcut;
         Content = root;
@@ -93,10 +101,13 @@ internal sealed partial class ScreenWindow : Window
         AppWindow.Changed += OnWindowChanged;
         _model.PropertyChanged += OnDeviceChanged;
         _firstFrame.Tick += OnTimeout;
+        UpdatePresentation();
+        StartPlacement();
         Activate();
-        if (_closed) return;
+        if (_closed || token.IsCancellationRequested || !MatchesScreen(_model.Device)) return false;
         _firstFrame.Start();
-        _model.StartScreen(_player.Push);
+        _ownsScreen = _model.TryStartScreen(_player.Push, _player.NeedsKeyFrame, invitation);
+        return _ownsScreen && !_closed && !token.IsCancellationRequested;
     }
 
     private StackPanel ConnectingView()
@@ -113,39 +124,6 @@ internal sealed partial class ScreenWindow : Window
         return panel.Centered().VisibleWhen(_model, nameof(_model.IsScreenConnecting));
     }
 
-    private void OnLoaded(object sender, RoutedEventArgs args)
-    {
-        ((Grid)sender).Loaded -= OnLoaded;
-        if (_closed) return;
-        if (AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            var scale = Content.XamlRoot.RasterizationScale;
-            presenter.PreferredMinimumWidth = (int)(288 * scale);
-            presenter.PreferredMinimumHeight = (int)(212 * scale);
-        }
-        UpdatePresentation();
-        if (!_landscape.HasValue) ResizeForScreen(9, 18, center: true);
-    }
-
-    private void ResizeForScreen(int videoWidth, int videoHeight, bool center)
-    {
-        if (AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return;
-        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-        var scale = Content.XamlRoot.RasterizationScale;
-        var frameWidth = AppWindow.Size.Width - AppWindow.ClientSize.Width;
-        var frameHeight = AppWindow.Size.Height - AppWindow.ClientSize.Height;
-        var controlsHeight = (int)Math.Ceiling(ScreenControls.Height * scale);
-        var maxWidth = Math.Min((videoWidth > videoHeight ? 1040 : 460) * scale, area.Width * 0.9 - frameWidth);
-        var maxHeight = Math.Max(1, Math.Min(860 * scale, area.Height * 0.9 - frameHeight - controlsHeight));
-        var ratio = Math.Min(maxWidth / videoWidth, maxHeight / videoHeight);
-        var width = Math.Clamp((int)Math.Max(272 * scale, videoWidth * ratio) + frameWidth, 1, area.Width);
-        var height = Math.Clamp((int)(videoHeight * ratio) + frameHeight + controlsHeight, 1, area.Height);
-        var x = center ? area.X + (area.Width - width) / 2 : AppWindow.Position.X + (AppWindow.Size.Width - width) / 2;
-        var y = center ? area.Y + (area.Height - height) / 2 : AppWindow.Position.Y + (AppWindow.Size.Height - height) / 2;
-        AppWindow.MoveAndResize(new RectInt32(Math.Clamp(x, area.X, area.X + area.Width - width),
-            Math.Clamp(y, area.Y, area.Y + area.Height - height), width, height));
-    }
-
     private void OnPlaying(int width, int height)
     {
         if (_closed) return;
@@ -157,10 +135,7 @@ internal sealed partial class ScreenWindow : Window
             SyncAudioFocus();
         }
         _controls.Show(width, height);
-        // 只在首帧和横竖屏切换时调整比例，普通分辨率变化保留用户选择的窗口尺寸。
-        if (_landscape == (width > height)) return;
-        _landscape = width > height;
-        ResizeForScreen(width, height, center: false);
+        SetVideoSize(width, height);
     }
 
     private void OnActivated(object sender, WindowActivatedEventArgs args)
@@ -232,12 +207,18 @@ internal sealed partial class ScreenWindow : Window
         }
         if (args.PropertyName == nameof(DeviceViewModel.DeviceName)) Title = $"{_model.DeviceName} · 投屏";
         if (args.PropertyName == nameof(DeviceViewModel.Screen) &&
-            _model.Screen is ScreenPhase.Idle or ScreenPhase.Stopping) Close();
+            _model.Screen is ScreenPhase.Idle or ScreenPhase.Stopping)
+        {
+            _ownsScreen = false;
+            RememberPlacement();
+            Close();
+        }
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
         _closed = true;
+        StopPlacement();
         CancelFileSelection();
         _audioFocus.Writer.TryComplete();
         _lifetime.Cancel();
@@ -252,7 +233,8 @@ internal sealed partial class ScreenWindow : Window
         _firstFrame.Stop();
         _firstFrame.Tick -= OnTimeout;
         _model.PropertyChanged -= OnDeviceChanged;
-        _model.StopScreen();
+        // 激活窗口期间可能已由另一入口开始投屏。未取得播放任务的窗口只释放自身资源。
+        if (_ownsScreen) _model.StopScreen();
         _player?.Dispose();
         _player = null;
     }

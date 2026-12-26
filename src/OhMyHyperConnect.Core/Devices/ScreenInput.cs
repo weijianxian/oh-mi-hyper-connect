@@ -6,8 +6,14 @@ namespace OhMyHyperConnect.Core.Devices;
 public enum ScreenKey
 {
     Back, Home, RecentApps, VolumeDown, VolumeUp, Power,
-    Up, Down, Left, Right, Enter, Backspace, Delete
+    Up, Down, Left, Right, Enter, Backspace, Delete,
+    PageUp, PageDown, MoveHome, MoveEnd, Insert, A, C, V, X, Y, Z
 }
+
+[Flags]
+public enum ScreenKeyModifiers { None = 0, Shift = 1, Control = 2 }
+
+public enum ScreenPointerButton { Left, Right }
 
 public enum ScreenPointerAction { Press, Drag, Release, ScrollUp, ScrollDown, ScrollLeft, ScrollRight }
 
@@ -19,8 +25,17 @@ public abstract record ScreenInput
 {
     private ScreenInput() { }
 
-    public sealed record Key(ScreenKey Code) : ScreenInput;
-    public sealed record Pointer(ScreenPointerAction Action, ScreenPoint Position, bool? Landscape = null) : ScreenInput;
+    public sealed record Key(ScreenKey Code) : ScreenInput
+    {
+        public ScreenKeyModifiers Modifiers { get; init; }
+    }
+
+    public sealed record Pointer(ScreenPointerAction Action, ScreenPoint Position, bool? Landscape = null) : ScreenInput
+    {
+        // 左右键共用 Drag 的合并规则和 Release 的队列预留位。
+        public ScreenPointerButton Button { get; init; } = ScreenPointerButton.Left;
+    }
+
     public sealed record Text(string Value) : ScreenInput
     {
         public const int MaxLength = 4096;

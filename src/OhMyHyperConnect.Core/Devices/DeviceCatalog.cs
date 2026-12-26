@@ -60,9 +60,12 @@ public sealed class DeviceCatalog
 
     public void SetLocalRingEnabled(string stableId, bool enabled) =>
         UpdatePreference(stableId, device => device with { LocalRingEnabled = enabled });
+
     public void SetPreferredRecipient(string stableId, bool enabled) =>
         UpdatePreference(stableId, device => device with { PreferredRecipient = enabled });
 
+    public void SetScreenPlacement(string stableId, ScreenWindowPlacement placement) =>
+        UpdatePreference(stableId, device => device with { ScreenPlacement = placement });
 
     public void SetClipboardFormats(string stableId, ClipboardOptions formats) =>
         UpdatePreference(stableId, device => device with { ClipboardFormats = formats });

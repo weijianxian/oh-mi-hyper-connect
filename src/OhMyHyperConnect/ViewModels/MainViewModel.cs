@@ -31,6 +31,7 @@ public sealed partial class MainViewModel(
     Func<TransferDevice, DeviceSession> openDevice,
     string destination,
     Func<TransferSnapshot, CancellationToken, Task<bool>> confirm,
+    Func<DeviceViewModel, ScreenInvitation, CancellationToken, Task<bool>> confirmScreen,
     Action<Action> dispatch) : ObservableObject, IAsyncDisposable
 {
     private readonly Dictionary<Guid, TransferItemViewModel> _transfersById = [];
@@ -358,12 +359,19 @@ public sealed partial class MainViewModel(
             var previousSession = Task.WhenAll(_disconnecting.Where(item => item.StableId == id).Select(item => item.Work));
             var remembered = DeviceChoices.FirstOrDefault(item => item.StableId == id);
             added.SetPreviousCameraSession(previousSession);
+            added.ListenForScreen(previousSession, (invitation, token) => confirmScreen(added, invitation, token));
             added.RestoreClipboard(remembered, previousSession);
             added.RestoreNotifications(remembered, previousSession);
             added.RestoreLocalRing(remembered?.LocalRingEnabled == true, previousSession, _localRingAudio, RememberLocalRing);
         }
         DeviceCards = current;
     }
+
+    // 断线通知可能仍在 UI 队列中，接受前同时核对原设备卡和会话最新的在线连接。
+    internal bool CanAcceptScreen(DeviceViewModel card, TransferDevice requester) =>
+        HasLanSession && !IsChangingLanState && _session is { IsPaused: false } session &&
+        card.CanStartScreen && DeviceCards.Contains(card) && requester.IsSameConnection(card.Device) &&
+        session.Devices.Any(requester.IsSameConnection);
 
     private DeviceViewModel CreateDeviceCard(TransferDevice device)
     {

@@ -4,12 +4,38 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.Windows.Storage.Pickers;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.ViewModels;
+using OhMyHyperConnect.Views;
 using Windows.System;
 
 namespace OhMyHyperConnect.Devices;
 
 internal sealed partial class ScreenWindow
 {
+    private readonly AppBarToggleButton _lockAspectRatio = new AppBarToggleButton
+    {
+        Label = "锁定画面比例", AllowFocusOnInteraction = false
+    }.Named("锁定画面比例").Tip("在普通窗口中按手机画面比例调整大小");
+
+    private void AddWindowCommands()
+    {
+        _lockAspectRatio.IsChecked = _placement.LockAspectRatio;
+        _lockAspectRatio.Click += (_, _) => ApplyPlacement();
+        var toolbar = _controls.Toolbar;
+        toolbar.SecondaryCommands.Add(new AppBarSeparator());
+        toolbar.SecondaryCommands.Add(_lockAspectRatio);
+        var rightClick = new AppBarToggleButton
+        {
+            Label = "右键返回", AllowFocusOnInteraction = false, IsChecked = !_placement.NativeRightClick
+        }.Named("右键返回").Tip("关闭后将右键点击和拖动发送到手机");
+        _controls.RightClickBack = rightClick.IsChecked == true;
+        rightClick.Click += (_, _) =>
+        {
+            _controls.RightClickBack = rightClick.IsChecked == true;
+            SavePlacement(_placement with { NativeRightClick = !_controls.RightClickBack });
+        };
+        toolbar.SecondaryCommands.Add(rightClick);
+    }
+
     private bool IsFullScreen => AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
 
     private void OnWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
@@ -17,6 +43,8 @@ internal sealed partial class ScreenWindow
         if (_closed) return;
         if (!FileWindowVisible) CancelFileSelection();
         if (args.DidPresenterChange) UpdatePresentation();
+        if (args.DidPositionChange || args.DidSizeChange || args.DidPresenterChange || args.DidVisibilityChange)
+            QueuePlacement();
     }
 
     private void UpdatePresentation() =>
@@ -28,6 +56,7 @@ internal sealed partial class ScreenWindow
         try
         {
             // Default 恢复原有的窗口呈现器及其置顶、最小尺寸等设置。
+            if (!IsFullScreen) RememberPlacement();
             AppWindow.SetPresenter(IsFullScreen ? AppWindowPresenterKind.Default : AppWindowPresenterKind.FullScreen);
             UpdatePresentation();
         }

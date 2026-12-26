@@ -70,8 +70,8 @@ internal sealed class ScreenIme
         _editor.Paste += (_, args) => args.Handled = !_manual;
         _editor.BeforeTextChanging += (_, args) =>
         {
-            if (args.NewText.Length > 0 && (!AcceptsInput || (!_manual && !_composition.OwnsKeys && IsLocalShortcut())))
-                args.Cancel = true;
+            if (args.NewText.Length == 0) return;
+            if (!AcceptsInput || (!IsEditing && (Down(VirtualKey.Control) || HasSystemModifier))) args.Cancel = true;
         };
         _editor.TextCompositionStarted += (_, _) =>
         {
@@ -184,14 +184,16 @@ internal sealed class ScreenIme
 
     private void KeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (args.Handled || !AcceptsInput || IsLocalShortcut()) return;
+        if (args.Handled || !AcceptsInput || HasSystemModifier) return;
+        var control = Down(VirtualKey.Control);
+        if (control && (IsEditing || args.Key == VirtualKey.Escape)) return;
         // 长按 Esc 退出全屏或取消输入时，后续重复按键不能再触发手机返回。
         if (args.Key == VirtualKey.Escape && args.KeyStatus.WasKeyDown)
         {
             args.Handled = true;
             return;
         }
-        if (args.Key == VirtualKey.Escape && (_composition.OwnsKeys || _manual))
+        if (args.Key == VirtualKey.Escape && IsEditing)
         {
             Cancel();
             args.Handled = true;
@@ -207,31 +209,48 @@ internal sealed class ScreenIme
             }
             return;
         }
-        ScreenKey? key = args.Key switch
+        var shift = Down(VirtualKey.Shift);
+        if (PhoneKey(args.Key, control, shift) is not { } code) return;
+        args.Handled = true;
+        Commit();
+        if (_composition.CanCommit) return;
+        var modifiers = ScreenKeyModifiers.None;
+        if (shift) modifiers |= ScreenKeyModifiers.Shift;
+        if (control) modifiers |= ScreenKeyModifiers.Control;
+        _send(new ScreenInput.Key(code) { Modifiers = modifiers });
+    }
+
+    private static ScreenKey? PhoneKey(VirtualKey key, bool control, bool shift) =>
+        key switch
         {
-            VirtualKey.Escape => ScreenKey.Back,
-            VirtualKey.Home => ScreenKey.Home,
-            VirtualKey.Up => ScreenKey.Up,
-            VirtualKey.Down => ScreenKey.Down,
+            VirtualKey.Escape when !shift => ScreenKey.Back,
+            VirtualKey.Home when !control && !shift => ScreenKey.Home,
+            VirtualKey.Home => ScreenKey.MoveHome,
+            VirtualKey.End => ScreenKey.MoveEnd,
+            VirtualKey.PageUp => ScreenKey.PageUp,
+            VirtualKey.PageDown => ScreenKey.PageDown,
+            VirtualKey.Insert when !control && !shift => ScreenKey.Insert,
+            // Ctrl+上下由窗口处理为手机音量键。
+            VirtualKey.Up when !control || shift => ScreenKey.Up,
+            VirtualKey.Down when !control || shift => ScreenKey.Down,
             VirtualKey.Left => ScreenKey.Left,
             VirtualKey.Right => ScreenKey.Right,
-            VirtualKey.Enter => ScreenKey.Enter,
+            VirtualKey.Enter when !control => ScreenKey.Enter,
             VirtualKey.Back => ScreenKey.Backspace,
             VirtualKey.Delete => ScreenKey.Delete,
+            VirtualKey.A when control && !shift => ScreenKey.A,
+            // 复制、剪切和粘贴只向手机发送组合键，本机粘贴仍由手动编辑框处理。
+            VirtualKey.C when control && !shift => ScreenKey.C,
+            VirtualKey.X when control && !shift => ScreenKey.X,
+            VirtualKey.V when control && !shift => ScreenKey.V,
+            VirtualKey.Y when control && !shift => ScreenKey.Y,
+            VirtualKey.Z when control => ScreenKey.Z,
             _ => null
         };
-        if (key.HasValue)
-        {
-            Commit();
-            args.Handled = _send(new ScreenInput.Key(key.Value));
-        }
-    }
 
     internal static bool Down(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
 
     internal static bool HasSystemModifier =>
         Down(VirtualKey.Menu) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows);
-
-    private static bool IsLocalShortcut() => Down(VirtualKey.Control) || HasSystemModifier;
 }

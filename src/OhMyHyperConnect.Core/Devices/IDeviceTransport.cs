@@ -17,6 +17,11 @@ public interface IDeviceTransport
     /// <summary>接收手机桌面，并在本次会话内发送输入。MPEG-TS 数据只在回调期间有效。</summary>
     Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
         CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null);
+
+    /// <summary>在同步交付后查询当前播放器是否需要新的关键帧。旧适配器仍可按原接口交付。</summary>
+    Task MirrorScreenAsync(TransferDevice device, Action<ReadOnlyMemory<byte>> display,
+        CancellationToken cancellationToken, ChannelReader<ScreenInput>? input, Func<bool>? needsKeyFrame) =>
+        MirrorScreenAsync(device, display, cancellationToken, input);
 }
 
 public sealed class ClipboardUnavailableException()

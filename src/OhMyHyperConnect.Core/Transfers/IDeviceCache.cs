@@ -9,6 +9,7 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
     public ClipboardOptions ClipboardFormats { get; init; }
     public bool LocalRingEnabled { get; init; }
     public bool PreferredRecipient { get; init; }
+    public ScreenWindowPlacement? ScreenPlacement { get; init; }
     public DeviceReconnectHint? ReconnectHint { get; init; }
 
     // 旧缓存没有通知字段。新快照与排队等待写盘的快照都独占应用列表。
@@ -26,6 +27,7 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
         ClipboardEnabled == other.ClipboardEnabled && ClipboardFormats == other.ClipboardFormats &&
         LocalRingEnabled == other.LocalRingEnabled &&
         PreferredRecipient == other.PreferredRecipient &&
+        ScreenPlacement == other.ScreenPlacement &&
         ReconnectHint == other.ReconnectHint &&
         NotificationsEnabled == other.NotificationsEnabled &&
         (ReferenceEquals(NotificationPackages, other.NotificationPackages) ||
@@ -41,11 +43,46 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
         hash.Add(ClipboardFormats);
         hash.Add(LocalRingEnabled);
         hash.Add(PreferredRecipient);
+        hash.Add(ScreenPlacement);
         hash.Add(ReconnectHint);
         hash.Add(NotificationsEnabled);
         if (NotificationPackages is not null)
             foreach (var package in NotificationPackages) hash.Add(package);
         return hash.ToHashCode();
+    }
+}
+
+/// <summary>普通投屏窗口及其显示器工作区的虚拟桌面像素坐标。</summary>
+public readonly record struct ScreenWindowBounds(int X, int Y, int Width, int Height, int Dpi,
+    int WorkX, int WorkY, int WorkWidth, int WorkHeight)
+{
+    public bool IsValid() =>
+        Dpi is >= 96 and <= 960 && (X != -32_000 || Y != -32_000) &&
+        ValidAxis(X, Width, WorkX, WorkWidth) && ValidAxis(Y, Height, WorkY, WorkHeight);
+
+    private static bool ValidAxis(int start, int length, int origin, int available) =>
+        start is >= -1_000_000 and <= 1_000_000 && origin is >= -1_000_000 and <= 1_000_000 &&
+        length is > 0 and <= 65_535 && available is > 0 and <= 65_535 &&
+        start < origin + available && start + length > origin;
+}
+
+public sealed record ScreenWindowPlacement
+{
+    public bool LockAspectRatio { get; init; }
+    public bool NativeRightClick { get; init; }
+    public bool LastLandscape { get; init; }
+
+    // 分方向校验，丢弃异常位置时仍能使用另一方向和原有设备偏好。
+    public ScreenWindowBounds? Portrait
+    {
+        get;
+        init => field = value?.IsValid() == true ? value : null;
+    }
+
+    public ScreenWindowBounds? Landscape
+    {
+        get;
+        init => field = value?.IsValid() == true ? value : null;
     }
 }
 

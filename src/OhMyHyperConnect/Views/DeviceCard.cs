@@ -35,7 +35,7 @@ internal static partial class DeviceCard
                 .Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleScreen))
                 .OnClick((_, _) =>
                 {
-                    if (model.IsCurrentDevice(owner)) ToggleScreen(model);
+                    if (model.IsCurrentDevice(owner)) ToggleScreen(owner, model);
                 });
         }
 
@@ -247,10 +247,14 @@ internal static partial class DeviceCard
             .Bind(ToggleSwitch.IsOnProperty, model, enabled, BindingMode.TwoWay);
     }
 
-    private static void ToggleScreen(DeviceViewModel model)
+    private static void ToggleScreen(MainViewModel owner, DeviceViewModel model)
     {
         if (!model.CanToggleScreen) return;
-        if (model.Screen == ScreenPhase.Idle) ScreenWindow.Open(model);
-        else model.StopScreen();
+        if (model.Screen != ScreenPhase.Idle)
+        {
+            model.StopScreen();
+            return;
+        }
+        ScreenWindow.TryOpen(owner, model);
     }
 }

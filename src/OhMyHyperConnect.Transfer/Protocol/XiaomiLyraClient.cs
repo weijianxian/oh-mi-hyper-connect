@@ -233,8 +233,11 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
 
     async Task AuthenticateOutgoingAsync(XiaomiLogical logical, CancellationToken cancellationToken)
     {
+        // 手机请求 Wi-Fi Direct 后由电脑接回同网 CAST，使用显式 WLAN 介质和 10 秒协商窗口。
+        var lanCast = logical.Service == XiaomiLyraProtocol.CastService && logical.Trust == XiaomiLyraProtocol.CastTrust;
+        var timeoutMs = lanCast ? 10_000u : 30_000u;
         var sync = XiaomiLyraProtocol.EncodeServiceSync(
-            logical.Local, logical.Full, logical.Service, logical.Trust, 30_000,
+            logical.Local, logical.Full, logical.Service, logical.Trust, timeoutMs,
             _account.Uid);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifecycle.Token);
         timeout.CancelAfter(TimeSpan.FromSeconds(NetworkTimeoutSeconds + 15));
@@ -308,10 +311,11 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
                                 XiaomiLyraProtocol.EncodeServiceRequestUserData(
                                     logical.Service, logical.UserData)),
                             Trust = logical.Trust,
-                            TimeoutMs = (ulong)TimeSpan.FromSeconds(30).TotalMilliseconds,
+                            TimeoutMs = timeoutMs,
                             Flag = 1,
                         },
                     };
+                    if (lanCast) request.ServiceRequest.Medium = XiaomiLyraProtocol.MediumLan;
                     var encrypted = logical.Auth.Encrypt(request.ToByteArray());
                     await _primary.SendAsync(XiaomiLyraProtocol.EncodeLogicalBody(
                         logical.Local, target, logical.Full, true, encrypted),
@@ -632,15 +636,17 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
                                   SocketException or OperationCanceledException)
         {
         }
-        finally
+        finally { DropLogical(logical); }
+    }
+
+    private void DropLogical(XiaomiLogical logical)
+    {
+        lock (_channelsGate)
         {
-            lock (_channelsGate)
+            if (_logicals.GetValueOrDefault(logical.Full) == logical)
             {
-                if (_logicals.GetValueOrDefault(logical.Full) == logical)
-                {
-                    _logicals.Remove(logical.Full);
-                    logical.Dispose();
-                }
+                _logicals.Remove(logical.Full);
+                logical.Dispose();
             }
         }
     }

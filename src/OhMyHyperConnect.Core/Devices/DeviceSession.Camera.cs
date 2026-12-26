@@ -33,6 +33,7 @@ public sealed partial class DeviceSession
             if (!_cameraTask.IsCompleted)
                 return Task.FromResult<string?>("这台手机的相机仍在使用中。");
 
+            WithdrawScreenInvitation();
             _cameraStop?.Dispose();
             var stop = _cameraStop = new CancellationTokenSource();
             var token = stop.Token;

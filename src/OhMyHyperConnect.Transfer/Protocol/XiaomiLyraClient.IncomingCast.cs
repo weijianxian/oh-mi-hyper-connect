@@ -1,4 +1,5 @@
 // 参考 HyperClix 37d8b46 (MIT) session/actor/command.rs，优先领取手机已建好的 CAST 通道。
+using System.Diagnostics;
 using Google.Protobuf;
 using Hyperclix.Proto.Lyra;
 using Hyperclix.Proto.Mirror;
@@ -12,10 +13,16 @@ internal sealed partial class XiaomiLyraClient
     private PendingCast? _incomingCast;
     private bool _openingCast;
 
+    internal enum CastPreparation { Failed, Standby, DirectRejected }
+
     private sealed class PendingCast(XiaomiLogical logical)
     {
         internal XiaomiLogical Logical { get; } = logical;
-        internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal CancellationToken Closed { get; } = logical.Closed;
+        internal long Started { get; } = Stopwatch.GetTimestamp();
+        internal CompletedScreenRequest? LastRequest { get; set; }
+        internal TaskCompletionSource<CastPreparation> Ready { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Claimed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal XiaomiCastSession? Session { get; set; }
     }
@@ -25,6 +32,7 @@ internal sealed partial class XiaomiLyraClient
 
     private void TryAcceptIncomingCast(LogicalDecoded frame, LogicalSync sync)
     {
+        MediaTrace.Log.Packet($"CAST <- SYNC trust={sync.Trust} receive={_publishReceive} inline={!sync.Cache.IsEmpty}");
         if (_publishReceive || _account.DeviceType != XiaomiLyraProtocol.PcDeviceType ||
             _networking?.Auth?.Complete != true || _networking.Closed.IsCancellationRequested ||
             sync.Trust is not (XiaomiLyraProtocol.PairTrust or XiaomiLyraProtocol.CastTrust))
@@ -32,7 +40,11 @@ internal sealed partial class XiaomiLyraClient
 
         lock (_channelsGate)
         {
-            if (!_incomingCastTask.IsCompleted || CastInUse || _lifecycle.IsCancellationRequested) return;
+            if (_incomingCast != null || CastInUse || _lifecycle.IsCancellationRequested)
+            {
+                MediaTrace.Log.Packet("CAST incoming busy");
+                return;
+            }
             var incoming = RegisterIncoming(frame, sync);
             if (incoming == null) return;
             var pending = new PendingCast(incoming);
@@ -44,17 +56,25 @@ internal sealed partial class XiaomiLyraClient
     private async Task PrepareIncomingCastAsync(PendingCast pending, LogicalSync sync)
     {
         var logical = pending.Logical;
-        var closed = logical.Closed;
+        var closed = pending.Closed;
+        var lanFallback = false;
         try
         {
-            var channel = await AcceptMediaAsync(logical, sync, _lifecycle.Token);
+            var channel = await TryAcceptMediaAsync(logical, sync, _lifecycle.Token);
+            if (channel == null)
+            {
+                lanFallback = true;
+                return;
+            }
+            MediaTrace.Log.Packet("CAST incoming KCP ready");
             var session = new XiaomiCastSession(channel, () => _notificationInbox?.Writer,
-                () => IncomingCastHandshake(logical));
+                () => IncomingCastHandshake(logical),
+                (sessionId, arrived) => OfferScreen(pending, channel, sessionId, arrived));
             // HyperClix actor/sdk.rs 在媒体关联完成时就开始保活。只有用户领取后才打开桌面。
             using var standby = CancellationTokenSource.CreateLinkedTokenSource(closed);
             var heartbeat = XiaomiCastSession.HeartbeatAsync(channel, standby.Token);
             var reading = session.ListenAsync();
-            pending.Ready.TrySetResult();
+            pending.Ready.TrySetResult(CastPreparation.Standby);
             var completed = await Task.WhenAny(pending.Claimed.Task, heartbeat, reading);
             await standby.CancelAsync();
             await heartbeat.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
@@ -64,24 +84,38 @@ internal sealed partial class XiaomiLyraClient
             else
                 await session.DisposeAsync();
         }
-        catch (Exception)
+        catch (Exception error)
         {
             // 手机撤回或认证失败时，入站握手已清理自己的通道。
+            MediaTrace.Log.Packet($"CAST incoming closed phase={logical.Phase} status={logical.Rejection?.Status ?? 0} " +
+                $"cancelled={_lifecycle.IsCancellationRequested} error={error.GetType().Name}");
         }
         finally
         {
-            lock (_channelsGate) _incomingCast = null;
-            pending.Ready.TrySetResult();
+            lock (_channelsGate)
+            {
+                _incomingCast = null;
+                if (lanFallback) OfferScreen(null, null, null, pending.Started);
+            }
+            // 先移除旧路由并合并本次探测，才允许已确认的邀请继续领取。
+            pending.Ready.TrySetResult(lanFallback ? CastPreparation.DirectRejected : CastPreparation.Failed);
         }
     }
 
+    private bool IsScreenPeer() =>
+        !_publishReceive && _account.DeviceType == XiaomiLyraProtocol.PcDeviceType &&
+        _peerType is 1 or 2 && !_lifecycle.IsCancellationRequested &&
+        _networking is { Phase: 3, Auth.Complete: true } && !_networking.Closed.IsCancellationRequested &&
+        PeerFullId != _account.FullId;
+
+    private bool IsAuthenticatedCast(XiaomiLogical logical) =>
+        IsScreenPeer() && logical.Service == XiaomiLyraProtocol.CastService &&
+        logical.Auth is { Complete: true } auth && !logical.Closed.IsCancellationRequested &&
+        auth.PeerFullId == PeerFullId;
+
     private ProtoHandshake? IncomingCastHandshake(XiaomiLogical logical)
     {
-        if (_publishReceive || _account.DeviceType != XiaomiLyraProtocol.PcDeviceType ||
-            _peerType is not (1 or 2) || _lifecycle.IsCancellationRequested ||
-            _networking is not { Phase: 3, Auth.Complete: true } || _networking.Closed.IsCancellationRequested ||
-            logical.Auth is not { Complete: true } auth || logical.Closed.IsCancellationRequested ||
-            auth.PeerFullId != PeerFullId || PeerFullId == _account.FullId || string.IsNullOrWhiteSpace(_deviceName))
+        if (!IsAuthenticatedCast(logical) || string.IsNullOrWhiteSpace(_deviceName))
             return null;
 
         // 与当前 Lyra 连接通告的 PC 身份、名称一致。只报告已实现的第一版输入和控制协议。
@@ -102,29 +136,33 @@ internal sealed partial class XiaomiLyraClient
         return reply;
     }
 
-    private async Task<XiaomiCastSession> OpenCastSessionAsync(CancellationToken token)
+    private async Task<XiaomiCastSession> OpenCastSessionAsync(CancellationToken token, ScreenRequest? request)
     {
         PendingCast? pending;
         Task preparation;
+        var started = Stopwatch.GetTimestamp();
         while (true)
         {
-            Task released;
+            token.ThrowIfCancellationRequested();
+            if (request is { Source: null } && !CanOfferLanCast()) throw ExpiredInvitation();
+            Task? wait;
             lock (_channelsGate)
             {
                 token.ThrowIfCancellationRequested();
                 _lifecycle.Token.ThrowIfCancellationRequested();
-                if (_relayCastReleased == null)
+                wait = _relayCastReleased?.Task.WaitAsync(token);
+                if (wait == null && CastInUse) throw new InvalidOperationException("该设备已在投屏。");
+                if (wait == null && request != null) wait = ClaimScreenOrWait(request, started, token);
+                if (wait == null)
                 {
-                    if (CastInUse) throw new InvalidOperationException("该设备已在投屏。");
                     _openingCast = true;
                     pending = _incomingCast;
                     preparation = _incomingCastTask;
                     break;
                 }
-                released = _relayCastReleased.Task;
             }
-            // 关闭接力后立即投屏时，等临时通道释放，再在锁内重新检查并领取。
-            await released.WaitAsync(token);
+            // 等接力通道释放或本次探测收尾后，重新核对连接和邀请，再原子领取。
+            await wait;
         }
         try
         {
@@ -143,9 +181,12 @@ internal sealed partial class XiaomiLyraClient
                     pending.Logical.Complete();
                 }
             }
+            // 已获确认的手机邀请只属于原通道，断开后不能改为本机主动开屏。
+            if (request?.Source != null) throw ExpiredInvitation();
             token.ThrowIfCancellationRequested();
             _lifecycle.Token.ThrowIfCancellationRequested();
-            var channel = await OpenMediaAsync(XiaomiLyraProtocol.CastService, XiaomiLyraProtocol.PairTrust, [], token);
+            var trust = request == null ? XiaomiLyraProtocol.PairTrust : XiaomiLyraProtocol.CastTrust;
+            var channel = await OpenMediaAsync(XiaomiLyraProtocol.CastService, trust, [], token);
             return new XiaomiCastSession(channel, () => _notificationInbox?.Writer);
         }
         finally

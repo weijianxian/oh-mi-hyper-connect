@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
+using OhMyHyperConnect.Diagnostics;
 
 namespace OhMyHyperConnect.ViewModels;
 
@@ -21,6 +22,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     Action<string, ClipboardOptions>? rememberClipboardFormats = null)
     : ObservableObject, IAsyncDisposable
 {
+    private Task _screenListener = Task.CompletedTask;
     private Task _screenWork = Task.CompletedTask;
     private string? _screenError;
     private bool _disposed;
@@ -43,6 +45,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     internal partial ScreenPhase Screen { get; private set; }
 
     public bool CanToggleScreen => !_disposed && Screen != ScreenPhase.Stopping && Camera == CameraPhase.Idle;
+    internal bool CanStartScreen => CanToggleScreen && Screen == ScreenPhase.Idle;
     public bool IsScreenConnecting => Screen == ScreenPhase.Connecting;
 
     public string ScreenAction => Screen switch
@@ -61,26 +64,58 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         _ => _screenError ?? "在电脑上查看和控制手机"
     };
 
-    internal void StartScreen(Action<ReadOnlyMemory<byte>> display)
+    internal void ListenForScreen(Task previousSession, Func<ScreenInvitation, CancellationToken, Task<bool>> offer)
     {
-        if (_disposed || Screen != ScreenPhase.Idle || Camera != CameraPhase.Idle) return;
-        _screenError = null;
-        Screen = ScreenPhase.Connecting;
-        _screenWork = MirrorAsync(display);
+        _screenListener = ListenAsync();
+
+        async Task ListenAsync()
+        {
+            await previousSession.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext |
+                ConfigureAwaitOptions.SuppressThrowing);
+            if (!_disposed) await session.ListenForScreenAsync(offer).ConfigureAwait(false);
+        }
     }
 
-    private async Task MirrorAsync(Action<ReadOnlyMemory<byte>> display)
+    internal bool TryStartScreen(Action<ReadOnlyMemory<byte>> display, Func<bool> needsKeyFrame,
+        ScreenInvitation? invitation)
     {
-        var error = await session.StartScreenAsync(display);
+        if (!CanStartScreen) return false;
+        DiagnosticLog.Info("Screen", invitation == null ? "开始主动投屏。" : "接受手机投屏请求。");
+        _screenError = null;
+        Screen = ScreenPhase.Connecting;
+        _screenWork = MirrorAsync(display, needsKeyFrame, invitation);
+        // 手机端等本次回调返回后才应答。这里只检查同步启动结果。
+        return Screen is ScreenPhase.Connecting or ScreenPhase.Playing;
+    }
+
+    private async Task MirrorAsync(Action<ReadOnlyMemory<byte>> display, Func<bool> needsKeyFrame,
+        ScreenInvitation? invitation)
+    {
+        var started = Environment.TickCount64;
+        string? error;
+        try
+        {
+            error = await session.StartScreenAsync(display, needsKeyFrame, invitation);
+        }
+        catch (Exception exception)
+        {
+            DiagnosticLog.Exception("Screen", "投屏任务异常", exception);
+            error = "无法连接手机，请重新投屏。";
+        }
         if (IsScreenConnecting && error == null)
             error = "手机已结束投屏，请重新连接。";
         _screenError ??= error;
         Screen = ScreenPhase.Idle;
+        var elapsed = Environment.TickCount64 - started;
+        if (error == null) DiagnosticLog.Info("Screen", $"投屏已结束，持续 {elapsed} ms。");
+        else DiagnosticLog.Warning("Screen", $"投屏失败，持续 {elapsed} ms。");
     }
 
     internal void ScreenPlaying()
     {
-        if (IsScreenConnecting) Screen = ScreenPhase.Playing;
+        if (!IsScreenConnecting) return;
+        Screen = ScreenPhase.Playing;
+        DiagnosticLog.Info("Screen", "投屏画面已开始。");
     }
 
     internal bool SendScreenInput(ScreenInput input) =>
@@ -88,6 +123,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
 
     internal void ScreenFailed(string message)
     {
+        DiagnosticLog.Warning("Screen", $"投屏画面失败，阶段={Screen}。");
         _screenError = message;
         if (Screen == ScreenPhase.Idle)
         {
@@ -101,6 +137,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
     internal void StopScreen()
     {
         if (Screen is not (ScreenPhase.Connecting or ScreenPhase.Playing)) return;
+        DiagnosticLog.Info("Screen", "用户结束投屏。");
         Screen = ScreenPhase.Stopping;
         session.StopScreen();
     }
@@ -110,6 +147,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
 
     public async ValueTask DisposeAsync()
     {
+        DiagnosticLog.Info("Device", "释放设备会话。");
         _disposed = true;
         DismissRelay();
         DismissDeviceStatus();
@@ -124,6 +162,7 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
         StopScreen();
         StopCamera();
         await session.DisposeAsync();
-        await Task.WhenAll(_clipboardWork, _notificationWork, _screenWork, _cameraWork, _ringWork, _localRingWork);
+        await Task.WhenAll(_clipboardWork, _notificationWork, _screenListener, _screenWork, _cameraWork,
+            _ringWork, _localRingWork);
     }
 }
