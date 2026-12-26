@@ -78,14 +78,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
 
     public Task<string?> StartClipboardAsync(Action ready)
     {
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_shutdown != null, this);
-            if (_clipboardStop != null && !_clipboardTask.IsCompleted) return _clipboardTask;
-            _clipboardStop?.Dispose();
-            _clipboardStop = new CancellationTokenSource();
-            return _clipboardTask = SyncClipboardAsync(ready, _clipboardStop, _clipboardTask);
-        }
+        return StartClipboardAsync(ready, default);
     }
 
     public void StopClipboard()
@@ -93,6 +86,7 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
         lock (_gate)
         {
             if (_clipboardStop == null) return;
+            _clipboardOutbox = null;
             _clipboardTask = CancelAsync(_clipboardStop, _clipboardTask);
             _clipboardStop = null;
         }
@@ -100,32 +94,58 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
 
     private async Task<string?> SyncClipboardAsync(Action ready, CancellationTokenSource stop, Task previous)
     {
+        var options = _clipboardOptions;
         // 等旧订阅退出，并让启动方先保存任务，再允许 ready 回调重入会话。
         await previous.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.ForceYielding);
         var token = stop.Token;
+        if (token.IsCancellationRequested) return null;
+        var local = clipboard as IContentClipboard;
+        var remote = transport as IClipboardContentTransport;
+        var extended = local != null && remote != null;
+        if (options != default && !extended) return "当前连接仅支持纯文本剪贴板。";
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var changes = Channel.CreateBounded<string>(new BoundedChannelOptions(1)
+        var changes = Channel.CreateBounded<ClipboardContent>(new BoundedChannelOptions(1)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true
         });
-        void Copied(string text)
+        void Copied(ClipboardContent content)
         {
-            if (!token.IsCancellationRequested) changes.Writer.TryWrite(text);
+            if (!token.IsCancellationRequested && content.For(options) is { } allowed)
+                changes.Writer.TryWrite(allowed);
         }
 
-        var sync = Task.Run(() => transport.SyncClipboardAsync(device, changes.Reader.ReadAllAsync(),
-            clipboard.SetTextAsync, () => connected.TrySetResult(), token), token);
+        void TextCopied(string text) => Copied(new ClipboardContent(text));
+        ClipboardWrite PrepareWrite()
+        {
+            var write = local!.PrepareWrite();
+            return (content, ct) => !token.IsCancellationRequested && content.For(options) is { } allowed
+                ? write(allowed, ct) : Task.CompletedTask;
+        }
+        void Connected() => connected.TrySetResult();
+
+        var outbox = new ClipboardOutbox(changes.Reader.ReadAllAsync(), token);
+        var sync = Task.Run(() => extended
+            ? remote!.SyncClipboardAsync(device, options, outbox, PrepareWrite, Connected, token)
+            : transport.SyncClipboardAsync(device, changes.Reader.ReadAllAsync().Select(item => item.Text!),
+                clipboard.SetTextAsync, Connected, token), token);
         var subscribed = false;
+        IDisposable? subscription = null;
         try
         {
             // 连接得到对端确认后才监听本机，不回放开启前的剪贴板。
             if (await Task.WhenAny(connected.Task, sync) == connected.Task && !sync.IsCompleted)
             {
                 token.ThrowIfCancellationRequested();
-                clipboard.TextCopied += Copied;
+                if (extended) subscription = local!.Subscribe(options, Copied);
+                else clipboard.TextCopied += TextCopied;
                 subscribed = true;
-                ready();
+                lock (_gate)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (_clipboardStop == stop && outbox.IsReady && !sync.IsCompleted) _clipboardOutbox = outbox;
+                }
+                if (!sync.IsCompleted) ready();
             }
             await sync;
             return token.IsCancellationRequested ? null : "剪贴板同步已断开，请重新开启。";
@@ -136,7 +156,12 @@ public sealed partial class DeviceSession(TransferDevice device, IDeviceTranspor
         catch (Exception) { return "无法同步剪贴板，请检查设备连接后重新开启。"; }
         finally
         {
-            if (subscribed) clipboard.TextCopied -= Copied;
+            lock (_gate)
+            {
+                if (_clipboardOutbox == outbox) _clipboardOutbox = null;
+            }
+            if (subscribed && !extended) clipboard.TextCopied -= TextCopied;
+            subscription?.Dispose();
             await stop.CancelAsync();
             changes.Writer.TryComplete();
             await sync.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);

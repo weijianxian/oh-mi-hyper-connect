@@ -164,6 +164,10 @@ internal static class XiaomiLyraMedia
             BinaryPrimitives.ReadUInt32BigEndian(data[4..]) != data.Length - 8)
             throw new InvalidDataException("Invalid SDK media packet");
         var kind = BinaryPrimitives.ReadUInt16BigEndian(data[8..]);
+        if (kind is 2 or 3 && (BinaryPrimitives.ReadUInt16BigEndian(data[10..]) != 0x100 ||
+            BinaryPrimitives.ReadUInt16BigEndian(data[12..]) != kind ||
+            BinaryPrimitives.ReadUInt32BigEndian(data[14..]) != data.Length - 18))
+            throw new InvalidDataException("Invalid SDK file envelope");
         var values = new Dictionary<ushort, byte[]>();
         var offset = 18;
         while (offset < data.Length)
@@ -175,6 +179,9 @@ internal static class XiaomiLyraMedia
             offset += 8;
             if (length > int.MaxValue || offset + length > data.Length)
                 throw new InvalidDataException("Truncated SDK media value");
+            // FILE 的任务号、长度和偏移各只有一个值，不能让后续标签覆盖已读取的字段。
+            if (kind is 2 or 3 && values.ContainsKey(tag))
+                throw new InvalidDataException("Duplicate SDK file field");
             values[tag] = data.Slice(offset, (int)length).ToArray();
             offset += (int)length;
         }

@@ -9,7 +9,7 @@ using static OhMyHyperConnect.Views.Ui;
 
 namespace OhMyHyperConnect.Views;
 
-internal static class DeviceCard
+internal static partial class DeviceCard
 {
     internal static Border Create(MainViewModel owner, DeviceViewModel? model, RoutedEventHandler chooseFiles,
         Action? showTestNotification)
@@ -39,11 +39,42 @@ internal static class DeviceCard
             Feature("\uE7F4", "投屏", model, nameof(model.ScreenStatus), screen),
             Feature("\uE722", "手机相机", model, nameof(model.CameraStatus), CameraWindow.CreateButton(owner, model)),
             Feature("\uE774", "应用接力", model, nameof(model.RelayStatus), AppRelayView.Create(owner, model)),
-            Feature("\uE77F", "剪贴板互通", model, nameof(model.ClipboardStatus), clipboard),
+            Feature("\uE77F", "剪贴板互通", model, nameof(model.ClipboardStatus), clipboard,
+                Inline(6, ClipboardTextButton(owner, model), ClipboardSettings(owner, model))),
             Feature("\uEA8F", "通知同步", model, nameof(model.NotificationStatus), notifications,
                 Inline(4, NotificationAppPicker.Create(model), NotificationHelp(showTestNotification)))));
         card.Padding = new Thickness(0);
         return card;
+    }
+
+    private static Button ClipboardSettings(MainViewModel owner, DeviceViewModel? model)
+    {
+        var button = new Button { Content = "同步内容", IsEnabled = model != null }.Named("选择剪贴板同步内容");
+        if (model == null) return button;
+
+        var images = new CheckBox { Content = "图片（最大 8 MB）" };
+        var html = new CheckBox { Content = "富文本" };
+        var save = new Button { Content = "保存", Style = Style("AccentButtonStyle") };
+        var cancel = new Button { Content = "取消" };
+        var flyout = new Flyout
+        {
+            Content = Stack(8, Detail("除文本外，还可同步"), images, html, Inline(8, save, cancel))
+        };
+        flyout.Opening += (_, _) =>
+        {
+            images.IsChecked = model.ClipboardFormats.Images;
+            html.IsChecked = model.ClipboardFormats.Html;
+        };
+        save.Click += (_, _) =>
+        {
+            if (owner.CurrentDevice == model)
+                model.SetClipboardFormats(new ClipboardOptions(images.IsChecked == true, html.IsChecked == true));
+            flyout.Hide();
+        };
+        cancel.Click += (_, _) => flyout.Hide();
+        button.Unloaded += (_, _) => flyout.Hide();
+        button.Flyout = flyout;
+        return button.Bind(Control.IsEnabledProperty, model, nameof(model.CanToggleClipboard));
     }
 
     private static Button NotificationHelp(Action? showTestNotification)

@@ -313,8 +313,10 @@ public sealed partial class MainViewModel(
             // 同一台手机换地址时，旧连接的退订必须先于新连接的订阅完成。
             var id = added.Device.StableId;
             var previousSession = Task.WhenAll(_disconnecting.Where(item => item.StableId == id).Select(item => item.Work));
-            added.RestoreNotifications(DeviceChoices.FirstOrDefault(item => item.StableId == id), previousSession);
+            var remembered = DeviceChoices.FirstOrDefault(item => item.StableId == id);
             added.SetPreviousCameraSession(previousSession);
+            added.RestoreClipboard(remembered, previousSession);
+            added.RestoreNotifications(remembered, previousSession);
         }
         DeviceCards = current;
     }
@@ -330,10 +332,8 @@ public sealed partial class MainViewModel(
             });
             _senders.Add(device.StableId, sender);
         }
-        return new DeviceViewModel(device, openDevice(device), sender, RememberClipboard, RememberNotifications)
-        {
-            ClipboardEnabled = DeviceChoices.Any(item => item.StableId == device.StableId && item.ClipboardEnabled)
-        };
+        return new DeviceViewModel(device, openDevice(device), sender, RememberClipboard, RememberNotifications,
+            RememberClipboardFormats);
     }
 
     [RelayCommand(CanExecute = nameof(IsSignedIn))]
@@ -342,6 +342,10 @@ public sealed partial class MainViewModel(
         IsDiscovering = true;
         DiscoveryError = null;
         _ = QueueDeviceSaveAsync();
+        foreach (var card in DeviceCards)
+        {
+            card.RetryClipboard();
+        }
         CurrentDevice?.RetryNotifications();
         _ = RefreshPowerAsync(force: true);
         _session?.Refresh();

@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Text;
 using Google.Protobuf;
 using Hyperclix.Proto.Lyra;
 using OhMyHyperConnect.Transfer.Protocol;
@@ -74,6 +76,62 @@ public sealed class XiaomiClipboardProtocolTests
     }
 
     [TestMethod]
+    public void MixedAdvertisementKeepsEachItemsOwnIndex()
+    {
+        // 文本和 HTML 是两个独立条目时，各按自己的下标拉取。
+        var separate = DecodeTopics(MixedTopic(4, TextMime, HtmlMime)).Single();
+        Assert.AreEqual(new Advertisement(4, 0, null, 1, null), separate);
+        // 组合项则由同一下标同时提供文本和 HTML。
+        var both = DecodeTopics(MixedTopic(5, 239)).Single();
+        Assert.AreEqual(new Advertisement(5, 0, null, 0, null), both);
+        // 顺序相反的独立条目也不能错配下标。
+        var reversed = DecodeTopics(MixedTopic(6, HtmlMime, TextMime)).Single();
+        Assert.AreEqual(new Advertisement(6, 1, null, 0, null), reversed);
+    }
+
+    [TestMethod]
+    public void MultiItemPreviewUsesEachTextAndHtmlEntry()
+    {
+        var frame = MixedTopicWithText(7, [TextMime, HtmlMime], (0, "正文"), (1, "<b>富文本</b>"));
+        Assert.AreEqual(new Advertisement(7, 0, "正文", 1, "<b>富文本</b>"),
+            DecodeTopics(frame).Single());
+
+        var exactlyFull = MixedTopicWithText(8, [TextMime, PngMime], (0, new string('x', 2040)));
+        Assert.AreEqual(new string('x', 2040), DecodeTopics(exactlyFull).Single().InlineText);
+    }
+
+    [TestMethod]
+    public void MalformedOrOversizedMultiItemPreviewFallsBackToFetchedContent()
+    {
+        static void AssertMetadataOnly(Advertisement ad)
+        {
+            Assert.IsNull(ad.InlineText);
+            Assert.IsNull(ad.InlineHtml);
+            Assert.AreEqual(0, ad.TextIndex);
+            Assert.AreEqual(1, ad.HtmlIndex);
+        }
+
+        AssertMetadataOnly(DecodeTopics(MixedTopicWithText(9, [TextMime, HtmlMime],
+            (0, "a"), (0, "b"))).Single()); // 重复下标
+        AssertMetadataOnly(DecodeTopics(MixedTopicWithText(9, [TextMime, HtmlMime],
+            (2, "a"))).Single()); // 越界下标
+        AssertMetadataOnly(DecodeTopics(MixedTopicWithText(9, [TextMime, HtmlMime],
+            (0, "x"), (1, new string('x', 2041)))).Single()); // 超过 2048 字节
+
+        var truncated = new byte[10];
+        BinaryPrimitives.WriteUInt32LittleEndian(truncated, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(truncated.AsSpan(4), 4);
+        truncated[8] = (byte)'a';
+        AssertMetadataOnly(DecodeTopics(MixedTopicWithData(9, [TextMime, HtmlMime], truncated)).Single());
+
+        var invalidUtf8 = new byte[9];
+        BinaryPrimitives.WriteUInt32LittleEndian(invalidUtf8, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(invalidUtf8.AsSpan(4), 1);
+        invalidUtf8[8] = 0xff;
+        AssertMetadataOnly(DecodeTopics(MixedTopicWithData(9, [TextMime, HtmlMime], invalidUtf8)).Single());
+    }
+
+    [TestMethod]
     public void CacheEvictsByPublicationOrderAndExpiresEvenWithoutNewCopies()
     {
         var clock = new TestClock();
@@ -98,6 +156,47 @@ public sealed class XiaomiClipboardProtocolTests
     {
         Kind = 4, Body = new MessageCenterBody { Raw = ByteString.CopyFrom(raw) },
     }.ToByteArray();
+
+    private static byte[] MixedTopic(byte sequence, params byte[] mimes)
+    {
+        var raw = new byte[5 + mimes.Length];
+        raw[1] = 2;
+        raw[2] = (byte)((((1 + mimes.Length) << 4) | (sequence & 15)));
+        raw[3] = (byte)(sequence << 1);
+        mimes.CopyTo(raw, 4);
+        return Wrap(raw);
+    }
+
+    private static byte[] MixedTopicWithText(byte sequence, byte[] mimes,
+        params (uint Index, string Text)[] values)
+    {
+        var extended = new List<byte>();
+        Span<byte> header = stackalloc byte[8];
+        foreach (var (index, text) in values)
+        {
+            var content = Encoding.UTF8.GetBytes(text);
+            BinaryPrimitives.WriteUInt32LittleEndian(header, index);
+            BinaryPrimitives.WriteUInt32LittleEndian(header[4..], (uint)content.Length);
+            extended.AddRange(header.ToArray());
+            extended.AddRange(content);
+        }
+        return MixedTopicWithData(sequence, mimes, extended.ToArray());
+    }
+
+    private static byte[] MixedTopicWithData(byte sequence, byte[] mimes, byte[] extended)
+    {
+        int lengthSize = extended.Length < 127 ? 1 : 2;
+        var raw = new byte[4 + mimes.Length + lengthSize + extended.Length];
+        raw[0] = 0;
+        raw[1] = 2;
+        raw[2] = (byte)((((1 + mimes.Length) << 4) | (sequence & 15)));
+        raw[3] = (byte)(sequence << 1);
+        mimes.CopyTo(raw, 4);
+        int offset = 4 + mimes.Length;
+        offset += XiaomiMessageCenter.WriteLength(raw.AsSpan(offset), extended.Length);
+        extended.CopyTo(raw, offset);
+        return Wrap(raw);
+    }
 
     private sealed class TestClock : TimeProvider
     {

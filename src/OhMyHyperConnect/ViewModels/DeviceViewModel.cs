@@ -15,12 +15,10 @@ internal enum ScreenPhase { Idle, Connecting, Playing, Stopping }
 ], [])]
 public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession session,
     FileSendViewModel sender, Action<string, bool> rememberClipboard,
-    Action<string, bool, IReadOnlyList<string>> rememberNotifications)
+    Action<string, bool, IReadOnlyList<string>> rememberNotifications,
+    Action<string, ClipboardOptions>? rememberClipboardFormats = null)
     : ObservableObject, IAsyncDisposable
 {
-    private const string ClipboardDescription = "在两台设备间同步新复制的文本";
-    private bool _clipboardEnabled;
-    private Task _clipboardWork = Task.CompletedTask;
     private Task _screenWork = Task.CompletedTask;
     private string? _screenError;
     private bool _disposed;
@@ -37,45 +35,6 @@ public sealed partial class DeviceViewModel(TransferDevice device, DeviceSession
 
     internal Task<DevicePower?> GetDevicePowerAsync(CancellationToken token) =>
         session.GetDevicePowerAsync(token);
-
-    [ObservableProperty]
-    public partial string ClipboardStatus { get; private set; } = ClipboardDescription;
-
-    [ObservableProperty]
-    public partial bool CanToggleClipboard { get; private set; } = true;
-
-    public bool ClipboardEnabled
-    {
-        get => _clipboardEnabled;
-        set
-        {
-            if (_disposed || !CanToggleClipboard || !SetProperty(ref _clipboardEnabled, value)) return;
-            rememberClipboard(Device.StableId, value);
-            if (value)
-            {
-                _clipboardWork = SyncClipboardAsync();
-            }
-            else if (_clipboardWork.IsCompleted)
-            {
-                ClipboardStatus = ClipboardDescription;
-            }
-            else
-            {
-                CanToggleClipboard = false;
-                ClipboardStatus = "正在停止…";
-                session.StopClipboard();
-            }
-        }
-    }
-
-    private async Task SyncClipboardAsync()
-    {
-        ClipboardStatus = "正在连接…";
-        var error = await session.StartClipboardAsync(() => ClipboardStatus = "正在双向同步文本");
-        // 开关记录用户意愿。断线或手机关闭同步时只更新状态，重新认证后可恢复。
-        ClipboardStatus = ClipboardEnabled && error != null ? error : ClipboardDescription;
-        CanToggleClipboard = !_disposed;
-    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanToggleScreen), nameof(IsScreenConnecting), nameof(ScreenAction), nameof(ScreenStatus))]

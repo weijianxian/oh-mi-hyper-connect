@@ -1,8 +1,13 @@
+using OhMyHyperConnect.Core.Devices;
+
 namespace OhMyHyperConnect.Core.Transfers;
 
 public sealed record RememberedDevice(string StableId, string Name, bool ClipboardEnabled = false,
     bool NotificationsEnabled = false, IReadOnlyList<string>? NotificationPackages = null)
 {
+    // 旧缓存和新设备均只放行文本，图片及富文本须由用户另行选择。
+    public ClipboardOptions ClipboardFormats { get; init; }
+
     // 旧缓存没有通知字段。新快照与排队等待写盘的快照都独占应用列表。
     public IReadOnlyList<string>? NotificationPackages
     {
@@ -15,7 +20,8 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
 
     public bool Equals(RememberedDevice? other) =>
         other is not null && StableId == other.StableId && Name == other.Name &&
-        ClipboardEnabled == other.ClipboardEnabled && NotificationsEnabled == other.NotificationsEnabled &&
+        ClipboardEnabled == other.ClipboardEnabled && ClipboardFormats == other.ClipboardFormats &&
+        NotificationsEnabled == other.NotificationsEnabled &&
         (ReferenceEquals(NotificationPackages, other.NotificationPackages) ||
             NotificationPackages is not null && other.NotificationPackages is not null &&
             NotificationPackages.SequenceEqual(other.NotificationPackages, StringComparer.Ordinal));
@@ -26,6 +32,7 @@ public sealed record RememberedDevice(string StableId, string Name, bool Clipboa
         hash.Add(StableId);
         hash.Add(Name);
         hash.Add(ClipboardEnabled);
+        hash.Add(ClipboardFormats);
         hash.Add(NotificationsEnabled);
         if (NotificationPackages is not null)
             foreach (var package in NotificationPackages) hash.Add(package);

@@ -13,7 +13,7 @@ internal interface IXiaomiMediaChannel : IAsyncDisposable
     Task<byte[]> ReceiveAsync(CancellationToken cancellationToken);
 }
 
-internal sealed class XiaomiMediaClient : IXiaomiMediaChannel
+internal sealed partial class XiaomiMediaClient : IXiaomiMediaChannel
 {
     readonly XiaomiKcpLink _link;
     readonly uint _sdkId;
@@ -89,7 +89,7 @@ internal sealed class XiaomiMediaClient : IXiaomiMediaChannel
     }
 }
 
-internal sealed class XiaomiMediaServer : IXiaomiMediaChannel
+internal sealed partial class XiaomiMediaServer : IXiaomiMediaChannel
 {
     internal long NotificationStartedAt { get; private set; }
 

@@ -1,0 +1,49 @@
+// UniversalClipboard 图片控制消息。字段按 xiaomi-interconnect da220f1 的
+// src/proto/clipboard.proto 与 HyperClix 37d8b46 的 features.proto 核对。
+syntax = "proto2";
+
+package ohmyhyperconnect.clipboard;
+option csharp_namespace = "OhMyHyperConnect.Transfer.Protocol";
+
+// 与文本信封共用类型号。图片正文单独使用 SDK FILE 帧。
+message ClipboardImageControl {
+  optional uint64 kind = 1;
+  oneof body {
+    ClipboardImageQuery query = 3;
+    ClipboardImageListing listing = 5;
+    ClipboardImageRequest request = 6;
+    ClipboardImageFailure failure = 7;
+  }
+}
+
+message ClipboardImageQuery {
+  optional uint32 sequence = 1;
+}
+
+message ClipboardImageListing {
+  optional uint32 sequence = 1;
+  optional uint64 status = 2;
+  // 显式读 map 的条目，便于拒绝重复下标。
+  repeated ClipboardImageEntry entries = 3;
+}
+
+message ClipboardImageEntry {
+  optional uint64 index = 1;
+  optional ClipboardImageMetadata metadata = 2;
+}
+
+message ClipboardImageMetadata {
+  optional bytes name = 1;
+  optional uint64 size = 2;
+}
+
+message ClipboardImageRequest {
+  optional uint32 sequence = 1;
+  optional uint64 item = 2;
+}
+
+message ClipboardImageFailure {
+  optional uint32 sequence = 1;
+  optional uint64 item = 2;
+  optional uint64 status = 3;
+}

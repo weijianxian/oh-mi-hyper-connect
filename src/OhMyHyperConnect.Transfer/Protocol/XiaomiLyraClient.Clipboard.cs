@@ -1,6 +1,7 @@
 // UniversalClipboard 服务协商参考 HyperClix 37d8b46 (MIT)，在 PC 主连接上按需接收内容。
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Channels;
 using Hyperclix.Proto.Lyra;
 using OhMyHyperConnect.Core.Devices;
@@ -15,19 +16,56 @@ internal sealed partial class XiaomiLyraClient
     private volatile bool _clipboardAvailable;
     private volatile TaskCompletionSource? _capabilityQuery;
 
+    sealed partial class ServiceChannel : IXiaomiClipboardMedia
+    {
+        public XiaomiClipboardPackets? ClipboardPackets
+        {
+            get
+            {
+                if (logical.Service is not (XiaomiLyraProtocol.PhoneClipboardService or XiaomiLyraProtocol.PcClipboardService) ||
+                    logical.Closed.IsCancellationRequested || logical.Auth is not { Complete: true } auth ||
+                    auth.PeerFullId != owner.PeerFullId || owner._clipboard is not { Images: true }) return null;
+                return media switch
+                {
+                    XiaomiMediaClient client => client.OpenClipboardPackets(logical.Closed),
+                    XiaomiMediaServer server => server.OpenClipboardPackets(logical.Closed),
+                    _ => null
+                };
+            }
+        }
+    }
+
     private void UpdateClipboardCapability(NetworkDevice device)
     {
-        // 部分地区的系统只上报服务名。存在能力字节时，最低位才表示是否开启。
-        _clipboardAvailable = device.Services.Any(service =>
-            service.App == "com.milink.service" && service.Name == "universalClipboard" &&
-            (service.Data.IsEmpty || (service.Data[0] & 1) != 0));
+        bool matches = (device.ShortId.Length == 0 || device.ShortId.Equals(_peerShort, StringComparison.OrdinalIgnoreCase))
+            && (device.FullId.IsEmpty || Ascii.EqualsIgnoreCase(device.FullId.Span, PeerFullId));
+        bool enabled = false;
+        foreach (var service in device.Services)
+        {
+            if (service.App != "com.milink.service" || service.Name != "universalClipboard") continue;
+            // 部分地区只上报服务名。存在明确的关闭标记时，重复的开启项不能恢复授权。
+            enabled = (!service.HasStatus || service.Status == 1) &&
+                (service.Data.IsEmpty || (service.Data[0] & 1) != 0);
+            if (!enabled) break;
+        }
+        _clipboardAvailable = matches && enabled;
         _capabilityQuery?.TrySetResult();
         if (!_clipboardAvailable) _clipboard?.Disable();
     }
 
-    internal async Task SyncClipboardAsync(IAsyncEnumerable<string> outgoing,
-        Func<string, CancellationToken, Task> received, Action ready, CancellationToken token)
+    internal Task SyncClipboardAsync(IAsyncEnumerable<string> outgoing,
+        Func<string, CancellationToken, Task> received, Action ready, CancellationToken token) =>
+        SyncClipboardAsync(default, outgoing.Select(text => new ClipboardContent(text)),
+            () => (content, ct) => received(content.Text!, ct), ready, token);
+
+    internal async Task SyncClipboardAsync(ClipboardOptions options, IAsyncEnumerable<ClipboardContent> outgoing,
+        Func<ClipboardWrite> prepareWrite, Action ready, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        if (_publishReceive || _account.DeviceType != XiaomiLyraProtocol.PcDeviceType ||
+            _networking?.Auth?.Complete != true || _networking.Closed.IsCancellationRequested ||
+            PeerFullId == _account.FullId)
+            throw new TransferDeviceUnavailableException();
         if (!_clipboardAvailable)
         {
             // 手机的开关可能在投屏或文件传输期间改变，再次启用时主动刷新服务列表。
@@ -43,15 +81,16 @@ internal sealed partial class XiaomiLyraClient
         }
 
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var link = new ClipboardLink(this, stop);
+        var link = new ClipboardLink(this, stop) { Images = options.Images };
         if (Interlocked.CompareExchange(ref _clipboard, link, null) != null)
             throw new InvalidOperationException("这台设备已在同步剪贴板。");
         try
         {
-            token.ThrowIfCancellationRequested();
+            stop.Token.ThrowIfCancellationRequested();
             if (!_clipboardAvailable) throw new ClipboardUnavailableException();
+            var manual = (outgoing as ClipboardOutbox)?.OpenManualQueue(stop.Token);
             ready();
-            await XiaomiClipboard.RunAsync(link, outgoing, received, stop.Token);
+            await XiaomiClipboard.RunAsync(link, options, outgoing, prepareWrite, stop.Token, manual);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested && !token.IsCancellationRequested)
         {
@@ -59,6 +98,7 @@ internal sealed partial class XiaomiLyraClient
         }
         finally
         {
+            await stop.CancelAsync();
             _clipboard = null;
             link.Topics.Writer.TryComplete();
             link.Requests.Writer.TryComplete();
@@ -67,6 +107,7 @@ internal sealed partial class XiaomiLyraClient
 
     private sealed class ClipboardLink(XiaomiLyraClient client, CancellationTokenSource stop) : IXiaomiClipboardLink
     {
+        internal bool Images { get; init; }
         internal Channel<LogicalDecoded> Requests { get; } = Channel.CreateBounded<LogicalDecoded>(4);
         internal Channel<IReadOnlyList<Advertisement>> Topics { get; } =
             Channel.CreateBounded<IReadOnlyList<Advertisement>>(new BoundedChannelOptions(16)
@@ -82,8 +123,14 @@ internal sealed partial class XiaomiLyraClient
             catch (ObjectDisposedException) { }
         }
 
-        public Task SendTopicAsync(byte[] frame, CancellationToken cancellationToken) =>
-            client.SendNetworkingAsync(1, frame, cancellationToken);
+        public Task SendTopicAsync(byte[] frame, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (client._clipboard != this || !client._clipboardAvailable ||
+                client._networking?.Auth?.Complete != true || client._networking.Closed.IsCancellationRequested)
+                throw new ClipboardUnavailableException();
+            return client.SendNetworkingAsync(1, frame, cancellationToken);
+        }
 
         public Task<IReadOnlyList<Advertisement>> ReceiveTopicAsync(CancellationToken cancellationToken) =>
             Topics.Reader.ReadAsync(cancellationToken).AsTask();

@@ -7,7 +7,7 @@ using OhMyHyperConnect.Core.Devices;
 
 namespace OhMyHyperConnect.Devices;
 
-internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
+internal sealed partial class WindowsTextClipboard : IContentClipboard, IDisposable
 {
     private const int MaxTextBytes = ITextClipboard.MaxTextBytes;
     private const uint CfUnicodeText = 13;
@@ -21,8 +21,9 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
     private readonly DispatcherQueue _dispatcher;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _writes = new(1, 1);
+    private readonly SemaphoreSlim _reads = new(1, 1);
 
-    private readonly List<(Action<string> Handler, uint Baseline)> _subscribers = [];
+    private readonly List<Subscription> _subscribers = [];
     private CancellationTokenSource? _read;
     private GCHandle _listener;
     private nint _window;
@@ -34,42 +35,85 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
     {
         add
         {
-            ObjectDisposedException.ThrowIf(_lifetime.IsCancellationRequested, this);
-            if (value == null) return;
-            bool first = _subscribers.Count == 0;
-            if (first) StartListening();
-
-            // 参考 HyperClix 37d8b46 (MIT)，crates/hyperclixd/src/clipboard/native.rs 的启用与回声处理。
-            // 新订阅者也要跳过已在读取、尚未分发的内容。
-            var baseline = GetClipboardSequenceNumber();
-            if (first) _sequence = baseline;
-            _subscribers.Add((value, baseline));
+            if (value != null) AddSubscription(default, content => value(content.Text!), value);
         }
         remove
         {
-            int index = _subscribers.FindLastIndex(item => item.Handler == value);
-            if (index < 0) return;
-            _subscribers.RemoveAt(index);
-            if (_subscribers.Count == 0) StopListening();
+            if (value != null) _subscribers.FindLast(item => item.TextHandler == value)?.Dispose();
         }
     }
 
-    public async Task SetTextAsync(string text, CancellationToken cancellationToken)
+    public IDisposable Subscribe(ClipboardOptions options, Action<ClipboardContent> copied) =>
+        AddSubscription(options, copied, null);
+
+    private Subscription AddSubscription(ClipboardOptions options, Action<ClipboardContent> copied,
+        Action<string>? textHandler)
+    {
+        ObjectDisposedException.ThrowIf(_lifetime.IsCancellationRequested, this);
+        if (options.Images) _ = _formats.Value.Png.Value;
+        if (options.Html) _ = _formats.Value.Html.Value;
+        if (_subscribers.Count == 0)
+        {
+            StartListening();
+            _sequence = GetClipboardSequenceNumber();
+        }
+
+        // 新订阅者跳过启用前以及已经在读取、尚未分发的内容。
+        var subscription = new Subscription(this, options, copied, textHandler, GetClipboardSequenceNumber());
+        _subscribers.Add(subscription);
+        return subscription;
+    }
+
+    private sealed class Subscription(WindowsTextClipboard owner, ClipboardOptions options,
+        Action<ClipboardContent> copied, Action<string>? textHandler, uint baseline) : IDisposable
+    {
+        internal ClipboardOptions Options { get; } = options;
+        internal Action<string>? TextHandler { get; } = textHandler;
+        internal bool Accepts(uint sequence) => baseline != sequence;
+
+        internal void Notify(uint sequence, uint rendered, ClipboardContent content)
+        {
+            if (baseline != sequence && baseline != rendered && owner._subscribers.Contains(this) &&
+                content.For(Options) is { } allowed) copied(allowed);
+        }
+
+        public void Dispose()
+        {
+            if (!owner._subscribers.Remove(this)) return;
+            if (owner._subscribers.Count == 0) owner.StopListening();
+            else if (Options.Images && !owner._subscribers.Any(item => item.Options.Images) ||
+                     Options.Html && !owner._subscribers.Any(item => item.Options.Html))
+            {
+                // 撤回高权限格式时，只为这次复制前已订阅的其他设备补读尚未分发的内容。
+                if (owner.CancelRead() && owner._sequence == GetClipboardSequenceNumber())
+                    owner.StartRead(owner._sequence);
+            }
+        }
+    }
+
+    public Task SetTextAsync(string text, CancellationToken cancellationToken) =>
+        SetContentAsync(new ClipboardContent(text), GetClipboardSequenceNumber(), cancellationToken);
+
+    public ClipboardWrite PrepareWrite()
+    {
+        // 只记序号。即使用户新复制的是禁止共享的内容，也能阻止旧请求覆盖它。
+        var sequence = GetClipboardSequenceNumber();
+        return (content, token) => SetContentAsync(content, sequence, token);
+    }
+
+    private async Task SetContentAsync(ClipboardContent content, uint sequence, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(_lifetime.IsCancellationRequested, this);
-        if (!IsValidText(text))
-        {
-            throw new ArgumentException("剪贴板文本无效或超过 60 KiB。", nameof(text));
-        }
-
+        if (content.Text != null && !IsValidText(content.Text))
+            throw new ArgumentException("剪贴板文本无效或超过 60 KiB。", nameof(content));
         using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
         var token = request.Token;
         await _writes.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            CancelRead();
-            await Task.Run(() => WriteText(text, token), token).ConfigureAwait(false);
+            if (sequence != GetClipboardSequenceNumber()) return;
+            await Task.Run(() => WriteContentAsync(content, sequence, token), token).ConfigureAwait(false);
         }
         finally
         {
@@ -127,55 +171,91 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
         if (sequence == _sequence) return;
         _sequence = sequence;
         CancelRead();
-        if (sequence == 0) return;
+        StartRead(sequence);
+    }
 
+    private void StartRead(uint sequence)
+    {
+        if (sequence == 0) return;
+        var subscribers = _subscribers.Where(item => item.Accepts(sequence)).ToArray();
+        if (subscribers.Length == 0) return;
         var request = new CancellationTokenSource();
         var token = request.Token;
         Volatile.Write(ref _read, request);
-        _ = Task.Run(() => ReadAndNotify(sequence, token), token);
+        _ = Task.Run(() => ReadAndNotifyAsync(sequence, subscribers, request, token), token);
     }
 
-    private void CancelRead()
+    private bool CancelRead()
     {
         var request = Interlocked.Exchange(ref _read, null);
-        request?.Cancel();
-        request?.Dispose();
+        if (request == null) return false;
+        request.Cancel();
+        request.Dispose();
+        return true;
     }
 
-    private void ReadAndNotify(uint sequence, CancellationToken token)
+    private async Task ReadAndNotifyAsync(uint sequence, Subscription[] subscribers,
+        CancellationTokenSource request, CancellationToken token)
     {
-        if (!TryOpen(0, token)) return;
-        string? text;
-        uint renderedSequence;
+        await _reads.WaitAsync(token).ConfigureAwait(false);
+        var queued = false;
         try
         {
-            if (token.IsCancellationRequested || sequence != GetClipboardSequenceNumber()) return;
-            if (!CanShareText(token)) return;
+            var options = new ClipboardOptions(subscribers.Any(item => item.Options.Images),
+                subscribers.Any(item => item.Options.Html));
+            if (ReadSnapshot(sequence, options, token) is not { } snapshot) return;
+            var (rendered, text, html, image) = snapshot;
+            if (rendered == 0 || token.IsCancellationRequested) return;
+            var fragment = html == null ? null : StaticHtml(html);
+            var png = image == null ? null : await EncodePngAsync(image, token);
+            if (text == null && fragment == null && png == null) return;
+            if (token.IsCancellationRequested) return;
+            var content = new ClipboardContent(text, fragment, png);
+            queued = _dispatcher.TryEnqueue(() =>
+            {
+                // 分发前先结束本次读取，回调内取消订阅也不会重放已送达的文本。
+                if (!FinishRead() || rendered != GetClipboardSequenceNumber()) return;
+                _sequence = rendered;
+                foreach (var subscriber in subscribers) subscriber.Notify(sequence, rendered, content);
+            });
+        }
+        finally
+        {
+            _reads.Release();
+            if (!queued) FinishRead();
+        }
 
-            text = ReadData(CfUnicodeText, ReadUnicodeText, token);
-            // 延迟呈现可能改变序号。在关闭剪贴板之前取得实际读到的版本。
-            renderedSequence = GetClipboardSequenceNumber();
-            if (renderedSequence != sequence && !CanShareText(token)) return;
+        bool FinishRead()
+        {
+            if (Interlocked.CompareExchange(ref _read, null, request) != request) return false;
+            request.Dispose();
+            return true;
+        }
+    }
+
+    private (uint Sequence, string? Text, string? Html, byte[]? Image)? ReadSnapshot(
+        uint sequence, ClipboardOptions options, CancellationToken token)
+    {
+        if (!TryOpen(0, token)) return null;
+        try
+        {
+            if (sequence != GetClipboardSequenceNumber() || !CanShare(token)) return null;
+            var text = IsClipboardFormatAvailable(CfUnicodeText) ? ReadData(CfUnicodeText, ReadUnicodeText, token) : null;
+            var html = options.Html && IsClipboardFormatAvailable(_formats.Value.Html.Value)
+                ? ReadData(_formats.Value.Html.Value, ReadHtml, token) : null;
+            var image = options.Images ? ReadImage(token) : null;
+            // 延迟呈现可能添加保密标记或改变序号。先复核，再关剪贴板做耗时的编解码。
+            if (!CanShare(token)) return null;
+            return (GetClipboardSequenceNumber(), text, html, image);
         }
         finally
         {
             CloseClipboard();
         }
-
-        if (text == null || renderedSequence == 0 || token.IsCancellationRequested) return;
-        _dispatcher.TryEnqueue(() =>
-        {
-            if (token.IsCancellationRequested || renderedSequence != GetClipboardSequenceNumber()) return;
-            _sequence = renderedSequence;
-            foreach (var (handler, baseline) in _subscribers.ToArray())
-            {
-                if (baseline != sequence && baseline != renderedSequence) handler(text);
-            }
-        });
     }
 
-    private bool CanShareText(CancellationToken token) =>
-        IsClipboardFormatAvailable(CfUnicodeText) && !IsClipboardFormatAvailable(CfHDrop) &&
+    private bool CanShare(CancellationToken token) =>
+        !IsClipboardFormatAvailable(CfHDrop) &&
         !IsClipboardFormatAvailable(_formats.Value.Exclude) && !IsClipboardFormatAvailable(_formats.Value.Ignore) &&
         AllowsSharing(_formats.Value.Cloud, token) && AllowsSharing(_formats.Value.History, token);
 
@@ -228,11 +308,33 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
         }
     }
 
-    private void WriteText(string text, CancellationToken token)
+    private async Task WriteContentAsync(ClipboardContent content, uint sequence, CancellationToken token)
+    {
+        if (!content.Image.IsEmpty)
+        {
+            if (content.Image.Length > ClipboardContent.MaxImageBytes) return;
+            var image = await DecodeImageAsync(content.Image, token);
+            if (image == null) return;
+            using var bitmap = new ClipboardBuffer(image.Pixels, image.DibHeader());
+            Publish(sequence, token, () => bitmap.Publish(CfDibV5));
+            return;
+        }
+        var (text, html) = FormatText(content);
+        if (text == null && html == null) return;
+        using var plain = text == null ? null : new ClipboardBuffer(Encoding.Unicode.GetBytes(text + '\0'));
+        using var rich = html == null ? null : new ClipboardBuffer(Utf8.GetBytes(html + '\0'));
+        var format = rich == null ? 0u : _formats.Value.Html.Value;
+        Publish(sequence, token, () =>
+        {
+            plain?.Publish(CfUnicodeText);
+            rich?.Publish(format);
+        });
+    }
+
+    private void Publish(uint sequence, CancellationToken token, Action publish)
     {
         var exclude = _formats.Value.Exclude;
         using var marker = new ClipboardBuffer(new byte[sizeof(int)]);
-        using var content = new ClipboardBuffer(Encoding.Unicode.GetBytes(text + '\0'));
         // 写入需要非空的所有者窗口。由当前工作线程创建和销毁，独立于 UI 的订阅寿命。
         var owner = CreateMessageWindow();
         try
@@ -241,10 +343,14 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
             try
             {
                 token.ThrowIfCancellationRequested();
+                // 解码或等待剪贴板期间发生了更新，不能再覆盖用户刚复制的内容。
+                if (sequence != GetClipboardSequenceNumber()) return;
+                CancelRead();
+                token.ThrowIfCancellationRequested();
                 if (!EmptyClipboard()) throw new Win32Exception();
                 // 清空后须完成写入。先放排除标记，阻止本机回传和 Windows 再次同步。
                 marker.Publish(exclude);
-                content.Publish(CfUnicodeText);
+                publish();
             }
             finally
             {
@@ -271,17 +377,19 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
 
     private sealed class ClipboardBuffer : SafeHandleZeroOrMinusOneIsInvalid
     {
-        public ClipboardBuffer(byte[] bytes) : base(ownsHandle: true)
+        public ClipboardBuffer(byte[] bytes, byte[]? header = null) : base(ownsHandle: true)
         {
             const uint GmemMoveable = 0x0002;
             const uint GmemZeroInit = 0x0040;
-            SetHandle(GlobalAlloc(GmemMoveable | GmemZeroInit, (nuint)bytes.Length));
+            var offset = header?.Length ?? 0;
+            SetHandle(GlobalAlloc(GmemMoveable | GmemZeroInit, (nuint)(offset + bytes.Length)));
             if (IsInvalid) throw new Win32Exception();
             var pointer = GlobalLock(handle);
             if (pointer == 0) throw new Win32Exception();
             try
             {
-                Marshal.Copy(bytes, 0, pointer, bytes.Length);
+                if (header != null) Marshal.Copy(header, 0, pointer, offset);
+                Marshal.Copy(bytes, 0, pointer + offset, bytes.Length);
             }
             finally
             {
@@ -312,6 +420,8 @@ internal sealed class WindowsTextClipboard : ITextClipboard, IDisposable
         internal uint Ignore { get; } = RegisterFormat("Clipboard Viewer Ignore");
         internal uint History { get; } = RegisterFormat("CanIncludeInClipboardHistory");
         internal uint Cloud { get; } = RegisterFormat("CanUploadToCloudClipboard");
+        internal Lazy<uint> Png { get; } = new(() => RegisterFormat("PNG"));
+        internal Lazy<uint> Html { get; } = new(() => RegisterFormat("HTML Format"));
     }
 
     private static uint RegisterFormat(string name)

@@ -36,6 +36,9 @@ public sealed class DeviceCatalog
     public void SetClipboardEnabled(string stableId, bool enabled) =>
         UpdatePreference(stableId, device => device with { ClipboardEnabled = enabled });
 
+    public void SetClipboardFormats(string stableId, ClipboardOptions formats) =>
+        UpdatePreference(stableId, device => device with { ClipboardFormats = formats });
+
     public void SetNotifications(string stableId, bool enabled, IReadOnlyList<string> packages)
     {
         var selection = NotificationApps.CopyValid(packages);
