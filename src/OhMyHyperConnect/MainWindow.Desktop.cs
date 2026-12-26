@@ -95,7 +95,7 @@ public sealed partial class MainWindow
         return TrayIcon.Create(WinRT.Interop.WindowNative.GetWindowHandle(this),
             command => dispatcher.TryEnqueue(() => HandleTrayCommand(command)),
             () => new TrayMenuState(ViewModel.DeviceCards.Any(card => card.IsLocalRinging),
-                CanOpenDropPanel ? IsDropPanelOpen : null));
+                CanOpenDropPanel ? IsDropPanelOpen : null, ViewModel.CanChangeLanState ? ViewModel.IsLanPaused : null));
     }
 
     private void HandleTrayCommand(TrayCommand command)
@@ -114,6 +114,11 @@ public sealed partial class MainWindow
         if (command is TrayCommand.OpenDropPanel or TrayCommand.CloseDropPanel)
         {
             if (CanOpenDropPanel) _settings.DropPanel.IsOn = command == TrayCommand.OpenDropPanel;
+            return;
+        }
+        if (command is TrayCommand.PauseLan or TrayCommand.ResumeLan)
+        {
+            _ = ChangeLanStateAsync(command == TrayCommand.PauseLan);
             return;
         }
         if (command == TrayCommand.ReceiveFolder && ViewModel.CanUseReceiveFolder)
@@ -150,6 +155,39 @@ public sealed partial class MainWindow
         if (target == null) return;
         if (ReferenceEquals(_navigation.SelectedItem, target)) ShowPage(target);
         else _navigation.SelectedItem = target;
+    }
+
+    private async Task ChangeLanStateAsync(bool pause)
+    {
+        if (_closing || _dialogGate.CurrentCount == 0) return;
+        var token = _lifetime.Token;
+        var apply = ViewModel.PrepareLanChange(pause, token);
+        if (apply == null) return;
+        try
+        {
+            if (pause)
+            {
+                BringToFront();
+                var dialog = new ContentDialog
+                {
+                    Title = "暂停局域网互联？",
+                    Content = "将断开所有设备，结束投屏和相机预览，暂停剪贴板及通知同步，并取消正在进行的文件传输。登录状态、待发清单和传输记录会保留。",
+                    PrimaryButtonText = "暂停",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Close
+                };
+                if (await ShowDialogAsync(dialog, token) != ContentDialogResult.Primary) return;
+            }
+            await apply();
+            if (!_closing && !pause && ViewModel.IsLanPaused) BringToFront();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_closing) return;
+            BringToFront();
+            ViewModel.Error = "无法更改局域网互联状态，请重试。";
+        }
     }
 
     private async void CloseToTray_Toggled(object sender, RoutedEventArgs args)

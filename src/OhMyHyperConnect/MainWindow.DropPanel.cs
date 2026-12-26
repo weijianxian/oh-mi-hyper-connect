@@ -65,6 +65,7 @@ public sealed partial class MainWindow
         }
         if (args.PropertyName == nameof(ViewModel.DeviceCards) && _dropPanel != null)
             BindDropPanelDevices();
+        if (args.PropertyName == nameof(ViewModel.LanStatus)) UpdateDropPanel();
     }
 
     private void BindDropPanelDevices()
@@ -88,10 +89,11 @@ public sealed partial class MainWindow
 
     private string? DropPanelUnavailable()
     {
+        if (ViewModel.IsLanPaused) return "互联已暂停";
         if (!_pendingCard.IsEnabled) return "正在处理文件";
         if (!CanOpenDropPanel || ViewModel.DeviceCards.Count == 0) return "等待设备连接";
-        return ViewModel.DeviceCards.Any(card => card.Sender.CanEditFiles && card.Sender.Target is { } target &&
-            target.Id == card.Device.Id && target.StableId == card.Device.StableId) ? null : "设备正忙";
+        return ViewModel.DeviceCards.Any(card => card.Sender.CanEditFiles &&
+            card.Device.IsSameConnection(card.Sender.Target)) ? null : "设备正忙";
     }
 
     private Task SelectFromDropPanel(DragEventArgs drop)

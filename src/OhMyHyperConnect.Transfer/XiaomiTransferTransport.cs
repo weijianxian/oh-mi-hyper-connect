@@ -24,10 +24,20 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
         CancellationToken cancellationToken, ChannelReader<ScreenInput>? input = null) =>
         UseDeviceAsync(device, (client, token) => client.MirrorScreenAsync(display, token, input), cancellationToken);
 
-    public async Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken)
+    public Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken) =>
+        DiscoverAsync([], cancellationToken);
+
+    public async Task<IReadOnlyList<TransferDevice>> DiscoverAsync(IReadOnlyList<RememberedDevice> remembered,
+        CancellationToken cancellationToken)
     {
-        var endpoints = await XiaomiLyraDiscovery.DiscoverAsync(TimeSpan.FromSeconds(4), cancellationToken);
-        return endpoints.Select(item => new TransferDevice($"{item.Ip}:{item.Port}", item.Name.Trim())).ToArray();
+        var adapterId = await account.LoadLanAdapterIdAsync(cancellationToken);
+        var endpoints = await XiaomiLyraDiscovery.DiscoverAsync(TimeSpan.FromSeconds(4), cancellationToken, adapterId);
+        // 用户在查询期间切换网卡时，旧结果不能再触发新的接收监听。
+        var current = await account.LoadLanAdapterIdAsync(cancellationToken);
+        if (!string.Equals(adapterId, current, StringComparison.OrdinalIgnoreCase)) return [];
+        var candidates = XiaomiLyraDiscovery.Candidates(endpoints, remembered, adapterId);
+        MediaTrace.Log.Packet($"Discovery mdns={endpoints.Count} cached={candidates.Count - endpoints.Count}");
+        return candidates;
     }
 
     public async Task SendAsync(
@@ -62,14 +72,17 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
             var endpoint = GetEndpoint(device.Id);
             using var identity = await account.OpenAsync(receive: true, cancellationToken);
             var localName = await account.LoadDeviceNameAsync(cancellationToken);
+            var adapterId = await account.LoadLanAdapterIdAsync(cancellationToken);
             await using var client = await XiaomiLyraClient.ConnectAsync(
-                identity, endpoint, localName.DisplayName, cancellationToken, publishReceive: true);
+                identity, endpoint, localName.DisplayName, cancellationToken, publishReceive: true, adapterId: adapterId,
+                reconnect: device.ReconnectHint == null ? null : device);
             var name = string.IsNullOrWhiteSpace(client.PeerName) ? device.Name : client.PeerName;
             if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl)) name = "小米设备";
             TrackDeviceStatus(client);
             authenticated(new TransferDevice($"{endpoint}/{client.PeerFullId}", name)
             {
-                StableId = client.PeerFullId
+                StableId = client.PeerFullId,
+                ReconnectHint = client.ReconnectHint
             });
             return await client.ReceiveBatchAsync(confirm, report, cancellationToken);
         }

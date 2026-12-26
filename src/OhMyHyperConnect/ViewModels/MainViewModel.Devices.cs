@@ -45,6 +45,7 @@ public sealed partial class MainViewModel
     {
         get
         {
+            if (LanStatus is { } status) return status;
             if (IsDeviceConnected) return "已连接";
             if (IsDeviceConnecting) return "正在连接";
             if (!IsDeviceOffline) return string.Empty;
@@ -56,6 +57,7 @@ public sealed partial class MainViewModel
     {
         if (!IsSignedIn || stableId == CurrentDeviceId || !DeviceChoices.Any(item => item.StableId == stableId))
             return;
+        DiagnosticLog.Info("Device", "切换当前设备。");
         UpdateDeviceSelection(stableId);
     }
 
@@ -182,6 +184,7 @@ public sealed partial class MainViewModel
     {
         var previous = _catalog.Snapshot;
         _catalog.Update(Devices, selectedId);
+        _session?.UpdateReconnectDevices(_catalog.Snapshot);
         var selected = DeviceCards.FirstOrDefault(card => card.Device.StableId == CurrentDeviceId);
         if (CurrentDevice != selected)
         {

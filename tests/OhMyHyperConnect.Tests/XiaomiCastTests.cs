@@ -10,6 +10,23 @@ public sealed class XiaomiCastTests
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(8);
 
     [TestMethod]
+    [DataRow(4, true, "0D40186000", 160)]
+    [DataRow(4, false, "", 128)]
+    [DataRow(21, true, "", 128)]
+    public void OnlyWirelessPcAdvertisesWifiInThePhysicalLanHandshake(int deviceType, bool wireless,
+        string wifiProto, int supportedMedium)
+    {
+        var frame = XiaomiLyraProtocol.EncodePhysicalSync("电脑", "12345678", "test", (uint)deviceType,
+            XiaomiLyraProtocol.MediumLan, 1, wireless);
+        var sync = XiaomiLyraProtocol.DecodePhysical(frame).SyncRequest!;
+        Assert.AreEqual(128UL, sync.Medium);
+        Assert.AreEqual(sync.Medium, sync.MediumDup);
+        Assert.AreEqual((ulong)supportedMedium, sync.Device.SupportedMedium);
+        Assert.AreEqual(wifiProto.Length != 0, sync.Device.HasWifiProto);
+        Assert.AreEqual(wifiProto, Convert.ToHexString(sync.Device.WifiProto.Span));
+    }
+
+    [TestMethod]
     [DataRow(ScreenKey.Back, "040A000000082A1A04080418012801", "0408000000082A1A0208042801")]
     [DataRow(ScreenKey.Home, "040A000000082A1A04080318012801", "0408000000082A1A0208032801")]
     [DataRow(ScreenKey.RecentApps, "040B000000082A1A0508BB0118012801", "0409000000082A1A0308BB012801")]

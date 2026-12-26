@@ -16,6 +16,10 @@ public interface ITransferTransport
     /// <summary>发现结果是未经认证的端点，仅用于建立接收监听。</summary>
     Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken);
 
+    /// <summary>缓存只补充本轮未广播的候选。支持重连的适配器须重新核对网络和证书身份。</summary>
+    Task<IReadOnlyList<TransferDevice>> DiscoverAsync(IReadOnlyList<RememberedDevice> remembered,
+        CancellationToken cancellationToken) => DiscoverAsync(cancellationToken);
+
     Task SendAsync(
         TransferDevice device,
         IReadOnlyList<string> paths,

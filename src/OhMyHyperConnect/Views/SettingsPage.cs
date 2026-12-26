@@ -12,6 +12,7 @@ internal sealed class SettingsPage
     internal ScrollViewer View { get; }
     internal Button SignInButton { get; }
     internal Button SignOutButton { get; }
+    internal Button ChangeLanState { get; }
     internal ToggleSwitch CloseToTray { get; } = new() { MinWidth = 0, OnContent = "", OffContent = "" };
     internal ToggleSwitch StartAtLogin { get; } = ShortcutToggle();
     internal ToggleSwitch SendTo { get; } = ShortcutToggle();
@@ -19,11 +20,20 @@ internal sealed class SettingsPage
     internal StackPanel SystemSettings { get; }
 
     internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder,
-        RoutedEventHandler changeFolder, UpdateSetting updates, DeviceNameSetting deviceName)
+        RoutedEventHandler changeFolder, UpdateSetting updates, DeviceNameSetting deviceName, LanAdapterSetting lanAdapter)
     {
         SignInButton = AccountView.SignIn(account).VisibleWhen(model, nameof(model.IsSignedOut));
         SignOutButton = new Button { Content = "退出登录" }.OnClick(account)
             .VisibleWhen(model, nameof(model.IsSignedIn));
+        ChangeLanState = new Button().Bind(ContentControl.ContentProperty, model, nameof(model.LanAction))
+            .Bind(Control.IsEnabledProperty, model, nameof(model.CanChangeLanState));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(ChangeLanState, "局域网互联");
+        var lan = Card(Columns(16, [Auto, Star, Auto],
+            Glyph("\uE968", 22),
+            Stack(2, Heading("局域网互联"),
+                Detail().Bind(TextBlock.TextProperty, model, nameof(model.LanStatus))
+                    .VisibleWhen(model, nameof(model.IsLanPaused))).Centered(),
+            ChangeLanState.Centered())).VisibleWhen(model, nameof(model.IsSignedIn));
         var identity = Card(Columns(16, [Auto, Star, Auto],
             AccountView.Avatar(model, 40),
             AccountView.Identity(model),
@@ -70,8 +80,8 @@ internal sealed class SettingsPage
             ToggleSetting("\uE768", "登录 Windows 时启动", StartAtLogin),
             ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo));
         View = Page(Stack(24,
-            Stack(8, Heading("账号和设备"), Stack(4, identity, deviceName.View)),
-            Stack(8, Heading("文件互传"), Stack(4, folder, separateFolders, autoReceive)),
+            Stack(8, Heading("账号和设备"), Stack(4, identity, deviceName.View, lan)),
+            Stack(8, Heading("文件互传"), Stack(4, folder, separateFolders, autoReceive, lanAdapter.View)),
             Stack(8, Heading("系统"), SystemSettings),
             Stack(8, Heading("关于"), Stack(4, about, updates.View))));
     }

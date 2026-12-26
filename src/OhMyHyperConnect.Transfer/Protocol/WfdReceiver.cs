@@ -29,6 +29,7 @@ internal static class WfdReceiver
         WfdSession? session = null;
         try
         {
+            XiaomiLyraDiscovery.VerifyRoute(localIp, peerIp);
             MediaTrace.Log.Packet($"WFD connect port={port} camera={cameraVideoFormats != null}");
             deadline.CancelAfter(ConnectTimeout);
             await client.ConnectAsync(peer, deadline.Token).ConfigureAwait(false);

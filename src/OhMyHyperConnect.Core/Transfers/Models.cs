@@ -1,9 +1,27 @@
 namespace OhMyHyperConnect.Core.Transfers;
 
+/// <summary>上次认证时的局域网端点与本机网络信息。重连时仍须核对网络并重新认证设备。</summary>
+public sealed record DeviceReconnectHint(string Address, int Port, string AdapterId, string LocalAddress,
+    int PrefixLength, string Gateway, DateTimeOffset VerifiedAt);
+
 public sealed record TransferDevice(string Id, string Name)
 {
     // 连接标识 Id 可以随网络变化。认证适配器单独提供跨端点的设备身份。
     public string StableId { get; init; } = Id;
+    public DeviceReconnectHint? ReconnectHint { get; init; }
+
+    // 代次只属于会话发布的在线快照。设备名称可在同一次连接中变化。
+    internal Guid ConnectionGeneration { get; init; }
+
+    public bool IsSameConnection(TransferDevice? other) =>
+        other != null && Id == other.Id && StableId == other.StableId &&
+        ConnectionGeneration == other.ConnectionGeneration;
+
+    // 保留设备描述原有的值相等语义，绑定在线操作时显式比较连接。
+    public bool Equals(TransferDevice? other) =>
+        other != null && Id == other.Id && StableId == other.StableId && Name == other.Name;
+
+    public override int GetHashCode() => HashCode.Combine(Id, StableId, Name);
 }
 public sealed record TransferFile(string Name, long Size);
 

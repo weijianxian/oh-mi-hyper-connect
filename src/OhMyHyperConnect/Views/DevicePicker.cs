@@ -65,7 +65,7 @@ internal static class DevicePicker
         {
             var name = names.GetValueOrDefault(device.StableId, device.Name);
             var connected = online.Contains(device.StableId);
-            var status = connected ? "已连接" : model.IsDiscovering ? "查找中" : "离线";
+            var status = model.IsLanPaused ? "已暂停" : connected ? "已连接" : model.IsDiscovering ? "查找中" : "离线";
             var description = $"{name}，{status}";
             if (device.PreferredRecipient) description += "，常用发送设备";
             var option = new RadioMenuFlyoutItem

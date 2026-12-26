@@ -196,7 +196,8 @@ public sealed partial class MainWindow
             }
         }
         token.ThrowIfCancellationRequested();
-        if (selected.Length == 0 || _closing || !ViewModel.IsSignedIn || ViewModel.IsChangingAccount) return false;
+        if (selected.Length == 0 || _closing || !ViewModel.IsSignedIn || ViewModel.IsChangingAccount ||
+            ViewModel.IsLanPaused) return false;
         if (history?.IsCurrent == false || (source != null && !SameConnection(source)) || !selected.All(SameConnection))
         {
             ViewModel.Error = "传输记录或设备连接已变化，请重新选择。";
@@ -209,10 +210,8 @@ public sealed partial class MainWindow
 
         bool SameConnection(DeviceViewModel device)
         {
-            if (!offered.TryGetValue(device, out var previous)) return false;
-            return ViewModel.DeviceCards.Contains(device) && device.Device.Id == previous.Id &&
-                device.Device.StableId == previous.StableId && device.Sender.Target is { } target &&
-                target.Id == previous.Id && target.StableId == previous.StableId;
+            return offered.TryGetValue(device, out var previous) && ViewModel.DeviceCards.Contains(device) &&
+                previous.IsSameConnection(device.Device) && previous.IsSameConnection(device.Sender.Target);
         }
 
         void HistoryChanged()

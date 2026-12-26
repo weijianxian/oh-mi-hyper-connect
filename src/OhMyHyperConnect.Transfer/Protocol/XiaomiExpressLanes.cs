@@ -23,6 +23,8 @@ internal sealed class XiaomiExpressLanes : IAsyncDisposable
         IPAddress localIp, IPAddress peerIp, ushort port, int count,
         byte[] key, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        XiaomiLyraDiscovery.VerifyRoute(localIp, peerIp);
         var clients = new List<TcpClient>(count);
         try
         {
@@ -97,6 +99,7 @@ internal sealed class XiaomiExpressReceiveLanes : IAsyncDisposable
     internal static XiaomiExpressReceiveLanes Bind(
         IPAddress localIp, IPAddress peerIp, byte[] key, int count)
     {
+        XiaomiLyraDiscovery.VerifyRoute(localIp, peerIp);
         var listener = new TcpListener(localIp, 0);
         listener.Start(16);
         return new XiaomiExpressReceiveLanes(listener, peerIp, key, count);

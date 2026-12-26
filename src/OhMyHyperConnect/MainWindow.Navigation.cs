@@ -24,6 +24,7 @@ public sealed partial class MainWindow
     private readonly TextBlock _pageTitle = Heading("文件互传", AutomationHeadingLevel.Level1);
     private readonly TextBlock _folderLabel = new() { Text = "打开接收文件夹" };
     private readonly Button _refreshButton;
+    private readonly Grid _deviceActions = new();
     private readonly Button _openFolderButton = new();
     private readonly Button _toggle = new()
     {
@@ -114,10 +115,13 @@ public sealed partial class MainWindow
         _openFolderButton.OnClick(OpenFolder_Click).Named("打开接收文件夹")
             .Bind(Control.IsEnabledProperty, ViewModel, nameof(ViewModel.CanUseReceiveFolder))
             .Bind(ToolTipService.ToolTipProperty, ViewModel, nameof(ViewModel.Destination));
-        var refresh = new Grid { Children = { _refreshButton } }
-            .VisibleWhen(ViewModel, nameof(ViewModel.IsSignedIn));
+        _deviceActions.Children.Add(_refreshButton.VisibleWhen(ViewModel, nameof(ViewModel.CanRefreshDevices)));
+        _deviceActions.Children.Add(new Button { Content = "恢复互联" }.Named("恢复局域网互联")
+            .VisibleWhen(ViewModel, nameof(ViewModel.IsLanPaused))
+            .Bind(Control.IsEnabledProperty, ViewModel, nameof(ViewModel.CanChangeLanState))
+            .OnClick(async (_, _) => await ChangeLanStateAsync(pause: false)));
         var title = new Grid { Children = { Columns(0, [Auto, Star], HistoryBackButton(), _pageTitle), _devices.Title } };
-        var header = Columns(12, [Star, Auto], title, Inline(8, refresh, _openFolderButton, _cloudPage.Actions));
+        var header = Columns(12, [Star, Auto], title, Inline(8, _deviceActions, _openFolderButton, _cloudPage.Actions));
         header.Margin = new Thickness(0, 0, 0, 24);
         var error = new InfoBar { Margin = new Thickness(0, 0, 0, 12), Severity = InfoBarSeverity.Error }
             .Bind(InfoBar.MessageProperty, ViewModel, nameof(ViewModel.Error))
@@ -181,7 +185,7 @@ public sealed partial class MainWindow
         _history.Visibility = showHistory ? Visibility.Visible : Visibility.Collapsed;
         _cloudPage.Select(selected == _driveItem, selected.Tag as CloudService?);
         _settings.View.Visibility = selected == _settingsItem ? Visibility.Visible : Visibility.Collapsed;
-        _refreshButton.Visibility = selected == _devicesItem || showTransfer ? Visibility.Visible : Visibility.Collapsed;
+        _deviceActions.Visibility = selected == _devicesItem || showTransfer ? Visibility.Visible : Visibility.Collapsed;
         _openFolderButton.Visibility = selected == _transferItem ? Visibility.Visible : Visibility.Collapsed;
     }
 

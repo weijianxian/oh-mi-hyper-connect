@@ -1,32 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Adapted 2026-12-25 from GeekFusion/nekodrop 90d1c6c (app/client).
+using System.Buffers.Binary;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Text;
+using System.Text.Unicode;
 using Makaretu.Dns;
+using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
 /// <summary>Discovers Xiaomi HyperConnect endpoints through the Lyra mDNS service.</summary>
-internal static class XiaomiLyraDiscovery
+internal static partial class XiaomiLyraDiscovery
 {
     const string ServiceName = "_lyra-mdns._udp.local.";
     const string GenericServiceName = "_mi-connect._udp.local.";
 
     internal static async Task<IReadOnlyList<XiaomiLyraEndpoint>> DiscoverAsync(
-        TimeSpan timeout, CancellationToken cancellationToken = default)
+        TimeSpan timeout, CancellationToken cancellationToken = default, string? adapterId = null)
     {
-        var candidates = LocalCandidates();
-        if (candidates.Count == 0) return [];
+        cancellationToken.ThrowIfCancellationRequested();
+        var network = new LocalNetwork(adapterId);
+        if (network.InterfaceIds.Count == 0) return [];
 
         var found = new Dictionary<string, MutableEndpoint>(StringComparer.OrdinalIgnoreCase);
         var gate = new object();
-        // NetworkInterface instances are not a stable cross-enumeration key on
-        // Windows; select the same adapters by their persistent Id instead.
-        var interfaceIds = candidates.Select(candidate => candidate.Interface.Id)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         using var mdns = new MulticastService(
-            nics => nics.Where(nic => interfaceIds.Contains(nic.Id)))
+            nics => nics.Where(nic => network.InterfaceIds.Contains(nic.Id)))
         {
             UseIpv6 = false,
             IgnoreDuplicateMessages = false,
@@ -35,16 +34,20 @@ internal static class XiaomiLyraDiscovery
         {
             try
             {
-                lock (gate) Merge(args.Message, found);
+                if (cancellationToken.IsCancellationRequested ||
+                    args.RemoteEndPoint is not IPEndPoint sender || !network.IsLocalPeer(sender.Address)) return;
+                lock (gate) Merge(args.Message, found, network);
             }
             catch (FormatException) { /* Ignore malformed multicast records. */ }
         };
+        cancellationToken.ThrowIfCancellationRequested();
         mdns.Start();
         var deadline = DateTimeOffset.UtcNow + timeout;
         try
         {
             while (DateTimeOffset.UtcNow < deadline)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 mdns.SendQuery(new DomainName(ServiceName), DnsClass.IN, DnsType.PTR);
                 mdns.SendQuery(
                     new DomainName(GenericServiceName), DnsClass.IN, DnsType.PTR);
@@ -72,15 +75,19 @@ internal static class XiaomiLyraDiscovery
         }
         finally { mdns.Stop(); }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        // 查询期间网卡可能断开或续租。发布前按同一标识重新读取地址和系统路由。
+        var current = new LocalNetwork(adapterId);
         lock (gate)
         {
-            return found.Values
-                .Where(item => item.Port != 0 && item.Address is not null && item.AppData is not null)
-                .Select(item => item.Build())
-                .Where(item => item.DeviceType is not (4 or 14 or 21) &&
-                    !candidates.Any(local => local.Address == item.Ip) && FindLocalIp(item.Ip) is not null)
-                .DistinctBy(item => $"{item.Ip}:{item.Port}")
-                .ToArray();
+            var peers = found.Values.Where(item => item.Port != 0 && item.Address is not null &&
+                item.AppData is { DeviceType: not (4 or 14 or 21) }).ToArray();
+            var reachable = peers.Where(item => current.SourceFor(item.Address!) != null)
+                .Select(item => item.Build()).DistinctBy(item => (item.Ip, item.Port)).ToArray();
+            MediaTrace.Log.Packet($"Discovery adapters={current.InterfaceIds.Count} services={found.Count} complete={peers.Length} reachable={reachable.Length}");
+            if (adapterId != null && peers.Length > 0 && reachable.Length == 0)
+                throw new LanAdapterException("当前网络无法通过所选网卡连接设备，请检查系统路由或在设置中改为自动选择。");
+            return reachable;
         }
     }
 
@@ -91,33 +98,63 @@ internal static class XiaomiLyraDiscovery
 
     internal static XiaomiLyraAppData? ParseAppData(ReadOnlySpan<byte> encoded)
     {
+        // 部分 HyperOS 广播省略所有尾部填充。已有等号时交给标准解码器校验，避免修补错误填充。
+        var text = Encoding.ASCII.GetString(encoded).Trim();
+        if (!text.Contains('='))
+        {
+            int remainder = text.Count(c => !char.IsWhiteSpace(c)) % 4;
+            if (remainder == 1) return null;
+            if (remainder == 2) text += "==";
+            if (remainder == 3) text += "=";
+        }
         byte[] data;
-        try { data = Convert.FromBase64String(Encoding.ASCII.GetString(encoded).Trim()); }
+        try { data = Convert.FromBase64String(text); }
         catch (FormatException) { return null; }
         if (data.Length < 7) return null;
 
-        // Current Lyra advertisements use a fixed nine-byte envelope followed
-        // by (type, length, value) fields. Older builds used a compact flag
-        // header; keep that decoder as a fallback for older HyperOS versions.
-        var offset = data.Length >= 9 && data[1] == 0x41 ? 9 : 7;
-        if (offset == 7)
+        // v3 的扩展区内即使出现形似端口的字节也不能当作 TLV。
+        if (data[0] == 3)
+            return data.Length >= 10 ? ParseFields(data, 10 + data[9]) : null;
+
+        if (data[0] == 2 && data[1] == 0x41)
         {
-            int flags = data[0] << 8 | data[1];
-            foreach (var (bit, width) in new[] { (0, 2), (1, 2), (2, 3) })
-                if ((flags & 1 << bit) != 0) offset += width;
+            if (data.Length < 11) return null;
+            // 旧版的名称头 02 05 也可解释为 517 字节扩展。优先采用扩展后完整且带端口的 TLV 链。
+            int end = 11 + BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(9));
+            return ParseFields(data, end) ?? ParseFields(data, 9, requireLegacyStart: true);
         }
 
+        int offset = 7;
+        if ((data[1] & 1) != 0) offset += 2;
+        if ((data[1] & 2) != 0) offset += 2;
+        if ((data[1] & 4) != 0) offset += 3;
+        return ParseFields(data, offset);
+    }
+
+    static XiaomiLyraAppData? ParseFields(ReadOnlySpan<byte> data, int offset, bool requireLegacyStart = false)
+    {
         string name = "";
         int port = 0;
-        while (offset + 2 <= data.Length)
+        while (offset < data.Length)
         {
+            if (data.Length - offset < 2) return null;
             int kind = data[offset++];
             int length = data[offset++];
             if (offset + length > data.Length) return null;
-            var value = data.AsSpan(offset, length);
-            if (kind == 2) name = Encoding.UTF8.GetString(value);
-            if (kind == 10 && length >= 3 && (value[0] & 1) != 0)
+            var value = data.Slice(offset, length);
+            if (kind == 2)
+            {
+                name = Encoding.UTF8.GetString(value);
+                if (requireLegacyStart && (!Utf8.IsValid(value) || string.IsNullOrWhiteSpace(name) ||
+                    name.Any(char.IsControl))) return null;
+            }
+            else if (kind == 10 && length >= 3 && (value[0] & 1) != 0)
+            {
                 port = value[1] << 8 | value[2];
+                if (requireLegacyStart && port == 0) return null;
+            }
+            else if (requireLegacyStart) return null;
+            requireLegacyStart = false;
             offset += length;
         }
         return port is > 0 and <= ushort.MaxValue
@@ -125,43 +162,8 @@ internal static class XiaomiLyraDiscovery
             : null;
     }
 
-    internal static IPAddress? FindLocalIp(string remoteAddress)
-    {
-        if (!IPAddress.TryParse(remoteAddress, out var remote) ||
-            remote.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-            return null;
-        var peer = remote.GetAddressBytes();
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (nic.OperationalStatus != OperationalStatus.Up ||
-                IsVirtual(nic))
-                continue;
-            foreach (var address in nic.GetIPProperties().UnicastAddresses)
-            {
-                if (address.Address.AddressFamily !=
-                    System.Net.Sockets.AddressFamily.InterNetwork ||
-                    address.IPv4Mask is null)
-                    continue;
-                var local = address.Address.GetAddressBytes();
-                var mask = address.IPv4Mask.GetAddressBytes();
-                if (local.Length != 4 || mask.Length != 4) continue;
-                var same = true;
-                for (var i = 0; i < 4; i++)
-                {
-                    if ((local[i] & mask[i]) != (peer[i] & mask[i]))
-                    {
-                        same = false;
-                        break;
-                    }
-                }
-                if (same) return address.Address;
-            }
-        }
-        return null;
-    }
-
     static void Merge(
-        Message message, Dictionary<string, MutableEndpoint> found)
+        Message message, Dictionary<string, MutableEndpoint> found, LocalNetwork network)
     {
         var records = message.Answers
             .Concat(message.AdditionalRecords)
@@ -197,6 +199,7 @@ internal static class XiaomiLyraDiscovery
         }
 
         var addresses = records.OfType<ARecord>()
+            .Where(record => network.IsLocalPeer(record.Address))
             .GroupBy(record => record.Name.ToString(), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First().Address, StringComparer.OrdinalIgnoreCase);
         foreach (var item in found.Values)
@@ -226,29 +229,6 @@ internal static class XiaomiLyraDiscovery
                 "AppData=", StringComparison.OrdinalIgnoreCase))
             .Select(text => text[8..]));
 
-    static List<LocalCandidate> LocalCandidates()
-    {
-        var rows = new List<LocalCandidate>();
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (nic.OperationalStatus != OperationalStatus.Up ||
-                nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                IsVirtual(nic))
-                continue;
-            foreach (var address in nic.GetIPProperties().UnicastAddresses)
-            {
-                if (address.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-                    continue;
-                var ip = address.Address.ToString();
-                if (IsPrivate(address.Address))
-                    rows.Add(new LocalCandidate(nic, ip));
-            }
-        }
-        return rows;
-    }
-
-    static bool IsVirtual(NetworkInterface nic) => IsVirtual(nic.Name, nic.Description);
-
     internal static bool IsVirtual(string name, string description)
     {
         var text = name + " " + description;
@@ -277,8 +257,6 @@ internal static class XiaomiLyraDiscovery
         public XiaomiLyraEndpoint Build() =>
             new(Address!.ToString(), AppData!.Port, AppData.Name, AppData.DeviceType, instance);
     }
-
-    readonly record struct LocalCandidate(NetworkInterface Interface, string Address);
 }
 
 internal sealed record XiaomiLyraAppData(string Name, int Port, byte DeviceType);

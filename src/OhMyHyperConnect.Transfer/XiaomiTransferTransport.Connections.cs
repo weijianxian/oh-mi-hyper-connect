@@ -12,34 +12,77 @@ public sealed partial class XiaomiTransferTransport
     private async Task UseDeviceAsync(TransferDevice device,
         Func<XiaomiLyraClient, CancellationToken, Task> run, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
-        Connection connection;
+        while (true)
+        {
+            Connection connection;
+            Task? retiring = null;
+            var reusedClient = false;
+            lock (_connectionsGate)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!_connections.TryGetValue(device.Id, out connection!))
+                {
+                    connection = new Connection(account, device.Id);
+                    _connections.Add(device.Id, connection);
+                }
+                else if (connection.IsRetiring)
+                {
+                    retiring = connection.Released.Task;
+                }
+                else
+                {
+                    reusedClient = connection.Client.IsCompletedSuccessfully;
+                    connection.Users++;
+                }
+            }
+
+            // 等待者不占用旧连接的引用，取消等待也不影响其他功能。
+            if (retiring != null)
+            {
+                await retiring.WaitAsync(token);
+                continue;
+            }
+
+            try
+            {
+                var client = await connection.Client.WaitAsync(token);
+                var disconnected = client.Disconnected;
+                using var request = CancellationTokenSource.CreateLinkedTokenSource(token, disconnected);
+                token.ThrowIfCancellationRequested();
+                TrackDeviceStatus(client);
+                // 复用时可能刚出锁就断线。先归还引用再重新获取，只在业务启动前重选连接。
+                if (reusedClient && disconnected.IsCancellationRequested) continue;
+                request.Token.ThrowIfCancellationRequested();
+                await run(client, request.Token);
+                return;
+            }
+            finally
+            {
+                await ReleaseConnectionAsync(device.Id, connection);
+            }
+        }
+    }
+
+    private async Task ReleaseConnectionAsync(string id, Connection connection)
+    {
         lock (_connectionsGate)
         {
-            if (!_connections.TryGetValue(device.Id, out connection!))
-            {
-                connection = new Connection(account, device.Id);
-                _connections.Add(device.Id, connection);
-            }
-            connection.Users++;
+            // 归零后保留缓存项，直到握手、读循环和密钥都已清理。
+            if (--connection.Users != 0) return;
         }
+
         try
         {
-            var client = await connection.Client.WaitAsync(token);
-            using var request = CancellationTokenSource.CreateLinkedTokenSource(token, client.Disconnected);
-            request.Token.ThrowIfCancellationRequested();
-            TrackDeviceStatus(client);
-            await run(client, request.Token);
+            await connection.DisposeAsync();
         }
         finally
         {
-            bool last;
             lock (_connectionsGate)
             {
-                last = --connection.Users == 0;
-                if (last) _connections.Remove(device.Id);
+                if (_connections.TryGetValue(id, out var current) && ReferenceEquals(current, connection))
+                    _connections.Remove(id);
             }
-            if (last) await connection.DisposeAsync();
+            connection.Released.TrySetResult();
         }
     }
 
@@ -48,7 +91,12 @@ public sealed partial class XiaomiTransferTransport
         private readonly CancellationTokenSource _lifetime = new();
         private XiaomiLyraAccount? _identity;
         public Task<XiaomiLyraClient> Client { get; }
-        public int Users { get; set; }
+        public int Users { get; set; } = 1;
+        public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // 仅在池锁内读取。最后一个使用者归还后，客户端的令牌源可能已释放。
+        public bool IsRetiring => Users == 0 || Client.IsCompleted &&
+            (!Client.IsCompletedSuccessfully || Client.Result.Disconnected.IsCancellationRequested);
 
         public Connection(XiaomiAccountService account, string id)
         {
@@ -63,7 +111,9 @@ public sealed partial class XiaomiTransferTransport
             var endpoint = GetEndpoint(id[..separator]);
             _identity = await account.OpenAsync(receive: false, token);
             var localName = await account.LoadDeviceNameAsync(token);
-            var client = await XiaomiLyraClient.ConnectAsync(_identity, endpoint, localName.DisplayName, token);
+            var adapterId = await account.LoadLanAdapterIdAsync(token);
+            var client = await XiaomiLyraClient.ConnectAsync(_identity, endpoint, localName.DisplayName, token,
+                adapterId: adapterId);
             // 局域网地址可能已分配给其他设备。只接受首次认证时绑定的完整证书身份。
             if (client.PeerFullId == id[(separator + 1)..]) return client;
             await client.DisposeAsync();
@@ -72,17 +122,17 @@ public sealed partial class XiaomiTransferTransport
 
         public async ValueTask DisposeAsync()
         {
+            using var lifetime = _lifetime;
             try
             {
-                await _lifetime.CancelAsync();
-                // 最后一个等待者可能取消在握手中途，仍需等建连结束并回收资源。
-                await ((Task)Client).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (Client.IsCompletedSuccessfully) await Client.Result.DisposeAsync();
+                await lifetime.CancelAsync();
             }
             finally
             {
-                _identity?.Dispose();
-                _lifetime.Dispose();
+                // 取消时握手可能尚未结束。即使取消回调失败，也要等建连结束后再回收身份。
+                await ((Task)Client).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                using var identity = _identity;
+                if (Client.IsCompletedSuccessfully) await Client.Result.DisposeAsync();
             }
         }
     }

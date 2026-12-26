@@ -27,8 +27,18 @@ public sealed class DeviceCatalog
         {
             // 在线设备可能多于缓存上限，刷新时从全部可选设备继承偏好。
             var previous = Choices.ToDictionary(device => device.StableId, StringComparer.Ordinal);
-            _online = authenticated.Select(device => previous.TryGetValue(device.StableId, out var known)
-                ? known with { Name = device.Name } : new RememberedDevice(device.StableId, device.Name)).ToArray();
+            var now = DateTimeOffset.UtcNow;
+            _online = authenticated.GroupBy(device => device.StableId, StringComparer.Ordinal).Select(group =>
+            {
+                var known = previous.GetValueOrDefault(group.Key);
+                var name = group.First().Name;
+                // 同一设备可同时有多条认证连接。保留最新提示，时间相同时优先本次认证结果。
+                var hint = group.Select(device => device.ReconnectHint).Append(known?.ReconnectHint)
+                    .OfType<DeviceReconnectHint>().Where(item => item.VerifiedAt <= now).MaxBy(item => item.VerifiedAt);
+                return known is null
+                    ? new RememberedDevice(group.Key, name) { ReconnectHint = hint }
+                    : known with { Name = name, ReconnectHint = hint };
+            }).ToArray();
             Refresh(Snapshot.Devices, selectedId);
         }
     }

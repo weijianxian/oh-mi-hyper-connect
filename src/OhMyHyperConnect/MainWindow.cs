@@ -27,13 +27,14 @@ public sealed partial class MainWindow : Window
     private readonly DiagnosticsSetting _diagnostics;
     private readonly UpdateSetting _updates;
     private readonly DeviceNameSetting _deviceName;
+    private readonly LanAdapterSetting _lanAdapter;
     private readonly WindowPlacement _placement;
     private readonly ExplorerHotkeySetting _explorerHotkey;
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, IReceiveSettingsStore receiveSettings,
         ITransferTransport transport, Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud,
-        IDeviceNameStore deviceNameStore, Action? showTestNotification = null)
+        IDeviceNameStore deviceNameStore, ILanAdapterStore lanAdapterStore, Action? showTestNotification = null)
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Documents;
@@ -50,8 +51,10 @@ public sealed partial class MainWindow : Window
         _cloudPage = CreateCloudPage(cloud);
         _updates = new UpdateSetting(_lifetime.Token);
         _deviceName = new DeviceNameSetting(deviceNameStore, ShowDialogAsync, _lifetime.Token);
+        _lanAdapter = new LanAdapterSetting(lanAdapterStore, _lifetime.Token);
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click, _updates,
-            _deviceName);
+            _deviceName, _lanAdapter);
+        _settings.ChangeLanState.Click += async (_, _) => await ChangeLanStateAsync(!ViewModel.IsLanPaused);
         InitializeExplorerMenu();
         _explorerHotkey = new ExplorerHotkeySetting(WinRT.Interop.WindowNative.GetWindowHandle(this),
             dispatcher, _lifetime.Token, ShowExplorerSelectionAsync);
@@ -251,7 +254,7 @@ public sealed partial class MainWindow : Window
     private bool CanUseTarget(DeviceViewModel device)
     {
         if (_closing || !ViewModel.IsSignedIn) return false;
-        if (!ViewModel.DeviceCards.Contains(device))
+        if (!ViewModel.DeviceCards.Contains(device) || !device.Device.IsSameConnection(device.Sender.Target))
         {
             ViewModel.Error = "目标设备已断开，请重新选择。";
             return false;
@@ -379,7 +382,7 @@ public sealed partial class MainWindow : Window
             await cancellation;
             await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync(), _saveTray, _saveShortcut,
                 _notificationPrivacy?.PendingSave ?? Task.CompletedTask, _diagnostics.PendingSave, _updates.PendingCheck,
-                _deviceName.Pending, _explorerHotkey.Pending, CloseExplorerMenuAsync());
+                _deviceName.Pending, _lanAdapter.Pending, _explorerHotkey.Pending, CloseExplorerMenuAsync());
             await _dialogGate.WaitAsync();
             _dialogGate.Release();
         }

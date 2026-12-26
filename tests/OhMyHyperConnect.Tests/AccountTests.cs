@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Web;
+using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Transfer;
 using OhMyHyperConnect.Transfer.Protocol;
@@ -126,6 +127,45 @@ public sealed class AccountTests : IDisposable
     }
 
     [TestMethod]
+    public async Task DeviceCachePersistsAnAddressOnlyChangeAndForgetsTheHintWithTheDevice()
+    {
+        var service = CreateService();
+        await service.SignInAsync(DisplayAsync, default);
+        var hint = new DeviceReconnectHint("192.168.1.20", 34567, "adapter-1", "192.168.1.10",
+            24, "192.168.1.1", DateTimeOffset.UtcNow);
+        var phone = new TransferDevice("connection", "手机")
+        {
+            StableId = new string('A', 64), ReconnectHint = hint
+        };
+        var catalog = new DeviceCatalog();
+        catalog.Update([phone]);
+        var original = catalog.Snapshot;
+        await service.SaveDevicesAsync(original, default);
+
+        var moved = hint with { Address = "192.168.1.21" };
+        catalog.Update([phone with { ReconnectHint = moved }]);
+        Assert.AreNotSame(original, catalog.Snapshot);
+        Assert.AreEqual(hint, original.Devices.Single().ReconnectHint);
+        await service.SaveDevicesAsync(catalog.Snapshot, default);
+
+        var restored = new XiaomiAccountService(_directory.FullName,
+            _ => throw new AssertFailedException("读取重连提示只能使用本地缓存。"));
+        Assert.IsTrue(await restored.RestoreAsync(default));
+        var loaded = await restored.LoadDevicesAsync(default);
+        Assert.IsNotNull(loaded);
+        Assert.AreEqual(phone.StableId, loaded.SelectedId);
+        Assert.AreEqual(moved, loaded.Devices.Single().ReconnectHint);
+
+        var offline = new DeviceCatalog(loaded);
+        Assert.IsTrue(offline.ForgetOffline(phone.StableId));
+        await restored.SaveDevicesAsync(offline.Snapshot, default);
+        var cleared = await restored.LoadDevicesAsync(default);
+        Assert.IsNotNull(cleared);
+        Assert.IsEmpty(cleared.Devices);
+        Assert.IsNull(cleared.SelectedId);
+    }
+
+    [TestMethod]
     public async Task LegacyDeviceCacheKeepsClipboardAndDefaultsNotificationsToOff()
     {
         var service = CreateService();
@@ -144,6 +184,7 @@ public sealed class AccountTests : IDisposable
         Assert.IsTrue(device.ClipboardEnabled);
         Assert.IsFalse(device.NotificationsEnabled);
         Assert.IsNull(device.NotificationPackages);
+        Assert.IsNull(device.ReconnectHint);
 
         string[] apps = ["test.chat"];
         var enabled = device with { NotificationsEnabled = true, NotificationPackages = apps };

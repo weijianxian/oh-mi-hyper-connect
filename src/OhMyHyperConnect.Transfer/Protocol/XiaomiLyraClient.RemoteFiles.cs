@@ -36,7 +36,7 @@ internal sealed partial class XiaomiLyraClient
         var watch = control.WatchAsync(access, receiver.Token);
         try
         {
-            using var share = new XiaomiRemoteFileShare(_endpoint.Address, grant);
+            using var share = new XiaomiRemoteFileShare(_localIp, _endpoint.Address, grant);
             share.UseRoot(0, access.Token);
             var source = new RemoteFileSource(this, control, share);
             await browse(source, access.Token);

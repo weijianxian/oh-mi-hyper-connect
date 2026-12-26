@@ -5,10 +5,10 @@ namespace OhMyHyperConnect.Shell;
 internal enum TrayCommand : uint
 {
     Open = 1, Devices, Transfer, ReceiveFolder, Cloud, Settings, Exit, Unavailable, StopLocalRing, SendFiles,
-    OpenDropPanel, CloseDropPanel
+    OpenDropPanel, CloseDropPanel, PauseLan, ResumeLan
 }
 
-internal readonly record struct TrayMenuState(bool IsRinging, bool? DropPanelOpen);
+internal readonly record struct TrayMenuState(bool IsRinging, bool? DropPanelOpen, bool? LanPaused);
 
 /// <summary>复用主窗口的消息循环。仅在用户开启后台运行时占用通知区域。</summary>
 internal sealed class TrayIcon : IDisposable
@@ -97,11 +97,14 @@ internal sealed class TrayIcon : IDisposable
             if (state.IsRinging) AppendMenu(menu, 0, (nuint)TrayCommand.StopLocalRing, Views.LocalRingView.StopLabel);
             AppendMenu(menu, 0, (nuint)TrayCommand.Devices, "我的设备");
             AppendMenu(menu, 0, (nuint)TrayCommand.Transfer, "文件互传");
-            AppendMenu(menu, 0, (nuint)TrayCommand.SendFiles, "发送文件…");
+            if (state.LanPaused != true) AppendMenu(menu, 0, (nuint)TrayCommand.SendFiles, "发送文件…");
             if (state.DropPanelOpen is bool open)
                 AppendMenu(menu, 0, (nuint)(open ? TrayCommand.CloseDropPanel : TrayCommand.OpenDropPanel),
                     open ? "停用拖动文件时的浮窗" : "拖动文件时显示发送浮窗");
             AppendMenu(menu, 0, (nuint)TrayCommand.ReceiveFolder, "打开接收文件夹");
+            if (state.LanPaused is bool paused)
+                AppendMenu(menu, 0, (nuint)(paused ? TrayCommand.ResumeLan : TrayCommand.PauseLan),
+                    paused ? "恢复局域网互联" : "暂停局域网互联…");
             AppendMenu(menu, 0, (nuint)TrayCommand.Cloud, "小米云盘");
             AppendMenu(menu, 0, (nuint)TrayCommand.Settings, "设置");
             AppendMenu(menu, MenuSeparator, 0, null);

@@ -7,6 +7,64 @@ namespace OhMyHyperConnect.Tests;
 [TestClass]
 public sealed class DeviceCatalogTests
 {
+    private static readonly DeviceReconnectHint Hint = new("192.168.1.20", 34567, "adapter-1",
+        "192.168.1.10", 24, "192.168.1.1", DateTimeOffset.FromUnixTimeSeconds(1_700_000_000));
+
+    [TestMethod]
+    public void FutureCacheTimestampCannotPreventAValidEndpointUpdate()
+    {
+        var cached = new RememberedDevice("phone", "手机")
+        {
+            ReconnectHint = Hint with { Port = 1111, VerifiedAt = DateTimeOffset.MaxValue }
+        };
+        var catalog = new DeviceCatalog(new([cached], "phone"));
+        catalog.Update([new TransferDevice("phone", "手机") { ReconnectHint = Hint }]);
+        Assert.AreEqual(Hint, catalog.Selected?.ReconnectHint);
+    }
+
+    [TestMethod]
+    public void ChangingReconnectHintPreservesTransferDeviceIdentityAndConnection()
+    {
+        var device = new TransferDevice("connection", "手机")
+        {
+            StableId = "phone", ConnectionGeneration = Guid.NewGuid(), ReconnectHint = Hint
+        };
+        var updated = device with { ReconnectHint = Hint with { Address = "192.168.1.21" } };
+
+        Assert.AreEqual(device, updated);
+        Assert.AreEqual(device.GetHashCode(), updated.GetHashCode());
+        Assert.IsTrue(device.IsSameConnection(updated));
+    }
+
+    [TestMethod]
+    public void CatalogKeepsLatestAuthenticatedHintPerStableIdUntilForgotten()
+    {
+        var first = new TransferDevice("first", "手机") { StableId = "phone-A", ReconnectHint = Hint };
+        var latest = Hint with { Port = 45678, VerifiedAt = Hint.VerifiedAt.AddMinutes(1) };
+        var second = first with { Id = "second", ReconnectHint = latest };
+        var other = new TransferDevice("other", first.Name) { StableId = "phone-a" };
+        var catalog = new DeviceCatalog();
+        catalog.Update([first, second, other], first.StableId);
+        catalog.SetPreferredRecipient(first.StableId, true);
+        var saved = catalog.Snapshot;
+        Assert.HasCount(2, saved.Devices);
+        Assert.AreEqual(latest, catalog.Selected?.ReconnectHint);
+        Assert.IsNull(saved.Devices.Single(item => item.StableId == other.StableId).ReconnectHint);
+
+        catalog.Update([first, other]);
+        catalog.Update([first with { ReconnectHint = null }, other]);
+        Assert.AreSame(saved, catalog.Snapshot);
+        Assert.IsFalse(catalog.ForgetOffline(first.StableId));
+
+        catalog.Update([]);
+        var restored = new DeviceCatalog(catalog.Snapshot);
+        Assert.AreEqual(latest, restored.Selected?.ReconnectHint);
+        Assert.IsTrue(restored.ForgetOffline(first.StableId));
+        Assert.AreEqual(other.StableId, restored.Snapshot.Devices.Single().StableId);
+        restored.Update([first with { ReconnectHint = null }], first.StableId);
+        Assert.AreEqual(new RememberedDevice(first.StableId, first.Name), restored.Selected);
+    }
+
     [TestMethod]
     public void NotificationSelectionFollowsOnlyTheAuthenticatedStableIdAndSurvivesDisabling()
     {
@@ -240,6 +298,7 @@ public sealed class DeviceCatalogTests
         var cached = Enumerable.Range(1, DeviceCacheSnapshot.MaxDevices)
             .Select(i => new RememberedDevice($"id-{i}", $"手机 {i}")).ToArray();
         cached[2] = cached[2] with { ClipboardEnabled = true };
+        cached[^1] = cached[^1] with { ReconnectHint = Hint };
         var catalog = new DeviceCatalog(new(cached, cached[0].StableId));
         var online = new TransferDevice("new", "新手机");
 
@@ -247,6 +306,7 @@ public sealed class DeviceCatalogTests
 
         Assert.AreEqual(cached[0], catalog.Selected);
         Assert.DoesNotContain(cached[^1], catalog.Choices);
+        Assert.IsFalse(catalog.Snapshot.Devices.Any(item => item.StableId == cached[^1].StableId));
         Assert.Contains(new RememberedDevice(online.StableId, online.Name), catalog.Choices);
         var saved = catalog.Snapshot;
         catalog.Update([online]);

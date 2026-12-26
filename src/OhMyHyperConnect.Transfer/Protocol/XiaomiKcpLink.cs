@@ -15,6 +15,7 @@ internal sealed class XiaomiKcpLink : IAsyncDisposable
 
     internal XiaomiKcpLink(IPAddress localIp, IPAddress peerIp, int port)
     {
+        XiaomiLyraDiscovery.VerifyRoute(localIp, peerIp);
         _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         try
         {

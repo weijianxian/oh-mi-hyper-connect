@@ -5,7 +5,7 @@ using OhMyHyperConnect.Core.Transfers;
 namespace OhMyHyperConnect.Tests;
 
 [TestClass]
-public sealed class TransferSessionTests
+public sealed partial class TransferSessionTests
 {
     private const string Destination = @"C:\fake\接收目录";
     private static readonly TransferDevice Phone = new("opaque/ID:1", "手机 2");
@@ -598,6 +598,14 @@ public sealed class TransferSessionTests
         public Channel<Outgoing> Sends { get; } = Channel.CreateUnbounded<Outgoing>();
         public Channel<Incoming> Receives { get; } = Channel.CreateUnbounded<Incoming>();
         public Task Drain { get; init; } = Task.CompletedTask;
+        public IReadOnlyList<RememberedDevice> Remembered { get; private set; } = [];
+
+        public Task<IReadOnlyList<TransferDevice>> DiscoverAsync(IReadOnlyList<RememberedDevice> remembered,
+            CancellationToken cancellationToken)
+        {
+            Remembered = remembered;
+            return DiscoverAsync(cancellationToken);
+        }
 
         public Task<IReadOnlyList<TransferDevice>> DiscoverAsync(CancellationToken cancellationToken)
         {

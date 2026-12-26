@@ -15,7 +15,7 @@ public sealed partial class TransferSession : IAsyncDisposable
     private bool _autoReceive;
     private bool _separateReceiveFolders;
     private readonly Lock _gate = new();
-    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _refresh = new(0, 1);
     private readonly Dictionary<string, Receiver> _receivers = new(StringComparer.Ordinal);
     private readonly List<Transfer> _transfers = [];
@@ -26,6 +26,8 @@ public sealed partial class TransferSession : IAsyncDisposable
     private Task? _stopping;
     private bool _discoveryPending;
     private IReadOnlyList<TransferDevice> _devices = [];
+    private IReadOnlyList<RememberedDevice> _remembered = [];
+    private readonly Dictionary<string, DeviceReconnectHint> _rejectedHints = new(StringComparer.Ordinal);
     private string? _discoveryError;
 
     public TransferSession(ITransferTransport transport, string destination,
@@ -95,15 +97,42 @@ public sealed partial class TransferSession : IAsyncDisposable
 
     public event Action? Changed;
 
+    public void UpdateReconnectDevices(DeviceCacheSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            _remembered = snapshot.Devices.Where(device => device.ReconnectHint != null)
+                .Take(DeviceCacheSnapshot.MaxDevices).ToArray();
+            foreach (var (id, hint) in _rejectedHints)
+                if (!_remembered.Any(item => item.StableId == id && SameRoute(hint, item.ReconnectHint)))
+                    _rejectedHints.Remove(id);
+        }
+    }
+
+    // 正常收件后立即重建监听时，UI 可能仍持有上次的认证时间。其余网络和身份字段必须一致。
+    private static bool SameRoute(DeviceReconnectHint hint, DeviceReconnectHint? other) =>
+        other != null && (hint == other || hint with { VerifiedAt = other.VerifiedAt } == other);
+
+    private bool CanReconnect(TransferDevice device) => device.ReconnectHint is { } hint &&
+        !SameRoute(hint, _rejectedHints.GetValueOrDefault(device.StableId)) &&
+        _remembered.Any(known => known.StableId == device.StableId && SameRoute(hint, known.ReconnectHint));
+
     public void Start()
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_stopping != null, this);
-            if (_discovery != null) return;
-            _discoveryPending = true;
-            _discovery = Task.Run(DiscoverAsync);
+            if (_started) return;
+            _started = true;
+            if (_pauseTask == null) StartDiscovery();
         }
+    }
+
+    private void StartDiscovery()
+    {
+        var token = _lifetime.Token;
+        _discoveryPending = true;
+        _discovery = Task.Run(() => DiscoverAsync(token));
     }
 
     public void Refresh()
@@ -120,26 +149,35 @@ public sealed partial class TransferSession : IAsyncDisposable
         }
     }
 
-    private async Task DiscoverAsync()
+    private async Task DiscoverAsync(CancellationToken token)
     {
-        var token = _lifetime.Token;
         while (!token.IsCancellationRequested)
         {
             long started = Stopwatch.GetTimestamp();
             try
             {
-                var found = await _transport.DiscoverAsync(token);
+                IReadOnlyList<RememberedDevice> remembered;
+                lock (_gate) remembered = _remembered;
+                var found = await _transport.DiscoverAsync(remembered, token);
                 token.ThrowIfCancellationRequested();
-                await UpdateDevicesAsync(found);
+                await UpdateDevicesAsync(found, token);
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                if (token.IsCancellationRequested) return;
-                lock (_gate) _discoveryError = "发现设备失败，请检查局域网连接后刷新。";
+                lock (_gate)
+                {
+                    if (token.IsCancellationRequested) return;
+                    _discoveryError = error is LanAdapterException
+                        ? error.Message : "发现设备失败，请检查局域网连接后刷新。";
+                }
             }
 
             // 初次发现和手动刷新保持连接中，定时扫描不反复闪动已稳定的设备状态。
-            lock (_gate) _discoveryPending = _refresh.CurrentCount != 0;
+            lock (_gate)
+            {
+                if (token.IsCancellationRequested) return;
+                _discoveryPending = _refresh.CurrentCount != 0;
+            }
             Changed?.Invoke();
             try
             {
@@ -153,28 +191,37 @@ public sealed partial class TransferSession : IAsyncDisposable
         }
     }
 
-    private async Task UpdateDevicesAsync(IReadOnlyList<TransferDevice> found)
+    private async Task UpdateDevicesAsync(IReadOnlyList<TransferDevice> found, CancellationToken token)
     {
         Receiver[] expired;
         lock (_gate)
         {
+            if (token.IsCancellationRequested) return;
             // 只计算成功发现时的连续缺席。已认证的连接可能暂时停止广播。
             foreach (var receiver in _receivers.Values)
                 receiver.Misses = receiver.Connected ? 0 : receiver.Misses + 1;
 
             foreach (var device in found)
             {
+                if (device.ReconnectHint != null && (!CanReconnect(device) ||
+                    _receivers.Values.Any(other => other.Device.Id != device.Id &&
+                        other.AuthenticatedDevice?.StableId == device.StableId))) continue;
                 if (!_receivers.TryGetValue(device.Id, out var receiver))
                 {
-                    receiver = new Receiver(device, _lifetime.Token);
+                    receiver = new Receiver(device, token);
                     _receivers.Add(device.Id, receiver);
                     receiver.Loop = Task.Run(() => ListenAsync(receiver));
                 }
+                // 对端再次广播时，立即唤醒按历史地址退避的监听器。
+                if (receiver.Device.ReconnectHint is { } previousHint &&
+                    (!SameRoute(previousHint, device.ReconnectHint) || receiver.Device.StableId != device.StableId) &&
+                    receiver.Retry is { CurrentCount: 0 } retry) retry.Release();
                 receiver.Device = device;
                 receiver.Misses = 0;
             }
 
-            expired = [.. _receivers.Values.Where(receiver => receiver.Misses >= 2)];
+            expired = [.. _receivers.Values.Where(receiver => receiver.Misses >= 2 ||
+                receiver.Misses > 0 && receiver.Device.ReconnectHint != null)];
             foreach (var receiver in expired)
                 _receivers.Remove(receiver.Device.Id);
 
@@ -201,7 +248,7 @@ public sealed partial class TransferSession : IAsyncDisposable
         while (!token.IsCancellationRequested)
         {
             var phase = await ReceiveOnceAsync(receiver, token);
-            if (token.IsCancellationRequested) return;
+            if (token.IsCancellationRequested || IsPaused) return;
             if (phase is not (null or TransferPhase.Failed))
             {
                 delay = InitialRetryDelay;
@@ -214,6 +261,8 @@ public sealed partial class TransferSession : IAsyncDisposable
             {
                 receiver.ConnectionFailed = phase == null;
                 receiver.Retry = retry;
+                if (receiver.Device.ReconnectHint != null && delay < TimeSpan.FromSeconds(30))
+                    delay = TimeSpan.FromSeconds(30);
                 // 监听失败后只保留设备目录中的名称。重新通过认证才能恢复操作。
                 if (receiver.AuthenticatedDevice != null)
                 {
@@ -244,17 +293,38 @@ public sealed partial class TransferSession : IAsyncDisposable
         using var request = CancellationTokenSource.CreateLinkedTokenSource(token);
         var requestToken = request.Token;
         TransferDevice device;
-        lock (_gate) device = receiver.Device;
+        lock (_gate)
+        {
+            if (_pauseTask != null || requestToken.IsCancellationRequested) return null;
+            device = receiver.Device;
+            if (device.ReconnectHint != null && !CanReconnect(device)) return null;
+        }
         Transfer? transfer = null;
 
         void Authenticated(TransferDevice verified)
         {
             lock (_gate)
             {
-                if (requestToken.IsCancellationRequested) return;
+                if (_pauseTask != null || requestToken.IsCancellationRequested) return;
+                if (device.ReconnectHint != null && (verified.StableId != device.StableId || !CanReconnect(device)))
+                    throw new TransferDeviceUnavailableException();
+                if (device.ReconnectHint != null && _receivers.Values.Any(other => other != receiver &&
+                    other.AuthenticatedDevice?.StableId == verified.StableId))
+                    throw new OperationCanceledException("设备已通过另一条连接上线。");
+                if (device.ReconnectHint == null) _rejectedHints.Remove(verified.StableId);
                 receiver.Connected = true;
                 receiver.ConnectionFailed = false;
-                receiver.AuthenticatedDevice = verified;
+                if (device.ReconnectHint != null && verified.ReconnectHint != null &&
+                    receiver.Device.ReconnectHint == device.ReconnectHint)
+                    receiver.Device = device with { ReconnectHint = verified.ReconnectHint };
+                // 正常收完一批会重建监听，沿用仍在线的代次。退避时已撤下旧目标，再认证须换代。
+                var previous = receiver.AuthenticatedDevice;
+                if (previous != verified || previous?.ReconnectHint != verified.ReconnectHint)
+                {
+                    var generation = previous != null && previous.Id == verified.Id && previous.StableId == verified.StableId
+                        ? previous.ConnectionGeneration : Guid.NewGuid();
+                    receiver.AuthenticatedDevice = verified with { ConnectionGeneration = generation };
+                }
                 UpdateAuthenticatedDevices();
             }
             Changed?.Invoke();
@@ -266,7 +336,7 @@ public sealed partial class TransferSession : IAsyncDisposable
             TransferPhase phase;
             lock (_gate)
             {
-                if (requestToken.IsCancellationRequested || transfer != null ||
+                if (_pauseTask != null || requestToken.IsCancellationRequested || transfer != null ||
                     !receiver.Connected || receiver.AuthenticatedDevice is not { } peer)
                     return null;
                 // 监听可能早于设置变更。收到已认证设备的清单时固定确认方式和整批文件的目录。
@@ -289,7 +359,7 @@ public sealed partial class TransferSession : IAsyncDisposable
                 Changed?.Invoke();
             else if (!await ConfirmAsync(transfer, requestToken))
                 return null;
-            return requestToken.IsCancellationRequested ? null : destination;
+            return requestToken.IsCancellationRequested || IsPaused ? null : destination;
         }
 
         IReadOnlyList<string>? received = null;
@@ -306,9 +376,15 @@ public sealed partial class TransferSession : IAsyncDisposable
 
         // 对端可能在确认框仍打开时断开，协议层此时可以先于确认回调返回。
         bool cancelled = requestToken.IsCancellationRequested;
-        await request.CancelAsync();
+        try { await request.CancelAsync(); }
+        catch (Exception error) { failure ??= error; }
         // 正常收完文件时立即重建监听，只有退避重试才撤下可操作的目标。
-        lock (_gate) receiver.Connected = false;
+        lock (_gate)
+        {
+            receiver.Connected = false;
+            if (failure is TransferDeviceUnavailableException && device.ReconnectHint is { } hint &&
+                CanReconnect(device)) _rejectedHints[device.StableId] = hint;
+        }
         if (transfer == null) return null;
         var result = Finish(transfer, failure, cancelled, received);
         await transfer.Cancelling;
@@ -321,7 +397,7 @@ public sealed partial class TransferSession : IAsyncDisposable
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(ConfirmationTimeout);
         Changed?.Invoke();
-        if (token.IsCancellationRequested) return false;
+        if (token.IsCancellationRequested || IsPaused) return false;
         bool accepted = false;
         try
         {
@@ -329,7 +405,7 @@ public sealed partial class TransferSession : IAsyncDisposable
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
 
-        if (token.IsCancellationRequested) return false;
+        if (token.IsCancellationRequested || IsPaused) return false;
         if (timeout.IsCancellationRequested)
         {
             Finish(transfer, new TimeoutException(), false);
@@ -350,6 +426,13 @@ public sealed partial class TransferSession : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(paths);
         if (paths.Count == 0) throw new ArgumentException("请选择要发送的文件。", nameof(paths));
+        CancellationToken lifetime;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_stopping != null, this);
+            if (_pauseTask != null) throw new InvalidOperationException("局域网互联已暂停，请恢复后再发送。");
+            lifetime = _lifetime.Token;
+        }
         string[] selected = [.. paths];
         var snapshot = new TransferSnapshot(Guid.NewGuid(), TransferDirection.Send, device,
             [.. selected.Select(path => new TransferFile(Path.GetFileName(path), 0))],
@@ -357,17 +440,29 @@ public sealed partial class TransferSession : IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_stopping != null, this);
-            var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
+            // 复制清单期间可能已断线重连。核对代次与登记发送任务共用同一把锁。
+            if (lifetime.IsCancellationRequested || !CanSubmit(device))
+                throw new TransferDeviceUnavailableException();
+            var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime, cancellationToken);
             var transfer = new Transfer(snapshot, request);
             _transfers.Add(transfer);
             _sends.RemoveAll(task => task.IsCompleted);
-            var sending = Task.Run(() => SendCoreAsync(transfer, selected, request));
+            var sending = Task.Run(() => SendCoreAsync(transfer, selected, request, lifetime));
             _sends.Add(sending);
             return sending;
         }
     }
 
-    private async Task<TransferSnapshot> SendCoreAsync(Transfer transfer, string[] paths, CancellationTokenSource request)
+    private bool CanSubmit(TransferDevice device)
+    {
+        if (device.ConnectionGeneration != Guid.Empty) return _devices.Any(device.IsSameConnection);
+        // 兼容自行构造设备的旧调用。发现模式下，暂停恢复后仍须等本轮认证。
+        return _pauseVersion == 0 || !_started ||
+            _devices.Any(item => item.Id == device.Id && item.StableId == device.StableId);
+    }
+
+    private async Task<TransferSnapshot> SendCoreAsync(Transfer transfer, string[] paths,
+        CancellationTokenSource request, CancellationToken lifetime)
     {
         using (request)
         {
@@ -375,6 +470,7 @@ public sealed partial class TransferSession : IAsyncDisposable
             Exception? failure = null;
             try
             {
+                lifetime.ThrowIfCancellationRequested();
                 request.Token.ThrowIfCancellationRequested();
                 await _transport.SendAsync(transfer.Snapshot.Device, paths, progress => Report(transfer, progress), request.Token);
             }
@@ -414,7 +510,7 @@ public sealed partial class TransferSession : IAsyncDisposable
             {
                 transfer.RecordSavedFile(path, progress.SavedFile);
             }
-            if (transfer.Request.IsCancellationRequested) return false;
+            if (_pauseTask != null || transfer.Request.IsCancellationRequested) return false;
 
             var files = current.Files;
             if (current.Direction == TransferDirection.Send)
@@ -441,8 +537,11 @@ public sealed partial class TransferSession : IAsyncDisposable
         {
             var current = transfer.Snapshot;
             if (current.IsFinished) return current;
+            cancelled |= _pauseTask != null;
             var (phase, message) = failure switch
             {
+                null when cancelled && current.Direction == TransferDirection.Receive &&
+                    (received == null || received.Count < current.Files.Count) => (TransferPhase.Cancelled, null),
                 null when current.Direction == TransferDirection.Receive &&
                     current.Progress.Phase == TransferPhase.WaitingForConfirmation =>
                     (TransferPhase.Failed, "接收请求已失效，请对方重新发送。"),
@@ -451,6 +550,7 @@ public sealed partial class TransferSession : IAsyncDisposable
                 _ when cancelled => (TransferPhase.Cancelled, null),
                 TransferDeclinedException => (TransferPhase.Declined, null),
                 TransferDeviceUnavailableException error => (TransferPhase.Failed, error.Message),
+                LanAdapterException error => (TransferPhase.Failed, error.Message),
                 ReceiveFolderException error => (TransferPhase.Failed, error.Message),
                 ReceiveSpaceException error => (TransferPhase.Failed, error.Message),
                 TimeoutException or OperationCanceledException => (TransferPhase.Failed,
@@ -480,16 +580,13 @@ public sealed partial class TransferSession : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
-        lock (_gate) return new ValueTask(_stopping ??= Task.Run(StopAsync));
+        lock (_gate) return new ValueTask(_stopping ??= StopAsync());
     }
 
     private async Task StopAsync()
     {
-        await _lifetime.CancelAsync();
-        if (_discovery != null) await _discovery;
-        await Task.WhenAll(_receivers.Values.Select(receiver => receiver.StopAsync()).Concat(_sends));
-        _refresh.Dispose();
-        _lifetime.Dispose();
+        try { await (_pauseTask ??= StopNetworkAsync()).ConfigureAwait(false); }
+        finally { _refresh.Dispose(); }
     }
 
     private sealed class Receiver(TransferDevice device, CancellationToken token)
@@ -505,9 +602,8 @@ public sealed partial class TransferSession : IAsyncDisposable
 
         public async Task StopAsync()
         {
-            await Lifetime.CancelAsync();
-            await Loop;
-            Lifetime.Dispose();
+            using (Lifetime)
+                await Task.WhenAll(Lifetime.CancelAsync(), Loop).ConfigureAwait(false);
         }
     }
 

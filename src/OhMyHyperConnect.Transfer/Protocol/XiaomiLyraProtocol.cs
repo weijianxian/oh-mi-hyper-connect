@@ -34,6 +34,7 @@ internal static class XiaomiLyraProtocol
     internal const uint OtherPcDeviceType = 21;
     internal const uint WindowsSdkPlatform = 2;
     internal const uint PairTrust = 16;
+    internal const ulong MediumP2P = 32;
     internal const ulong MediumLan = 128;
     internal const ulong MediumLan1 = 0x100;
 
@@ -63,7 +64,7 @@ internal static class XiaomiLyraProtocol
 
     internal static byte[] EncodePhysicalSync(
         string name, string shortId, string accountId, uint deviceType,
-        ulong medium, long timestampMs)
+        ulong medium, long timestampMs, bool hasWireless = false)
     {
         var device = new PhysicalDevice
         {
@@ -74,6 +75,12 @@ internal static class XiaomiLyraProtocol
             Name = name,
             SupportedMedium = MediumLan | medium,
         };
+        if (deviceType == PcDeviceType && hasWireless)
+        {
+            // mi-hyperconnect-lite proximity.rs 的 PC Wi-Fi 能力。缺少字段 10 时部分手机在认证后返回 36018。
+            device.WifiProto = new WifiCapabilities { Flags = 0x0060_1840 }.ToByteString();
+            device.SupportedMedium |= MediumP2P;
+        }
         var outer = new PhysicalOuter
         {
             Envelope = new PhysicalEnvelope
@@ -275,7 +282,7 @@ internal static class XiaomiLyraProtocol
 
     internal static NetworkDevice BuildNetworkDevice(
         XiaomiLyraAccount account, string name, string localIp, int kcpPort,
-        bool publishReceive = false)
+        bool publishReceive = false, bool hasWireless = false)
     {
         var nonce = RandomNumberGenerator.GetBytes(32);
         var signature = account.Key.SignData(
@@ -287,8 +294,8 @@ internal static class XiaomiLyraProtocol
             DeviceType = (ulong)account.DeviceType,
             FullId = ByteString.CopyFrom(Encoding.ASCII.GetBytes(account.FullId)),
             AccountId = ByteString.CopyFrom(Encoding.ASCII.GetBytes(account.AccountId)),
-            // Only publish the transports supported by this client.
-            SupportedMedium = MediumLan | MediumLan1,
+            SupportedMedium = MediumLan | MediumLan1 |
+                (hasWireless && !publishReceive && account.DeviceType == PcDeviceType ? MediumP2P : 0),
             MarketName = name,
             ShortId = account.ShortId,
             LanIp = ByteString.CopyFrom(Encoding.ASCII.GetBytes(localIp)),

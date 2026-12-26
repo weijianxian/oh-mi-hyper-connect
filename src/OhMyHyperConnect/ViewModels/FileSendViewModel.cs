@@ -30,17 +30,26 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
     [NotifyPropertyChangedFor(nameof(HasNotice))]
     public partial string Notice { get; private set; } = "";
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles), nameof(CanSend))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(ClearFilesCommand))]
-    internal partial TransferDevice? Target { get; set; }
-
-    partial void OnTargetChanging(TransferDevice? oldValue, TransferDevice? newValue)
+    internal TransferDevice? Target
     {
-        // 选取和拖放只对当时的连接有效，已经提交的任务由 TransferSession 管理。
-        if (oldValue?.Id == newValue?.Id && oldValue?.StableId == newValue?.StableId) return;
-        _connectionVersion++;
-        _reading?.Cancel();
+        get;
+        set
+        {
+            // 值相等的设备描述也可能来自新连接，须在属性去重之前判断代次。
+            if (ReferenceEquals(field, value)) return;
+            var changed = field?.IsSameConnection(value) != true;
+            field = value;
+            if (changed)
+            {
+                _connectionVersion++;
+                _reading?.Cancel();
+            }
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(CanEditFiles));
+            OnPropertyChanged(nameof(CanSend));
+            SendCommand.NotifyCanExecuteChanged();
+            ClearFilesCommand.NotifyCanExecuteChanged();
+        }
     }
 
     [ObservableProperty]
@@ -160,7 +169,7 @@ public sealed partial class FileSendViewModel(TransferSession transfers, Action<
 
     private bool Connected(long version) =>
         version == _connectionVersion && Target is { } target &&
-        _session.Devices.Any(item => item.Id == target.Id && item.StableId == target.StableId);
+        _session.Devices.Any(target.IsSameConnection);
 
     private void RemoveFile(FileItem file)
     {

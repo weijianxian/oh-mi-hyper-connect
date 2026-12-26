@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Adapted 2026-12-25 from GeekFusion/nekodrop 90d1c6c (app/client).
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -8,6 +9,7 @@ using System.Text;
 using System.Threading.Channels;
 using Google.Protobuf;
 using Hyperclix.Proto.Lyra;
+using OhMyHyperConnect.Core.Transfers;
 
 namespace OhMyHyperConnect.Transfer.Protocol;
 
@@ -42,6 +44,7 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         ?? throw new InvalidOperationException("设备尚未通过认证。");
     internal string PeerName { get; private set; } = "";
     internal string PeerRegion { get; private set; } = "";
+    internal DeviceReconnectHint? ReconnectHint { get; private set; }
 
     XiaomiLyraClient(
         XiaomiLyraAccount account, IPEndPoint endpoint,
@@ -59,33 +62,54 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
     internal static async Task<XiaomiLyraClient> ConnectAsync(
         XiaomiLyraAccount account, IPEndPoint endpoint,
         string deviceName,
-        CancellationToken cancellationToken = default, bool publishReceive = false)
+        CancellationToken cancellationToken = default, bool publishReceive = false, string? adapterId = null,
+        TransferDevice? reconnect = null)
     {
-        var localIp = XiaomiLyraDiscovery.FindLocalIp(endpoint.Address.ToString())
-            ?? throw new IOException("No local IPv4 address is on the phone's network");
+        cancellationToken.ThrowIfCancellationRequested();
+        var started = Stopwatch.GetTimestamp();
+        if (reconnect != null && (!publishReceive || reconnect.ReconnectHint == null ||
+            reconnect.StableId.Length <= 8 || !reconnect.StableId.All(Uri.IsHexDigit)))
+            throw new TransferDeviceUnavailableException();
+        // 固定本次认证的地址对。WFD、SDK 媒体和文件通道均沿用这对地址。
+        var (localIp, route, hasWireless) = XiaomiLyraDiscovery.ResolveRoute(endpoint, adapterId, reconnect?.ReconnectHint);
+        cancellationToken.ThrowIfCancellationRequested();
         var link = new XiaomiKcpLink(localIp, endpoint.Address, endpoint.Port);
         var client = new XiaomiLyraClient(
             account, endpoint, deviceName, localIp, link, publishReceive);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
-            await client.HandshakeAsync(timeout.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(reconnect == null ? 60 : 8));
+            MediaTrace.Log.Packet($"Connection start receive={publishReceive} cached={reconnect != null}");
+            await client.HandshakeAsync(reconnect?.StableId, hasWireless && !publishReceive, timeout.Token);
+            timeout.Token.ThrowIfCancellationRequested();
+            if (publishReceive && route != null && client._peerType is 1 or 2)
+            {
+                XiaomiLyraDiscovery.ResolveRoute(endpoint, adapterId, route);
+                client.ReconnectHint = route with { VerifiedAt = DateTimeOffset.UtcNow };
+            }
+            MediaTrace.Log.Packet($"Connection ready receive={publishReceive} cached={reconnect != null} " +
+                $"elapsedMs={(long)Stopwatch.GetElapsedTime(started).TotalMilliseconds}");
             return client;
         }
-        catch
+        catch (Exception error)
         {
+            MediaTrace.Log.Packet($"Connection failed receive={publishReceive} cached={reconnect != null} " +
+                $"physical={client._peerShort.Length > 0} authenticated={client._networking?.Auth?.Complete == true} " +
+                $"cancelled={cancellationToken.IsCancellationRequested} " +
+                $"elapsedMs={(long)Stopwatch.GetElapsedTime(started).TotalMilliseconds} error={error.GetType().Name}");
             await client.DisposeAsync();
             throw;
         }
     }
 
-    async Task HandshakeAsync(CancellationToken cancellationToken)
+    async Task HandshakeAsync(string? expectedId, bool hasWireless, CancellationToken cancellationToken)
     {
         var sync = XiaomiLyraProtocol.EncodePhysicalSync(
             _deviceName, _account.ShortId, _account.AccountId,
             (uint)_account.DeviceType, XiaomiLyraProtocol.MediumLan,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), hasWireless);
+        MediaTrace.Log.Packet($"Physical -> SYNC receive={_publishReceive} wifi={hasWireless} medium={XiaomiLyraProtocol.MediumLan}");
         await _primary.SendAsync(sync, cancellationToken);
         var reply = await WaitPhysicalSyncAsync(cancellationToken);
         var peer = reply.Device
@@ -94,15 +118,20 @@ internal sealed partial class XiaomiLyraClient : IAsyncDisposable
         if (_peerShort.Length != 8 || !_peerShort.All(Uri.IsHexDigit))
             throw new InvalidDataException("Invalid Xiaomi device identifier");
         _peerType = checked((int)peer.DeviceType);
+        if (expectedId != null && (_peerType is not (1 or 2) ||
+            !expectedId.StartsWith(_peerShort, StringComparison.OrdinalIgnoreCase)))
+            throw new TransferDeviceUnavailableException();
 
         _lastReceived = Environment.TickCount64;
         _receiveLoop = Task.Run(() => ReceiveLoopAsync(_lifecycle.Token));
         _ownDevice = XiaomiLyraProtocol.BuildNetworkDevice(
             _account, _deviceName, _localIp.ToString(), _primary.LocalPort,
-            _publishReceive);
+            _publishReceive, hasWireless);
         _networking = await OpenLogicalAsync(
             XiaomiLyraProtocol.NetworkingService, XiaomiLyraProtocol.PairTrust, [],
             cancellationToken);
+        // 同一账号下也可能发生 DHCP 复用。通过证书确认完整身份后，才能同步本机服务。
+        if (expectedId != null && PeerFullId != expectedId) throw new TransferDeviceUnavailableException();
         await SendDeviceInfoAsync(cancellationToken);
         await _networkReady.Task.WaitAsync(cancellationToken);
         _heartbeat = HeartbeatAsync(_lifecycle.Token);

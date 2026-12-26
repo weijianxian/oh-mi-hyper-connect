@@ -19,8 +19,7 @@ internal sealed partial class ScreenWindow
         AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
 
     // 同一台手机重新上线时可能复用发送清单。旧投屏窗口只接受最初认证的连接。
-    private bool MatchesScreen(TransferDevice? device) =>
-        device != null && device.Id == _screenDevice.Id && device.StableId == _screenDevice.StableId;
+    private bool MatchesScreen(TransferDevice? device) => _screenDevice.IsSameConnection(device);
 
     private DeviceViewModel? FileTarget() =>
         FileWindowVisible && _model.Screen == ScreenPhase.Playing && MatchesScreen(_model.Device) &&

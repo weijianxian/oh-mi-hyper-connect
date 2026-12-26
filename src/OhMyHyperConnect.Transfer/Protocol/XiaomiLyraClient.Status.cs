@@ -82,6 +82,8 @@ internal sealed partial class XiaomiLyraClient
         _statusFields = new(label ?? previous.Model,
             info.HasScreenState ? ScreenOn(info.ScreenState) : previous.ScreenOn,
             info.HasScreenState ? Stopwatch.GetTimestamp() : previous.ScreenAt);
+        if (previous.ScreenOn != _statusFields.ScreenOn)
+            MediaTrace.Log.Packet($"Peer screenOn={_statusFields.ScreenOn} receive={_publishReceive}");
         DeviceStatusChanged?.Invoke();
     }
 
@@ -107,6 +109,8 @@ internal sealed partial class XiaomiLyraClient
                 ApplyStatusDevice(device);
             return;
         }
+        if (_statusFields.ScreenOn != screenOn)
+            MediaTrace.Log.Packet($"Peer screenOn={screenOn} receive={_publishReceive}");
         _statusFields = new(_statusFields.Model, screenOn, Stopwatch.GetTimestamp());
         DeviceStatusChanged?.Invoke();
     }

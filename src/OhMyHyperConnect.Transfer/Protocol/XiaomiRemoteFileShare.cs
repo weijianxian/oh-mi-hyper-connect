@@ -7,7 +7,7 @@ using OhMyHyperConnect.Core.Devices;
 namespace OhMyHyperConnect.Transfer.Protocol;
 
 /// <summary>地址取自 Lyra 已认证的对端，端口、共享名和临时凭据取自手机的本次授权。</summary>
-internal sealed class XiaomiRemoteFileShare(IPAddress address, XiaomiRemoteFileGrant grant) : IDisposable
+internal sealed class XiaomiRemoteFileShare(IPAddress localIp, IPAddress address, XiaomiRemoteFileGrant grant) : IDisposable
 {
     private SmbReadProcess? _reader;
     private sealed record DirectoryEntry(string Name, bool Folder, long Size, DateTimeOffset? Modified);
@@ -20,6 +20,10 @@ internal sealed class XiaomiRemoteFileShare(IPAddress address, XiaomiRemoteFileG
         token.ThrowIfCancellationRequested();
         if (_reader is { IsReady: true }) return _reader;
         Dispose();
+        // SMB 工具自行通过 Windows 路由连接。包括中断后的重连，交付授权前先核对认证地址对。
+        if (!localIp.Equals(XiaomiLyraDiscovery.FindLocalIp(address)))
+            throw new RemoteFileException("手机文件的网络连接已变化，请重新连接设备后再打开。");
+        token.ThrowIfCancellationRequested();
         var reader = new SmbReadProcess();
         try
         {

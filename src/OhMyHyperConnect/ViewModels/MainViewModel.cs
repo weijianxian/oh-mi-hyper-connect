@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Devices;
+using OhMyHyperConnect.Diagnostics;
 
 namespace OhMyHyperConnect.ViewModels;
 
@@ -14,6 +15,8 @@ namespace OhMyHyperConnect.ViewModels;
     nameof(AccountStatus), nameof(ShowAccountStatus), nameof(IsChangingAccount), nameof(IsSignedIn), nameof(IsSignedOut),
     nameof(Destination), nameof(CanUseReceiveFolder), nameof(AutoReceive), nameof(CanChangeAutoReceive),
     nameof(SeparateReceiveFolders), nameof(CanChangeSeparateReceiveFolders),
+    nameof(IsLanPaused), nameof(IsChangingLanState), nameof(CanChangeLanState), nameof(CanRefreshDevices),
+    nameof(LanAction), nameof(LanStatus),
     nameof(IsDiscovering), nameof(HasDevices), nameof(DiscoveryHint), nameof(ShowDiscoveryHint), nameof(ShowDiscoveryProgress),
     nameof(DeviceTitle), nameof(HasDeviceTitle), nameof(HasNoDeviceTitle), nameof(ShowCachedDevice),
     nameof(RememberedClipboardEnabled), nameof(RememberedNotificationsEnabled), nameof(RememberedLocalRingEnabled),
@@ -39,6 +42,7 @@ public sealed partial class MainViewModel(
     private CancellationTokenSource? _profileCancellation;
     private Task _profileWork = Task.CompletedTask;
     private int _updateQueued;
+    private string? _lastDiscoveryError;
 
     public ObservableCollection<TransferItemViewModel> Transfers { get; } = [];
 
@@ -48,7 +52,6 @@ public sealed partial class MainViewModel(
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSignedOut), nameof(AccountStatus), nameof(ShowAccountStatus))]
-    [NotifyCanExecuteChangedFor(nameof(RefreshCommand))]
     public partial bool IsSignedIn { get; private set; }
 
     [ObservableProperty]
@@ -101,10 +104,12 @@ public sealed partial class MainViewModel(
     public bool HasNoTransfers => !HasTransfers;
     public bool ShowDiscoveryProgress => IsDiscovering && !HasDevices;
     public bool ShowDiscoveryHint => !IsDiscovering && (DiscoveryError is not null || !HasDevices);
-    public string DiscoveryHint => DiscoveryError ?? "暂未发现设备。请确认两端已登录同一小米账号并连接同一局域网。";
+    public string DiscoveryHint => LanStatus ?? DiscoveryError ??
+        "暂未发现设备。请确认两端已登录同一小米账号并连接同一局域网。";
 
     public async Task RestoreAsync(CancellationToken token)
     {
+        DiagnosticLog.Info("Account", "开始恢复登录。");
         try
         {
             await RestoreReceiveSettingsAsync(token);
@@ -113,12 +118,18 @@ public sealed partial class MainViewModel(
                 token.ThrowIfCancellationRequested();
                 await StartSessionAsync(token);
             }
+            else
+            {
+                DiagnosticLog.Info("Account", "没有可恢复的登录。");
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            DiagnosticLog.Info("Account", "恢复登录已取消。");
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            DiagnosticLog.Exception("Account", "恢复登录失败", error);
             Error = "无法恢复登录，请重新扫码。";
         }
         finally
@@ -129,13 +140,16 @@ public sealed partial class MainViewModel(
 
     public async Task SignInAsync(Func<ReadOnlyMemory<byte>, Task> showQrCode, CancellationToken token)
     {
+        DiagnosticLog.Info("Account", "开始扫码登录。");
         await Task.Run(() => account.SignInAsync(showQrCode, token), token);
         token.ThrowIfCancellationRequested();
         await StartSessionAsync(token);
+        DiagnosticLog.Info("Account", "扫码登录会话已启动。");
     }
 
     private async Task StartSessionAsync(CancellationToken token)
     {
+        DiagnosticLog.Info("Session", "开始启动互传会话。");
         var cached = await LoadDevicesAsync(token);
         var autoReceive = await Task.Run(() => receiveSettings.LoadAutoReceiveAsync(token), token);
         token.ThrowIfCancellationRequested();
@@ -152,12 +166,15 @@ public sealed partial class MainViewModel(
             IsSignedIn = true;
             Error = null;
             CanChangeAutoReceive = true;
+            DiagnosticLog.Info("Session",
+                $"互传会话已启动：缓存设备 {cached?.Devices.Count ?? 0} 台，自动接收={autoReceive}。");
             // 扫码框关闭会取消它的令牌，账号资料应跟随整个登录会话。
             _profileCancellation = new CancellationTokenSource();
             _profileWork = LoadProfileAsync(_profileCancellation.Token);
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            DiagnosticLog.Exception("Session", "启动互传会话失败", error);
             await StopSessionAsync();
             Error = "无法启动互传，请检查接收位置与网络连接后重新登录。";
         }
@@ -192,11 +209,13 @@ public sealed partial class MainViewModel(
         {
             // 资料服务或图片解码失败时，保留已有信息和本地互传会话。
             System.Diagnostics.Trace.TraceWarning("未能加载完整的小米账号资料。");
+            DiagnosticLog.Warning("Account", "未能加载完整的小米账号资料。");
         }
     }
 
     public async Task SignOutAsync()
     {
+        DiagnosticLog.Info("Account", "开始退出登录。");
         IsChangingAccount = true;
         try
         {
@@ -209,9 +228,11 @@ public sealed partial class MainViewModel(
                 await Task.Run(account.SignOut);
             }
             Error = null;
+            DiagnosticLog.Info("Account", "退出登录完成。");
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            DiagnosticLog.Exception("Account", "退出登录失败", error);
             Error = "未能完成退出登录，请重启应用后重试。";
         }
         finally
@@ -242,9 +263,14 @@ public sealed partial class MainViewModel(
 
         IsDiscovering = _session.IsAuthenticating;
         DiscoveryError = _session.DiscoveryError;
+        if (DiscoveryError is not null && DiscoveryError != _lastDiscoveryError)
+            DiagnosticLog.Warning("Discovery", "设备发现失败。");
+        _lastDiscoveryError = DiscoveryError;
         var devices = _session.Devices;
-        if (!Devices.SequenceEqual(devices))
+        // 断线和重连通知可能合并。会话仅在名称、身份或连接代次变化时替换设备对象。
+        if (!Devices.SequenceEqual(devices, ReferenceEqualityComparer.Instance))
         {
+            DiagnosticLog.Info("Discovery", $"已认证设备 {devices.Count} 台。");
             Devices = devices;
             UpdateDeviceCards(devices);
             UpdateDeviceSelection();
@@ -260,12 +286,26 @@ public sealed partial class MainViewModel(
                 {
                     continue;
                 }
+                var previousPhase = item.Phase;
+                var previousBytes = item.Progress.BytesTransferred;
                 item.Update(snapshot);
+                if (previousPhase != snapshot.Progress.Phase)
+                    DiagnosticLog.Info("Transfer",
+                        $"{snapshot.Direction} {snapshot.Progress.Phase}：{snapshot.Files.Count} 个文件，" +
+                        $"{snapshot.Progress.BytesTransferred}/{snapshot.Progress.TotalBytes} 字节。");
+                else if (snapshot.Progress.Phase == TransferPhase.Transferring &&
+                    snapshot.Progress.BytesTransferred - previousBytes >= 8L * 1024 * 1024)
+                    DiagnosticLog.Info("Transfer",
+                        $"{snapshot.Direction} 进度：" +
+                        $"{snapshot.Progress.BytesTransferred}/{snapshot.Progress.TotalBytes} 字节。");
                 recentChanged |= !item.IsActive;
             }
             else
             {
                 item = new TransferItemViewModel(snapshot, id => _session?.Cancel(id));
+                DiagnosticLog.Info("Transfer",
+                    $"新任务：{snapshot.Direction}，" +
+                    $"{snapshot.Files.Count} 个文件，{snapshot.Progress.TotalBytes} 字节。");
                 _transfersById.Add(snapshot.Id, item);
                 Transfers.Insert(0, item);
                 recentChanged = true;
@@ -282,12 +322,16 @@ public sealed partial class MainViewModel(
 
     private void UpdateDeviceCards(IReadOnlyList<TransferDevice> devices)
     {
-        // 端点变化后新建会话。只有重新通过同账号认证的设备才能恢复自己的开关。
-        var previous = DeviceCards.ToDictionary(card => card.Device.Id, StringComparer.Ordinal);
+        // 同一稳定身份可复用待发列表，只有同一次在线连接才能复用设备卡。
+        var previous = DeviceCards.ToDictionary(card => card.Device.StableId, StringComparer.Ordinal);
         var current = new List<DeviceViewModel>(devices.Count);
         foreach (var device in devices.DistinctBy(item => item.StableId, StringComparer.Ordinal))
         {
-            if (previous.Remove(device.Id, out var card)) card.Device = device;
+            if (previous.TryGetValue(device.StableId, out var card) && card.Device.IsSameConnection(device))
+            {
+                previous.Remove(device.StableId);
+                card.Device = device;
+            }
             else card = CreateDeviceCard(device);
             card.Sender.Target = device;
             current.Add(card);
@@ -295,9 +339,10 @@ public sealed partial class MainViewModel(
         _disconnecting.RemoveAll(item => item.Work.IsCompletedSuccessfully);
         foreach (var removed in previous.Values)
         {
-            // 地址变化时新卡已绑定同一个发送清单，旧卡退出不能解除新连接。
+            DiagnosticLog.Info("Device", "设备离线。");
+            // 同址重连时新卡也可能已绑定同一个发送清单，旧卡退出不能解除新连接。
             var sender = removed.Sender;
-            if (sender.Target?.Id == removed.Device.Id)
+            if (removed.Device.IsSameConnection(sender.Target))
             {
                 sender.Target = null;
                 if (!sender.HasFiles && !sender.IsSending) _senders.Remove(removed.Device.StableId);
@@ -307,6 +352,7 @@ public sealed partial class MainViewModel(
         }
         foreach (var added in current.Except(DeviceCards))
         {
+            DiagnosticLog.Info("Device", "设备已认证。");
             // 同一台手机换地址时，旧连接的退订必须先于新连接的订阅完成。
             var id = added.Device.StableId;
             var previousSession = Task.WhenAll(_disconnecting.Where(item => item.StableId == id).Select(item => item.Work));
@@ -334,9 +380,11 @@ public sealed partial class MainViewModel(
             RememberClipboardFormats);
     }
 
-    [RelayCommand(CanExecute = nameof(IsSignedIn))]
+    [RelayCommand(CanExecute = nameof(CanRefreshDevices))]
     private void Refresh()
     {
+        if (!CanRefreshDevices) return;
+        DiagnosticLog.Info("Discovery", "用户手动刷新设备。");
         IsDiscovering = true;
         DiscoveryError = null;
         _ = QueueDeviceSaveAsync();
@@ -352,8 +400,10 @@ public sealed partial class MainViewModel(
 
     private async Task StopSessionAsync()
     {
+        DiagnosticLog.Info("Session", "开始停止互传会话。");
         if (_session is not { } session)
         {
+            DiagnosticLog.Info("Session", "没有运行中的互传会话。");
             return;
         }
 
@@ -375,7 +425,7 @@ public sealed partial class MainViewModel(
         UpdateDeviceSelection();
         try
         {
-            await Task.WhenAll(session.DisposeAsync().AsTask(), cancelProfile, _profileWork, _autoReceiveWrite,
+            await Task.WhenAll(session.DisposeAsync().AsTask(), PendingLanChange, cancelProfile, _profileWork, _autoReceiveWrite,
                 SaveDevicesAsync(_cacheWrite), Task.WhenAll(_disconnecting.Select(item => item.Work)));
         }
         finally
@@ -387,6 +437,7 @@ public sealed partial class MainViewModel(
             _transfersById.Clear();
             Transfers.Clear();
             RecentTransfers = [];
+            DiagnosticLog.Info("Session", "互传会话已停止。");
         }
     }
 
