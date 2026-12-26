@@ -5,7 +5,7 @@ using OhMyHyperConnect.Core.Cloud;
 
 namespace OhMyHyperConnect.Cloud;
 
-public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices, ICloudDeviceVerification
+public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices, ICloudDeviceVerification, ICloudNoteExport
 {
     private readonly HttpClient _client;
     private readonly XiaomiDriveSessionStore _store;

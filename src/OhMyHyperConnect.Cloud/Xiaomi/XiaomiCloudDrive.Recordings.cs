@@ -1,4 +1,5 @@
 // 独立实现。录音接口字段和分页约定参考 micloud-cli 8f7f043（AGPL-3.0-only）docs/recording-api.md。
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -107,8 +108,12 @@ public sealed partial class XiaomiCloudDrive
             restrictedIds.UnionWith(verificationIds);
             invalidIds.ExceptWith(removedIds);
             invalidIds.ExceptWith(restrictedIds);
-            items.RemoveAll(item => restrictedIds.Contains(item.Id) || removedIds.Contains(item.Id) ||
-                invalidIds.Contains(item.Id));
+            var exclusions = ImmutableDictionary.CreateBuilder<string, CloudRecordingExclusion>(StringComparer.Ordinal);
+            foreach (var id in invalidIds) exclusions[id] = CloudRecordingExclusion.Invalid;
+            foreach (var id in removedIds) exclusions[id] = CloudRecordingExclusion.Removed;
+            // 同一 ID 同时存在删除和受限副本时，沿用原来的受限计数。
+            foreach (var id in restrictedIds) exclusions[id] = CloudRecordingExclusion.Restricted;
+            items.RemoveAll(item => exclusions.ContainsKey(item.Id));
             // 没有任何可用记录且元数据缺失时仍报告原始数据错误，避免整页损坏显示成空列表。
             if (items.Count == 0 && restrictedIds.Count == 0 && restrictedWithoutId == 0 &&
                 (invalidWithoutId > 0 || malformed && invalidIds.Count > 0))
@@ -118,7 +123,8 @@ public sealed partial class XiaomiCloudDrive
             {
                 RequiresVerification = verificationIds.Count > 0,
                 HasIntegrityFailure = hasIntegrityFailure,
-                InvalidCount = invalidIds.Count + invalidWithoutId
+                InvalidCount = invalidIds.Count + invalidWithoutId,
+                RecordingExclusions = exclusions.ToImmutable()
             };
         }, cancellationToken);
 

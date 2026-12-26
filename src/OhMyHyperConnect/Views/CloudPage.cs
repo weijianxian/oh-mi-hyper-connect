@@ -23,7 +23,7 @@ internal sealed class CloudPage
     internal static Uri WebAddress(CloudService? service) => new(service switch
     {
         CloudService.Recordings => "https://i.mi.com/record",
-        CloudService.Notes => "https://i.mi.com/note/h5#/",
+        CloudService.Notes or CloudService.Todos => "https://i.mi.com/note/h5#/",
         CloudService.Gallery => "https://i.mi.com/gallery/h5#/photo",
         CloudService.Albums => "https://i.mi.com/gallery/h5#/album",
         _ => "https://i.mi.com/"

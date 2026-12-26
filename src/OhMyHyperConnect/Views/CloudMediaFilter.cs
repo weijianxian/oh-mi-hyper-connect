@@ -10,9 +10,9 @@ namespace OhMyHyperConnect.Views;
 internal enum CloudMediaOrder { Original, Newest, Oldest, NameAscending, NameDescending, Largest, Smallest, Longest, Shortest }
 
 /// <summary>对当前页或已取回的查找结果做本地筛选和排序。</summary>
-internal sealed record CloudMediaFilter(CloudMediaQuery Query, CloudMediaOrder Order = CloudMediaOrder.Original)
+internal sealed record CloudMediaFilter(CloudLibraryQuery Query, CloudMediaOrder Order = CloudMediaOrder.Original)
 {
-    internal CloudMediaFilter() : this(new CloudMediaQuery()) { }
+    internal CloudMediaFilter() : this(new CloudLibraryQuery()) { }
 
     internal bool IsDefault => !Query.IsFiltered && !Query.UseCloudTime && Order == CloudMediaOrder.Original;
 
@@ -45,16 +45,24 @@ internal sealed record CloudMediaFilter(CloudMediaQuery Query, CloudMediaOrder O
         var name = new TextBox
         {
             Header = searchScope != null ? $"跨页查找 · {searchScope}" : results ? "在结果中按名称筛选" : "在本页按名称查找",
-            Text = Query.Name, PlaceholderText = recordings ? "录音名称或应用来源" : "名称包含…", MaxLength = 256,
+            Text = Query.Name, MaxLength = 256,
+            PlaceholderText = service switch
+            {
+                CloudService.Recordings => "录音名称或应用来源",
+                CloudService.Notes => "标题或摘要",
+                _ => "名称包含…"
+            },
             IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
         var from = new CalendarDatePicker
         {
-            Header = "开始日期", PlaceholderText = "不限", Date = Query.From, HorizontalAlignment = HorizontalAlignment.Stretch
+            Header = service == CloudService.Notes ? "修改日期从" : "开始日期", PlaceholderText = "不限",
+            Date = Query.From, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var to = new CalendarDatePicker
         {
-            Header = "结束日期", PlaceholderText = "不限", Date = Query.To, HorizontalAlignment = HorizontalAlignment.Stretch
+            Header = service == CloudService.Notes ? "修改日期至" : "结束日期", PlaceholderText = "不限",
+            Date = Query.To, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var order = new ComboBox
         {
@@ -91,7 +99,13 @@ internal sealed record CloudMediaFilter(CloudMediaQuery Query, CloudMediaOrder O
         order.SelectedIndex = (int)Order;
         var warning = Detail("结束日期不能早于开始日期。").Live();
         var confirm = new Button { Content = "应用", Style = Style("AccentButtonStyle") }
-            .OnClick((_, _) => apply(new CloudMediaFilter(CurrentQuery(), (CloudMediaOrder)order.SelectedIndex)));
+            .OnClick((_, _) => Submit());
+        name.KeyDown += (_, args) =>
+        {
+            if (args.Key != Windows.System.VirtualKey.Enter || !confirm.IsEnabled) return;
+            args.Handled = true;
+            Submit();
+        };
         var reset = new Button { Content = "重置" }.OnClick((_, _) =>
         {
             if (searchScope == null) apply(new CloudMediaFilter());
@@ -109,8 +123,8 @@ internal sealed record CloudMediaFilter(CloudMediaQuery Query, CloudMediaOrder O
         if (searchScope == null) content.Children.Add(order);
         else
         {
-            content.Children.Add(Detail($"从第 1 页开始，最多查找 {CloudLibraryViewModel.MediaSearchPageLimit} 页，" +
-                $"保留前 {CloudLibraryViewModel.MediaSearchItemLimit} 个匹配项。"));
+            content.Children.Add(Detail($"从第 1 页开始，最多查找 {CloudLibraryViewModel.SearchPageLimit} 页，" +
+                $"保留前 {CloudLibraryViewModel.SearchItemLimit} 个匹配项。"));
             name.TextChanged += (_, _) => Validate();
             if (category != null) category.SelectionChanged += (_, _) => Validate();
         }
@@ -124,9 +138,11 @@ internal sealed record CloudMediaFilter(CloudMediaQuery Query, CloudMediaOrder O
         editor.MaxHeight = Math.Clamp(availableHeight - 96, 144, 416);
         return editor;
 
-        CloudMediaQuery CurrentQuery() => new(name.Text.Trim(), from.Date, to.Date,
+        CloudLibraryQuery CurrentQuery() => new(name.Text.Trim(), from.Date, to.Date,
             category is { SelectedIndex: > 0 } ? (CloudRecordingKind)(category.SelectedIndex - 1) : null,
             time?.SelectedIndex == 1);
+
+        void Submit() => apply(new CloudMediaFilter(CurrentQuery(), (CloudMediaOrder)order.SelectedIndex));
 
         void Validate()
         {

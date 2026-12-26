@@ -1,6 +1,9 @@
+using System.Collections.Immutable;
+using System.Text.Json.Serialization;
+
 namespace OhMyHyperConnect.Core.Cloud;
 
-public enum CloudService { Gallery, Albums, Recordings, Notes }
+public enum CloudService { Gallery, Albums, Recordings, Notes, Todos }
 
 public sealed record CloudServiceItem(string Id, string Name, DateTimeOffset? Modified = null,
     long? Size = null, string? Sha1 = null, string? Description = null, bool IsVideo = false)
@@ -8,7 +11,11 @@ public sealed record CloudServiceItem(string Id, string Name, DateTimeOffset? Mo
     // 受保护的列表项在读取详情时须再次确认，避免误用普通下载地址。
     public bool IsProtected { get; init; }
     public CloudRecordingInfo? Recording { get; init; }
+    public CloudNoteMetadata? Note { get; init; }
+    public CloudTodo? Todo { get; init; }
 }
+
+public enum CloudRecordingExclusion { Invalid, Removed, Restricted }
 
 public sealed record CloudServicePage(IReadOnlyList<CloudServiceItem> Items, string? NextPage = null,
     int ProtectedCount = 0)
@@ -17,6 +24,11 @@ public sealed record CloudServicePage(IReadOnlyList<CloudServiceItem> Items, str
     public bool RequiresVerification { get; init; }
     public bool HasIntegrityFailure { get; init; }
     public int InvalidCount { get; init; }
+
+    // 仅携带本页排除的录音 ID，计数已包含其中的受限项和无效项。跨页查找自行合并。
+    [JsonIgnore]
+    public ImmutableDictionary<string, CloudRecordingExclusion> RecordingExclusions { get; init; } =
+        ImmutableDictionary<string, CloudRecordingExclusion>.Empty;
 }
 
 public sealed class CloudContentIntegrityException()
@@ -71,6 +83,11 @@ public sealed class CloudRecordingException(string message) : Exception(message)
         CloudRecordingDataError.Checksum => "录音文件的 SHA-1 校验失败，请刷新录音列表后重新下载。",
         _ => throw new ArgumentOutOfRangeException(nameof(error))
     }) => DataError = error;
+}
+
+public interface ICloudNoteExport
+{
+    Task<string> ReadNoteMarkdownAsync(CloudServiceItem item, CancellationToken cancellationToken);
 }
 
 /// <summary>复用云盘授权。列表逐页读取，缩略图和预览只保留在当前会话。</summary>

@@ -10,71 +10,149 @@ namespace OhMyHyperConnect.Cloud;
 
 public sealed partial class XiaomiCloudDrive
 {
+    private const string NoteListPath = "/note/full/page/";
+
     public Task<CloudServicePage> ListNotesAsync(string? page, CancellationToken cancellationToken) =>
         ExecuteAsync(async token =>
         {
+            var session = _session ?? throw new CloudLoginRequiredException();
+            _noteFolders.TryGetValue(session, out var previous);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var path = FormattableString.Invariant($"/note/full/page/?limit=50&ts={now}");
+            var path = FormattableString.Invariant($"{NoteListPath}?limit=50&ts={now}");
             if (!string.IsNullOrEmpty(page))
                 path += "&syncTag=" + Uri.EscapeDataString(CheckedNoteTag(page));
             var data = await ReadServiceDataAsync(path, token).ConfigureAwait(false);
             var next = NextNoteTag(data, page);
-            // 文件夹与笔记分开返回，仅有文件夹的页也可能带有下一页游标。
-            if (!data.TryGetProperty("entries", out var entries))
-                return new CloudServicePage([], next);
-            if (entries.ValueKind != JsonValueKind.Array) throw InvalidResponse();
+            // 本次读取可能续期。新授权只能从当前响应开始积累文件夹信息。
+            if (!ReferenceEquals(session, _session))
+            {
+                session = _session ?? throw new CloudLoginRequiredException();
+                previous = null;
+            }
+            var unavailable = new HashSet<string>(StringComparer.Ordinal);
+            var folders = ReadNoteFolders(data, page, next, previous, unavailable, token);
 
             var items = new List<CloudServiceItem>();
+            var listSession = new WeakReference<XiaomiDriveSession>(session);
             var protectedCount = 0;
+            var incompleteFolders = 0;
             var requiresVerification = false;
             var hasIntegrityFailure = false;
-            foreach (var entry in entries.EnumerateArray())
+            foreach (var entry in NoteRows(data, "entries"))
             {
                 token.ThrowIfCancellationRequested();
-                if (entry.ValueKind != JsonValueKind.Object) throw InvalidResponse();
-                if (IsRemoved(entry) || IsNoteFolder(entry)) continue;
-                if (!CheckNoteAccess(entry, out var extra, skipRestricted: true))
+                if (IsNoteFolder(entry)) continue;
+                if (IsRemoved(entry))
                 {
+                    Hide(entry);
+                    continue;
+                }
+                if (!CheckNoteAccess(entry, out var extra, out var folderId, skipRestricted: true))
+                {
+                    Hide(entry);
                     protectedCount++;
+                    continue;
+                }
+                // 文件夹可能在尚未读取的后页。缺少父链的笔记不计入受保护数量，也不触发验证。
+                var access = folders.Resolve(folderId, out var folderName);
+                if (access != NoteFolderAccess.Visible)
+                {
+                    Hide(entry);
+                    if (access == NoteFolderAccess.Incomplete) incompleteFolders++;
+                    else protectedCount++;
                     continue;
                 }
                 try
                 {
-                    items.Add(ParseNoteItem(entry, extra));
+                    var validTag = TryNoteImageTag(entry, out var tag);
+                    var item = ParseNoteItem(entry, extra, folderId, folderName, listSession, tag, token);
+                    if (!item.IsProtected && validTag && AllowsNoteImages(entry, extra))
+                        _noteImageOwners.Add(item, new NoteImageOwner(listSession, tag, NoteImageFiles(entry, token)));
+                    items.Add(item);
                 }
                 catch (CloudVerificationRequiredException)
                 {
+                    Hide(entry);
                     protectedCount++;
                     requiresVerification = true;
                 }
                 catch (CloudContentIntegrityException)
                 {
+                    Hide(entry);
                     protectedCount++;
                     hasIntegrityFailure = true;
                 }
             }
+            folders.FinishPage();
+            // 文件夹独占一页时也要记住它。失败、取消或过期的请求不能写回名称。
+            lock (_state)
+            {
+                token.ThrowIfCancellationRequested();
+                _noteFolders.TryGetValue(session, out var current);
+                if (!ReferenceEquals(session, _session) || !ReferenceEquals(previous, current))
+                    throw IncompleteList();
+                _noteFolders.AddOrUpdate(session, folders);
+            }
             return new CloudServicePage(items, next, protectedCount)
             {
                 RequiresVerification = requiresVerification,
-                HasIntegrityFailure = hasIntegrityFailure
+                HasIntegrityFailure = hasIntegrityFailure,
+                InvalidCount = incompleteFolders
             };
+
+            void Hide(JsonElement entry)
+            {
+                // 受限条目仅用有效标识撤下同一分页链中的重复项。
+                try
+                {
+                    if (Field(entry, "id") is { } id) unavailable.Add(CheckedId(id));
+                }
+                catch (InvalidDataException) { }
+                if (unavailable.Count > 50_000) throw IncompleteList();
+            }
         }, cancellationToken);
 
-    public Task<string> ReadNoteAsync(CloudServiceItem item, CancellationToken cancellationToken)
+    public Task<string> ReadNoteAsync(CloudServiceItem item, CancellationToken cancellationToken) =>
+        ReadNoteAsync(item, markdown: false, cancellationToken);
+
+    public Task<string> ReadNoteMarkdownAsync(CloudServiceItem item, CancellationToken cancellationToken) =>
+        ReadNoteAsync(item, markdown: true, cancellationToken);
+
+    private async Task<(JsonElement Entry, JsonElement Extra, string Content, string Title, string Heading)>
+        ReadNoteDetailAsync(CloudServiceItem item, CancellationToken token)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var path = FormattableString.Invariant($"/note/note/{CheckedId(item.Id)}/?ts={now}");
+        var data = await ReadServiceDataAsync(path, token).ConfigureAwait(false);
+        var entry = Property(data, "entry", JsonValueKind.Object);
+        CheckNoteAccess(entry, out var extra, out var folderId);
+        if (Required(entry, "id") != item.Id || IsNoteFolder(entry))
+            throw NoteChanged();
+        // 续期与内容变更可能同时发生。已知版本冲突不能当成单纯续期自动重试。
+        _noteOwners.TryGetValue(item, out var origin);
+        TryNoteImageTag(entry, out var tag);
+        var modified = OptionalNoteTime(entry, "modifyDate");
+        if (origin != null && (origin.Tag != null && origin.Tag != tag ||
+            origin.Modified != null && modified != null && origin.Modified != modified))
+            throw NoteChanged();
+        CheckNoteFolder(folderId, item);
+        if (item.IsProtected && !HasRecordEnvelope(entry))
+            throw new CloudEncryptionException(isUnconfirmed: true);
+        var title = NoteTitle(entry, extra, token);
+        var content = ReadNoteContent(entry, preview: false);
+        var heading = CheckNoteVersion(origin, entry, title, content, tag, modified, token);
+        return (entry, extra, content, title, heading);
+    }
+
+    private Task<string> ReadNoteAsync(CloudServiceItem item, bool markdown, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(item);
         return ExecuteAsync(async token =>
         {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var path = FormattableString.Invariant($"/note/note/{CheckedId(item.Id)}/?ts={now}");
-            var data = await ReadServiceDataAsync(path, token).ConfigureAwait(false);
-            var entry = Property(data, "entry", JsonValueKind.Object);
-            CheckNoteAccess(entry, out _);
-            if (Required(entry, "id") != item.Id || IsNoteFolder(entry))
-                throw new InvalidDataException("云端笔记已变更，请刷新后重试。");
-            if (item.IsProtected && !HasRecordEnvelope(entry))
-                throw new CloudEncryptionException(isUnconfirmed: true);
-            return NoteText(entry, ReadNoteContent(entry, preview: false));
+            var (entry, _, content, _, heading) = await ReadNoteDetailAsync(item, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!markdown) return NoteText(entry, content, token);
+            return NoteFormatter.Markdown(entry, content, heading, token);
         }, cancellationToken);
     }
 
@@ -95,12 +173,15 @@ public sealed partial class XiaomiCloudDrive
     private static bool IsNoteFolder(JsonElement entry) =>
         string.Equals(Field(entry, "type"), "folder", StringComparison.OrdinalIgnoreCase);
 
-    private bool CheckNoteAccess(JsonElement entry, out JsonElement extra, bool skipRestricted = false)
+    private bool CheckNoteAccess(JsonElement entry, out JsonElement extra, out string? folderId,
+        bool skipRestricted = false, bool allowRecordEnvelope = true)
     {
         extra = default;
-        if (!CheckServiceAccess(entry, skipRestricted, allowRecordEnvelope: true)) return false;
+        folderId = null;
+        if (!CheckServiceAccess(entry, skipRestricted, allowRecordEnvelope)) return false;
         // 小米笔记的私密文件夹固定为 2，接口可能返回数字或字符串。
-        if (Field(entry, "folderId")?.Trim().TrimStart('0') == "2")
+        folderId = NoteFolderId(entry);
+        if (folderId == "2")
             return skipRestricted ? false : throw new CloudItemAccessException();
         if (entry.TryGetProperty("setting", out var setting) && setting.ValueKind != JsonValueKind.Null &&
             !CheckServiceAccess(setting, skipRestricted)) return false;
@@ -140,13 +221,20 @@ public sealed partial class XiaomiCloudDrive
         return record is null || content.Length == 0 ? content : record.DecryptText(content);
     }
 
-    private CloudServiceItem ParseNoteItem(JsonElement entry, JsonElement extra)
+    private static string NoteTitle(JsonElement entry, JsonElement extra, CancellationToken token)
     {
-        var id = CheckedId(Required(entry, "id"));
         var title = extra.ValueKind == JsonValueKind.Object ? Field(extra, "title") : null;
         if (string.IsNullOrWhiteSpace(title)) title = Field(entry, "subject");
-        var text = NoteText(entry, ReadNoteContent(entry, preview: true)).Trim();
-        var name = NoteText(entry, title ?? "").Trim();
+        return NoteText(entry, title ?? "", token).Trim();
+    }
+
+    private CloudServiceItem ParseNoteItem(JsonElement entry, JsonElement extra, string? folderId,
+        string? folderName, WeakReference<XiaomiDriveSession> session, string? tag, CancellationToken token)
+    {
+        var id = CheckedId(Required(entry, "id"));
+        var text = NoteText(entry, ReadNoteContent(entry, preview: true), token).Trim();
+        var title = NoteTitle(entry, extra, token);
+        var name = title;
         if (name.Length == 0)
         {
             var end = text.IndexOfAny(['\r', '\n']);
@@ -154,26 +242,45 @@ public sealed partial class XiaomiCloudDrive
             text = end < 0 ? "" : text[end..].TrimStart();
         }
         var summary = text.Length == 0 || text == name ? null : NotePreview(text, 120);
-        return new CloudServiceItem(id, name.Length == 0 ? "无标题笔记" : NotePreview(name, 80),
-            ServiceTime(entry, "modifyDate", "createDate"), Description: summary)
-            { IsProtected = HasRecordEnvelope(entry) };
+        var modified = ServiceTime(entry, "modifyDate", "createDate");
+        var created = OptionalNoteTime(entry, "createDate");
+        var pinned = entry.TryGetProperty("setting", out var setting) && setting.ValueKind == JsonValueKind.Object
+            ? OptionalNoteTime(setting, "stickyTime") : null;
+        var item = new CloudServiceItem(id, name.Length == 0 ? "无标题笔记" : NotePreview(name, 80),
+            modified, Description: summary)
+        {
+            IsProtected = HasRecordEnvelope(entry),
+            Note = new CloudNoteMetadata(folderId, folderName, pinned, created)
+        };
+        var firstLine = title.Length == 0 && name.Length > 0 ? item.Name : null;
+        _noteOwners.Add(item, new NoteOrigin(session, tag, OptionalNoteTime(entry, "modifyDate"), title, firstLine));
+        return item;
     }
 
-    private static string NotePreview(string text, int limit)
+    private static DateTimeOffset? OptionalNoteTime(JsonElement source, string name)
     {
-        if (text.Length <= limit) return text.ReplaceLineEndings(" ");
+        if (!source.TryGetProperty(name, out var value) ||
+            value.ValueKind is not (JsonValueKind.String or JsonValueKind.Number) ||
+            !long.TryParse(value.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) ||
+            milliseconds <= 0 || milliseconds > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()) return null;
+        return DateTimeOffset.FromUnixTimeMilliseconds(milliseconds);
+    }
+
+    private static string NotePreview(ReadOnlySpan<char> text, int limit)
+    {
+        if (text.Length <= limit) return text.ToString().ReplaceLineEndings(" ");
         if (char.IsHighSurrogate(text[limit - 1])) limit--;
-        return text[..limit].ReplaceLineEndings(" ") + "…";
+        return text[..limit].ToString().ReplaceLineEndings(" ") + "…";
     }
 
-    private static string NoteText(JsonElement entry, string value)
+    private static string NoteText(JsonElement entry, string value, CancellationToken token)
     {
-        if (value.AsSpan().ContainsAny('<', '☺')) value = new NoteFormatter().Format(entry, value);
+        if (value.AsSpan().ContainsAny('<', '☺')) value = new NoteFormatter().Format(entry, value, token);
         // 实体只在排版完成后解码一次，正文写出的 &lt;img /&gt; 等仍是普通文字。
         return WebUtility.HtmlDecode(value);
     }
 
-    private sealed class NoteFormatter
+    private sealed partial class NoteFormatter(bool markdown = false)
     {
         private const RegexOptions Options =
             RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
@@ -185,7 +292,7 @@ public sealed partial class XiaomiCloudDrive
               \r\n? | \n
             | ☺[ \t]*(?<file>[^\s<>☺]+)(?<suffix><[^<>\r\n]*></>)?
             | <(?:new-format|0)\s*/>
-            | </?(?:(?-i:b|i|u)|delete|background|size|mid-size|h3-size) (?:{{AttributePattern}})* \s*/?>
+            | <(?<style>/?(?:(?-i:b|i|u)|delete|background|size|mid-size|h3-size)) (?:{{AttributePattern}})* \s*/?>
             | <(?<tag>/?(?:text|quote|bullet|order|input|align|hr|br)) (?:{{AttributePattern}})* \s*/?>
             | <(?<tag>/?(?:img|sound|video)) (?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)? /?>
             | <(?<tag>img|sound|video) [ \t]+ [^\r\n<]*
@@ -199,48 +306,64 @@ public sealed partial class XiaomiCloudDrive
         private bool _lineStarted;
         private bool _paragraphEnded;
 
-        public string Format(JsonElement entry, string value)
+        public string Format(JsonElement entry, string value, CancellationToken cancellationToken)
         {
             Dictionary<string, string>? attachments = null;
             var offset = 0;
             for (var token = Token.Match(value); token.Success; token = token.NextMatch())
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Append(value.AsSpan(offset, token.Index - offset));
                 offset = token.Index + token.Length;
                 if (token.ValueSpan[0] is '\r' or '\n') NewLine(token.ValueSpan);
                 else if (token.Groups["file"] is { Success: true } file)
                 {
                     attachments ??= AttachmentLabels(entry);
-                    if (attachments.TryGetValue(file.Value, out var label)) Append(label);
+                    if (attachments.TryGetValue(file.Value, out var label))
+                    {
+                        if (label == CloudNoteImage.Marker) WriteImage(default, file.Value);
+                        else Append(label);
+                    }
                     else Append(token.Groups["suffix"].Success ? "[附件]" : token.ValueSpan);
                 }
                 else if (token.Groups["tag"] is { Success: true } tag)
                     WriteTag(tag.Value.ToLowerInvariant(), token.ValueSpan);
+                else if (markdown && token.Groups["style"] is { Success: true } style)
+                    WriteStyle(style.Value.ToLowerInvariant(), token.ValueSpan);
             }
             Append(value.AsSpan(offset));
+            if (markdown) CloseStyles();
+            cancellationToken.ThrowIfCancellationRequested();
             return _text.ToString();
         }
 
         private void NewLine(ReadOnlySpan<char> ending)
         {
-            _text.Append(ending);
+            if (markdown) EndMarkdownLine();
+            else _text.Append(ending);
             if (!_ordered) Array.Clear(_numbers);
             _ordered = _lineStarted = _paragraphEnded = false;
         }
 
         // 段尾延迟到下一段再补换行，已有的换行和显式空段落各保留一次。
-        private void BeginLine(bool paragraph = false)
+        private void BeginLine(bool paragraph = false, bool list = false, bool divider = false)
         {
             if (_paragraphEnded || (paragraph && _lineStarted)) NewLine("\n");
-            if (!_lineStarted && _quoteDepth > 0) _text.Append("> ");
+            if (!_lineStarted && markdown) BeginMarkdownLine(list, divider);
+            if (!_lineStarted && _quoteDepth > 0)
+                _text.Append('>', markdown ? Math.Min(_quoteDepth, 8) : 1).Append(' ');
             _lineStarted = true;
         }
 
-        private void Append(ReadOnlySpan<char> text)
+        // 返回实际文字起点。换行、引用前缀和 Markdown 转义都可能改变输出长度。
+        private int Append(ReadOnlySpan<char> text)
         {
-            if (text.IsEmpty) return;
+            if (text.IsEmpty) return _text.Length;
             BeginLine();
-            _text.Append(text);
+            var start = _text.Length;
+            if (markdown) EscapeMarkdown(_text, WebUtility.HtmlDecode(text.ToString()));
+            else _text.Append(text);
+            return start;
         }
 
         private void WriteTag(string name, ReadOnlySpan<char> tag)
@@ -255,11 +378,11 @@ public sealed partial class XiaomiCloudDrive
                     _paragraphEnded = _lineStarted;
                     break;
                 case "br": NewLine("\n"); break;
-                case "img": Append("[图片]"); break;
+                case "img": WriteImage(tag); break;
                 case "sound": Append("[音频]"); break;
                 case "video": Append("[视频]"); break;
                 case "hr":
-                    BeginLine(paragraph: true);
+                    BeginLine(paragraph: true, divider: true);
                     _text.Append("---");
                     _paragraphEnded = true;
                     break;
@@ -273,9 +396,9 @@ public sealed partial class XiaomiCloudDrive
         {
             if (name == "input" && !AttributeValue(tag, "type").Equals("checkbox", StringComparison.OrdinalIgnoreCase))
                 return;
-            BeginLine(paragraph: true);
+            BeginLine(paragraph: true, list: name != "text");
             var level = Math.Clamp(NumberAttribute(tag, "indent"), 1, _numbers.Length) - 1;
-            _text.Append(' ', level * 2);
+            _text.Append(' ', level * (markdown && name != "text" ? 4 : 2));
             if (name == "bullet") _text.Append("- ");
             if (name == "input")
                 _text.Append(AttributeValue(tag, "checked").Equals("true", StringComparison.OrdinalIgnoreCase)
@@ -324,7 +447,7 @@ public sealed partial class XiaomiCloudDrive
                 if (id == null) continue;
                 labels[id] = AttachmentField(file, "mimeType") switch
                 {
-                    string mime when mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) => "[图片]",
+                    string mime when mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) => CloudNoteImage.Marker,
                     string mime when mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) => "[音频]",
                     string mime when mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase) => "[视频]",
                     _ => "[附件]"

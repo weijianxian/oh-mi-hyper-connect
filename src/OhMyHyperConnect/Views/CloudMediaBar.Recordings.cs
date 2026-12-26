@@ -25,7 +25,7 @@ internal sealed partial class CloudMediaBar
         var groups = ItemList.Create(months, "各月录音统计",
             row => Stack(2, new TextBlock { Text = row.Month }, Detail(row.Summary)),
             Math.Clamp(View.XamlRoot.Size.Height - 288, 96, 320));
-        var heading = _model.MediaSearch == null ? "本页录音" : "查找结果";
+        var heading = _model.PageSearch == null ? "本页录音" : "查找结果";
         if (query.IsFiltered) heading += "（已筛选）";
         var content = Stack(8, Heading(heading), Detail(Totals(items)),
             Heading(query.UseCloudTime ? "按云端修改月份" : "按月份 · 录制时间优先"), groups);

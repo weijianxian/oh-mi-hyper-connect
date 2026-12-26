@@ -15,11 +15,11 @@ public sealed partial class XiaomiCloudDrive
     private string? _pendingScope;
 
     public bool SupportsVerification(CloudService service) =>
-        service is CloudService.Recordings or CloudService.Notes or CloudService.Gallery or CloudService.Albums;
+        service is CloudService.Recordings or CloudService.Notes or CloudService.Todos or CloudService.Gallery or CloudService.Albums;
 
     private static string Scope(CloudService service) => service switch
     {
-        CloudService.Recordings or CloudService.Notes => "micloud",
+        CloudService.Recordings or CloudService.Notes or CloudService.Todos => "micloud",
         CloudService.Gallery or CloudService.Albums => "gallery",
         _ => throw new CloudEncryptionException()
     };
@@ -191,7 +191,7 @@ public sealed partial class XiaomiCloudDrive
         request.Headers.Referrer = new Uri(Cloud, service switch
         {
             CloudService.Recordings => "record",
-            CloudService.Notes => "note/h5",
+            CloudService.Notes or CloudService.Todos => "note/h5",
             _ => "gallery/h5"
         });
         request.Headers.Accept.ParseAdd("application/json, text/plain, */*");

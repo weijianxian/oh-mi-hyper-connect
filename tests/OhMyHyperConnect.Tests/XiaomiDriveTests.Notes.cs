@@ -62,6 +62,85 @@ public sealed partial class XiaomiDriveTests
     }
 
     [TestMethod]
+    public async Task NoteListAcceptsResultOnlyAndStillChecksVisibilityAndPagination()
+    {
+        await using var drive = CreateDrive();
+        await drive.SignInAsync(DisplayAsync, default);
+        object[] entries = [new { id = 9001, subject = "笔记" }, new { id = 9002, folderId = 2 }];
+        var data = new { entries, lastPage = false, syncTag = "next" };
+        _routes[NoteListPath] = _ => Json(new { result = "ok", data });
+        var first = await drive.ListNotesAsync(null, default);
+        Assert.AreEqual("9001", first.Items.Single().Id);
+        Assert.AreEqual(1, first.ProtectedCount);
+        Assert.AreEqual("next", first.NextPage);
+
+        // micloud-cli 的笔记分页样本，末页仍带 syncTag。
+        _routes[NoteListPath] = _ => new()
+        {
+            Content = new StringContent(
+                """{"result":"ok","data":{"entries":[],"folders":[],"lastPage":true,"syncTag":"s"}}""")
+        };
+        var last = await drive.ListNotesAsync(first.NextPage, default);
+        Assert.IsEmpty(last.Items);
+        Assert.IsNull(last.NextPage);
+    }
+
+    [TestMethod]
+    public async Task NoteListResultCannotOverrideStatusAccountOrPageValidation()
+    {
+        await using var drive = CreateDrive();
+        await drive.SignInAsync(DisplayAsync, default);
+        var data = new { lastPage = true };
+        foreach (var envelope in new object[]
+        {
+            new { result = "ok", code = 10001, data },
+            new { result = "ok", code = (object?)null, data },
+            new { result = "ok", code = "", data },
+            new { result = "ok", code = false, data },
+            new { result = "ok", R = 500, data },
+            new { result = "ok", R = (object?)null, data },
+            new { result = "error", data },
+            new { result = "ok", userId = "other", data },
+            new { result = "ok", data = new { userId = "other", lastPage = true } },
+            new { result = "ok" },
+            new { result = "ok", data = (object?)null },
+            new { result = "ok", data = new { entries = "invalid" } },
+            new { result = "ok", data = new { lastPage = false } }
+        })
+        {
+            _routes[NoteListPath] = _ => Json(envelope);
+            await Assert.ThrowsAsync<InvalidDataException>(() => drive.ListNotesAsync(null, default));
+        }
+
+        _routes[NoteListPath] = _ =>
+        {
+            var response = Json(new { result = "ok", data });
+            response.Headers.Add("Set-Cookie", "userId=other; Path=/; Secure");
+            return response;
+        };
+        await Assert.ThrowsAsync<InvalidDataException>(() => drive.ListNotesAsync(null, default));
+
+        _routes[NoteListPath] = _ => Json(new { result = "ok", R = 403, data });
+        await Assert.ThrowsAsync<CloudItemAccessException>(() => drive.ListNotesAsync(null, default));
+        _routes[NoteListPath] = _ => Json(new { result = "ok", code = 401, data });
+        await Assert.ThrowsAsync<CloudItemAccessException>(() => drive.ListNotesAsync(null, default));
+        Assert.AreEqual(1, _exchanges);
+    }
+
+    [TestMethod]
+    public async Task NoteDetailAndDriveListingStillRequireSuccessCode()
+    {
+        await using var drive = CreateDrive();
+        await drive.SignInAsync(DisplayAsync, default);
+        var entry = new { id = 9001, content = "正文" };
+        _routes[NoteDetailPath] = _ => Json(new { result = "ok", data = new { entry } });
+        await Assert.ThrowsAsync<InvalidDataException>(() => drive.ReadNoteAsync(NoteItem, default));
+        var data = new { records = Array.Empty<object>(), hasMore = false };
+        _routes[Children] = _ => Json(new { result = "ok", data });
+        await Assert.ThrowsAsync<InvalidDataException>(() => drive.ListAsync(null, default));
+    }
+
+    [TestMethod]
     public async Task NotePagesRejectStalledCursorsAndAmbiguousProtection()
     {
         await using var drive = CreateDrive();

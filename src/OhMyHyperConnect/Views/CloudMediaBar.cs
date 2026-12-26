@@ -31,11 +31,11 @@ internal sealed partial class CloudMediaBar
     private readonly TextBlock _path = SingleLine();
     private readonly Grid _result;
     private ListViewBase? _list;
-    private CloudMediaQuery? _resultQuery;
+    private CloudLibraryQuery? _resultQuery;
     private CloudMediaFilter _pageFilter = new();
     private CloudMediaFilter _resultFilter = new();
 
-    private CloudMediaFilter Filter => _model.MediaSearch == null ? _pageFilter : _resultFilter;
+    private CloudMediaFilter Filter => _model.PageSearch == null ? _pageFilter : _resultFilter;
 
     internal StackPanel View { get; }
 
@@ -46,7 +46,7 @@ internal sealed partial class CloudMediaBar
         _filters.Opening += (_, _) => ShowFilters(_filters, null);
         _filters.Closed += (_, _) => _filters.Content = null;
         _search.Flyout = _searchOptions;
-        _searchOptions.Opening += (_, _) => ShowFilters(_searchOptions, model.MediaSearchScope);
+        _searchOptions.Opening += (_, _) => ShowFilters(_searchOptions, model.PageSearchScope);
         _searchOptions.Closed += (_, _) => _searchOptions.Content = null;
         _select.Click += (_, _) =>
         {
@@ -111,10 +111,10 @@ internal sealed partial class CloudMediaBar
         if (list != null) list.SelectionChanged += SelectionChanged;
         if (_model.Page == null) _pageFilter = new CloudMediaFilter();
         // 刷新或验证后沿用同一查询，在结果中设置的二次筛选也跟着保留。
-        if (!ReferenceEquals(_resultQuery, _model.MediaSearch?.Query))
+        if (!ReferenceEquals(_resultQuery, _model.PageSearch?.Query))
         {
-            _resultQuery = _model.MediaSearch?.Query;
-            _resultFilter = new CloudMediaFilter(new CloudMediaQuery(UseCloudTime: _resultQuery?.UseCloudTime == true));
+            _resultQuery = _model.PageSearch?.Query;
+            _resultFilter = new CloudMediaFilter(new CloudLibraryQuery(UseCloudTime: _resultQuery?.UseCloudTime == true));
         }
         ShowSearchSummary();
         ApplyFilter();
@@ -122,7 +122,7 @@ internal sealed partial class CloudMediaBar
 
     private void ShowSearchSummary()
     {
-        var search = _model.MediaSearch;
+        var search = _model.PageSearch;
         _scope.Visibility = search == null ? Visibility.Collapsed : Visibility.Visible;
         _incomplete.Visibility = search?.StopReason == null ? Visibility.Collapsed : Visibility.Visible;
         _incomplete.Text = search?.StopReason ?? "";
@@ -133,7 +133,8 @@ internal sealed partial class CloudMediaBar
             return;
         }
         var query = search.Query;
-        var summary = $"{_model.MediaSearchScope} · 已查 {search.Pages} 页";
+        var summary = $"{_model.PageSearchScope} · 已查 {search.Pages} 页";
+        if (_model.Service == CloudService.Notes) summary += $" · 匹配 {_model.Page?.Items.Count ?? 0} 篇";
         if (query.RecordingKind is { } kind) summary += $" · {CloudRecordingInfo.NameOf(kind)}";
         if (_model.Service == CloudService.Recordings && (query.From != null || query.To != null))
             summary += query.UseCloudTime ? " · 云端修改时间" : " · 录制时间优先";
@@ -147,8 +148,8 @@ internal sealed partial class CloudMediaBar
     private void ShowFilters(Flyout flyout, string? searchScope)
     {
         if (_list is not { } list) return;
-        var results = _model.MediaSearch != null;
-        var filter = searchScope == null ? Filter : new CloudMediaFilter(_model.MediaSearch?.Query ?? _pageFilter.Query);
+        var results = _model.PageSearch != null;
+        var filter = searchScope == null ? Filter : new CloudMediaFilter(_model.PageSearch?.Query ?? _pageFilter.Query);
         flyout.Content = filter.Editor(_model.Service, results, searchScope,
             View.XamlRoot.Size.Height, value =>
             {
@@ -156,7 +157,7 @@ internal sealed partial class CloudMediaBar
                 if (!ReferenceEquals(_list, list) || _model.IsBusy) return;
                 if (searchScope != null)
                 {
-                    _model.SearchMedia(value.Query);
+                    _model.SearchPages(value.Query);
                     return;
                 }
                 if (results) _resultFilter = value;
@@ -170,7 +171,7 @@ internal sealed partial class CloudMediaBar
         if (_list != null && _model.Page is { } page)
         {
             var filter = Filter;
-            var results = _model.MediaSearch != null;
+            var results = _model.PageSearch != null;
             var visible = filter.Apply(page.Items);
             if (!ReferenceEquals(_list.ItemsSource, visible)) _list.ItemsSource = visible;
             UpdateFilterButton(_browse.ActualWidth);
@@ -217,12 +218,14 @@ internal sealed partial class CloudMediaBar
     {
         var saving = _model.SavingMedia != null;
         var selecting = _list?.SelectionMode == ListViewSelectionMode.Multiple;
-        View.Visibility = _list != null || saving || _model.MediaResult != null ? Visibility.Visible : Visibility.Collapsed;
+        var noteSearch = _model.Service == CloudService.Notes && _model.PageSearch != null;
+        View.Visibility = _list != null || saving || _model.MediaResult != null || noteSearch
+            ? Visibility.Visible : Visibility.Collapsed;
         _progress.Visibility = saving ? Visibility.Visible : Visibility.Collapsed;
         _selection.Visibility = selecting && !saving ? Visibility.Visible : Visibility.Collapsed;
         _browse.Visibility = _list != null && !selecting && !saving ? Visibility.Visible : Visibility.Collapsed;
         _select.Visibility = _model.CanSelectMedia ? Visibility.Visible : Visibility.Collapsed;
-        _search.Visibility = _model.MediaSearchScope != null ? Visibility.Visible : Visibility.Collapsed;
+        _search.Visibility = _model.PageSearchScope != null ? Visibility.Visible : Visibility.Collapsed;
         _search.IsEnabled = _model.IsIdle;
         _statistics.Visibility = _model.Service == CloudService.Recordings ? Visibility.Visible : Visibility.Collapsed;
         _statistics.IsEnabled = _model.IsIdle && _list?.Items.Count > 0;

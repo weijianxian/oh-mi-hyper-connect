@@ -16,11 +16,17 @@ internal sealed class CloudLibraryView
     {
         Items = { "全部", "视频", "相册" }, SelectedIndex = 0, MinWidth = 108
     }.Named("相册视图");
+    private readonly SelectorBar _noteSections = new SelectorBar
+    {
+        Items = { new SelectorBarItem { Text = "笔记" }, new SelectorBarItem { Text = "待办" } },
+        Visibility = Visibility.Collapsed
+    }.Named("笔记和待办");
     private readonly TextBlock _album = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly Grid _albumHeader;
     private readonly Grid _results = new();
     private readonly CloudMediaBar _media;
     private CloudNoteReader? _notes;
+    private CloudTodoList? _todos;
     private CloudService _section;
     private bool _updating;
 
@@ -38,6 +44,12 @@ internal sealed class CloudLibraryView
         {
             if (!_updating) ApplyFilter();
         };
+        _noteSections.SelectionChanged += (_, _) =>
+        {
+            if (_updating || _section != CloudService.Notes || _noteSections.SelectedItem == null) return;
+            var selected = _noteSections.SelectedItem == _noteSections.Items[1] ? CloudService.Todos : CloudService.Notes;
+            _model.Select(_model.Library, selected);
+        };
         var refresh = IconButton("\uE72C", "刷新", (_, _) => model.Refresh())
             .VisibleWhen(model, nameof(model.IsIdle));
         var cancel = IconButton("\uE711", "取消", (_, _) => model.Cancel())
@@ -50,12 +62,13 @@ internal sealed class CloudLibraryView
                 .Bind(Control.IsEnabledProperty, model, nameof(model.CanGoForward)))
             .VisibleWhen(model, nameof(model.ShowPages));
         var returnToPage = new Button { Visibility = Visibility.Collapsed }
-            .OnClick((_, _) => model.ReturnToMediaPage())
+            .OnClick((_, _) => model.ReturnToOriginalPage())
             .Bind(Control.IsEnabledProperty, model, nameof(model.IsIdle));
-        Actions = Inline(6, new ProgressRing { Width = 18, Height = 18 }
+        var noteSearch = NoteSearch();
+        Actions = Inline(6, noteSearch, new ProgressRing { Width = 18, Height = 18 }
             .Bind(ProgressRing.IsActiveProperty, model, nameof(model.IsBusy))
             .VisibleWhen(model, nameof(model.IsBusy)), refresh, cancel);
-        var tools = Columns(8, [Star, Auto], new Grid { Children = { _filter, _albumHeader } },
+        var tools = Columns(8, [Star, Auto], new Grid { Children = { _filter, _albumHeader, _noteSections } },
             new Grid { Children = { pages, returnToPage } });
         _filter.HorizontalAlignment = HorizontalAlignment.Left;
         var message = Detail().Live().Bind(TextBlock.TextProperty, model, nameof(model.Message))
@@ -80,13 +93,24 @@ internal sealed class CloudLibraryView
         View.RowSpacing = 8;
         View.Padding = new Thickness(0, 0, 0, 16);
         // 小窗口同时显示保护提示、查找范围和保存结果时，仍给下方媒体列表留出滚动空间。
-        View.SizeChanged += (_, _) => SizeStatus();
+        var searchIcon = Glyph("\uE721", 16);
+        View.SizeChanged += (_, args) =>
+        {
+            SizeStatus();
+            noteSearch.Content = args.NewSize.Width < 390 ? searchIcon : "跨页查找";
+        };
         model.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(model.Service)) web.NavigateUri = CloudPage.WebAddress(model.Service);
+            if (args.PropertyName is nameof(model.Service) or nameof(model.Page))
+            {
+                noteSearch.Visibility = model.Service == CloudService.Notes
+                    ? Visibility.Visible : Visibility.Collapsed;
+                noteSearch.Flyout?.Hide();
+            }
             if (args.PropertyName == nameof(model.Page))
             {
-                var results = model.MediaSearch != null;
+                var results = model.PageSearch != null;
                 returnToPage.Visibility = results ? Visibility.Visible : Visibility.Collapsed;
                 returnToPage.Content = $"返回{model.PageNumber}";
                 var label = results ? "重新跨页查找" : "刷新";
@@ -95,10 +119,17 @@ internal sealed class CloudLibraryView
                 ShowItems();
             }
             if (args.PropertyName == nameof(model.Note)) _notes?.ShowNote();
-            if (args.PropertyName == nameof(model.IsSearchingMedia) ||
+            if (args.PropertyName == nameof(model.IsSearchingPages))
+            {
+                // 后续页可能包含先前笔记的撤权记录，完成复核后再展示列表。
+                _results.Visibility = model.IsSearchingPages && model.Service == CloudService.Notes
+                    ? Visibility.Collapsed : Visibility.Visible;
+            }
+            if (args.PropertyName == nameof(model.IsBusy) && model.IsIdle) _notes?.ResumeSelection();
+            if (args.PropertyName == nameof(model.IsSearchingPages) ||
                 args.PropertyName == nameof(model.SavingMedia) && model.SavingMedia is null or { Bytes: 0 })
             {
-                var label = model.IsSearchingMedia ? "取消跨页查找" : model.SavingMedia == null ? "取消" : "取消保存原件";
+                var label = model.IsSearchingPages ? "取消跨页查找" : model.SavingMedia == null ? "取消" : "取消保存原件";
                 cancel.Tip(label).Named(label);
             }
             if (args.PropertyName == nameof(model.IsError))
@@ -106,16 +137,42 @@ internal sealed class CloudLibraryView
                     ? new Button { Content = "重试" }.OnClick((_, _) => model.RetryNotes()) : null;
         };
 
-        void SizeStatus() => status.MaxHeight = model.MediaSearchScope == null
+        void SizeStatus() => status.MaxHeight = model.PageSearchScope == null
             ? double.PositiveInfinity : Math.Max(80, View.ActualHeight - 160);
+    }
+
+    private Button NoteSearch()
+    {
+        var options = new Flyout();
+        var button = new Button { Content = "跨页查找", Flyout = options, Visibility = Visibility.Collapsed }
+            .Named("跨页查找笔记").Tip("按标题、摘要和修改日期查找全部笔记")
+            .Bind(Control.IsEnabledProperty, _model, nameof(_model.IsIdle));
+        options.Opening += (_, _) =>
+        {
+            var page = _model.Page;
+            var query = _model.PageSearch?.Query ?? new CloudLibraryQuery(_model.NoteOptions.Query.Trim());
+            var filter = new CloudMediaFilter(query);
+            options.Content = filter.Editor(CloudService.Notes, _model.PageSearch != null,
+                _model.PageSearchScope, button.XamlRoot.Size.Height, selected =>
+                {
+                    options.Hide();
+                    if (_model.Service == CloudService.Notes && ReferenceEquals(_model.Page, page))
+                        _model.SearchPages(selected.Query);
+                });
+        };
+        options.Closed += (_, _) => options.Content = null;
+        return button;
     }
 
     internal void Select(CloudLibrary? library, CloudService section)
     {
         if (_section == section && _model.Library == library) return;
         _section = section;
+        _todos = null;
         _updating = true;
         _filter.SelectedIndex = 0;
+        _noteSections.Visibility = section == CloudService.Notes ? Visibility.Visible : Visibility.Collapsed;
+        _noteSections.SelectedItem = _noteSections.Items[0];
         _updating = false;
         ShowAlbum(null);
         _model.Select(library, section);
@@ -150,8 +207,14 @@ internal sealed class CloudLibraryView
         _media.SetList(null);
         _results.Children.Clear();
         if (_model.Page is not { } page || _model.Library is not { } library) return;
-        if (page.Items.Count == 0 && _model.MediaSearchScope == null) return;
+        if (page.Items.Count == 0 && _model.PageSearchScope == null) return;
         var service = _model.Service;
+        if (service == CloudService.Todos)
+        {
+            _todos ??= new CloudTodoList();
+            _results.Children.Add(_todos.Create(page));
+            return;
+        }
         if (service == CloudService.Notes)
         {
             _notes = new CloudNoteReader(_model, page);

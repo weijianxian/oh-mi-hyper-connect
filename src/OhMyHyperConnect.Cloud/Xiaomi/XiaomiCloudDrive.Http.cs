@@ -187,11 +187,11 @@ public sealed partial class XiaomiCloudDrive
             throw new CloudItemAccessException();
         var recording = path.StartsWith(RecorderPath + "/", StringComparison.Ordinal);
         var json = await ReadJsonAsync(response, timeout.Token, recording).ConfigureAwait(false);
-        var result = Field(json, "R");
+        var status = Field(json, "R");
         var code = Field(json, "code");
-        if (result == "401" || code is "401" or "70016" or "3")
+        if (status == "401" || code is "401" or "70016" or "3")
             throw new CloudLoginRequiredException();
-        if (result == "403" || code == "403")
+        if (status == "403" || code == "403")
         {
             if (isItem) throw new CloudItemAccessException();
             throw new CloudLoginRequiredException();
@@ -200,8 +200,12 @@ public sealed partial class XiaomiCloudDrive
             throw new CloudRecordingException("当前账号的录音存储在其他区域，请在小米云服务网页版查看。");
         if (recording && code == "50202")
             throw new CloudRecordingException("这条录音已不存在，请刷新录音列表。");
-        // 录音网页版也接受只有 result=ok 的成功信封。显式错误码始终优先。
-        if (code != "0" && !(recording && code == null && result == null && Field(json, "result") == "ok"))
+        // 录音允许空状态。笔记分页只有在完全省略 code 和 R 时才按 result 判断成功。
+        var allowResultOnly = recording
+            ? code == null && status == null
+            : uri.AbsolutePath == NoteListPath &&
+                !json.TryGetProperty("code", out _) && !json.TryGetProperty("R", out _);
+        if (code != "0" && !(allowResultOnly && Field(json, "result") == "ok"))
         {
             if (recording && code != null) throw RecordingServiceError(uri.AbsolutePath, code);
             throw new InvalidDataException("小米云盘未能完成请求，请稍后重试。");

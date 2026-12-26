@@ -48,7 +48,7 @@ internal sealed partial class CloudLibraryViewModel(
     private partial PageFailure? FailedPage { get; set; }
 
     internal sealed record NoteDetail(CloudServiceItem Item, string? Text = null, string? Error = null,
-        bool RequiresVerification = false);
+        bool RequiresVerification = false, IReadOnlyList<CloudNoteImage>? Images = null);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowVerification), nameof(ShowWebLink))]
@@ -68,17 +68,17 @@ internal sealed partial class CloudLibraryViewModel(
 
     public bool IsIdle => !IsBusy;
     public bool ShowMessage => !IsError && !string.IsNullOrEmpty(Message);
-    public bool CanGoBack => IsIdle && MediaSearch == null && _index > 0;
-    public bool CanGoForward => IsIdle && MediaSearch == null && Page?.NextPage != null;
-    public bool ShowPages => MediaSearch == null && (_index > 0 || Page?.NextPage != null);
+    public bool CanGoBack => IsIdle && PageSearch == null && _index > 0;
+    public bool CanGoForward => IsIdle && PageSearch == null && Page?.NextPage != null;
+    public bool ShowPages => PageSearch == null && (_index > 0 || Page?.NextPage != null);
     public bool ShowProtectionSummary => ProtectionSummary != null;
     public string? ProtectionSummary
     {
         get
         {
             if (Page is not { ProtectedCount: > 0 } page)
-                return Page?.RequiresVerification == true && MediaSearch == null ? "本页有内容需要验证设备。" : null;
-            var counts = MediaSearch == null
+                return Page?.RequiresVerification == true && PageSearch == null ? "本页有内容需要验证设备。" : null;
+            var counts = PageSearch == null
                 ? $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。"
                 : $"已查页面中有 {page.ProtectedCount} 项受保护，已跳过。";
             return page.HasIntegrityFailure ? counts + "部分内容未通过解密校验。" : counts;
@@ -100,7 +100,7 @@ internal sealed partial class CloudLibraryViewModel(
         _view?.Dispose();
         _view = null;
         _request = null;
-        IsSearchingMedia = false;
+        IsSearchingPages = false;
         IsBusy = false;
         Library = library;
         Service = service;
@@ -115,7 +115,7 @@ internal sealed partial class CloudLibraryViewModel(
 
     private void ClearPages()
     {
-        MediaSearch = null;
+        PageSearch = null;
         SavingMedia = null;
         MediaResult = null;
         FailedPage = null;
@@ -127,7 +127,7 @@ internal sealed partial class CloudLibraryViewModel(
 
     internal void Refresh()
     {
-        if (MediaSearch is { } search) SearchMedia(search.Query);
+        if (PageSearch is { } search) SearchPages(search.Query);
         else Load(_index, _pages[_index]);
     }
 
@@ -160,8 +160,8 @@ internal sealed partial class CloudLibraryViewModel(
             token.ThrowIfCancellationRequested();
             if (FailedPage is { RequiresVerification: true } failed)
                 await LoadAsync(library, failed.Index, failed.Cursor, token);
-            else if (MediaSearch is { } search && Page?.RequiresVerification == true)
-                await SearchMediaAsync(library, search.Query, token);
+            else if (PageSearch is { } search && Page?.RequiresVerification == true)
+                await SearchPagesAsync(library, search.Query, token);
             else if (Page?.RequiresVerification == true)
             {
                 await LoadAsync(library, _index, _pages[_index], token);
@@ -184,14 +184,16 @@ internal sealed partial class CloudLibraryViewModel(
         var service = Service;
         var albumId = _albumId;
         if (service == CloudService.Notes) CloseNote();
+        // 待办的后续页可以撤销前页记录。中途失败或取消时，旧清单也不能再作为有效快照。
+        if (service == CloudService.Todos) Page = null;
         FailedPage = null;
         CloudServicePage page;
         try
         {
-            if (MediaSearch != null)
-                await WaitForMediaRequestAsync(token);
-            else if (MediaSearchScope != null)
-                _nextMediaRequest = Environment.TickCount64 + MediaRequestIntervalMs;
+            if (PageSearch != null)
+                await WaitForLibraryRequestAsync(token);
+            else if (PageSearchScope != null)
+                _nextLibraryRequest = Environment.TickCount64 + LibraryRequestIntervalMs;
             page = await Task.Run(() => library.ListAsync(service, albumId, cursor, token), token);
         }
         catch (Exception error) when (error is CloudItemAccessException or CloudEncryptionException)
@@ -212,7 +214,7 @@ internal sealed partial class CloudLibraryViewModel(
         if (index == _pages.Count) _pages.Add(cursor);
         else if (index < _pages.Count - 1) _pages.RemoveRange(index + 1, _pages.Count - index - 1);
         _index = index;
-        MediaSearch = null;
+        PageSearch = null;
         MediaResult = null;
         Page = page;
         Message = PageMessage(page);
@@ -220,8 +222,11 @@ internal sealed partial class CloudLibraryViewModel(
 
     private string? PageMessage(CloudServicePage page)
     {
-        if (MediaSearch != null)
-            return page.InvalidCount > 0 ? $"已跳过 {page.InvalidCount} 项格式异常或信息有冲突的内容。" : null;
+        if (PageSearch != null)
+            return page.InvalidCount > 0 ? $"已跳过 {page.InvalidCount} 项信息不完整或有冲突的内容。" : null;
+        if (Service == CloudService.Notes && page.InvalidCount > 0)
+            return $"有 {page.InvalidCount} 篇笔记的信息暂不完整或有冲突，已跳过。可继续翻页后返回或刷新。";
+        if (page.InvalidCount > 0) return $"有 {page.InvalidCount} 项内容格式无法识别，已跳过。";
         if (page.RequiresVerification || page.ProtectedCount > 0 || page.Items.Count != 0) return null;
         if (page.NextPage != null || _index > 0) return "本页没有可显示的内容。";
         return Service switch
@@ -229,6 +234,7 @@ internal sealed partial class CloudLibraryViewModel(
             CloudService.Albums => "暂无相册",
             CloudService.Recordings => "暂无录音",
             CloudService.Notes => "暂无笔记",
+            CloudService.Todos => "暂无待办",
             _ when _albumId == "videos" => "暂无视频",
             _ => "暂无照片或视频"
         };
@@ -292,29 +298,26 @@ internal sealed partial class CloudLibraryViewModel(
         Note = null;
     }
 
-    private async Task ReadNoteAsync(CloudLibrary library, CloudServiceItem item)
+    private async Task ReadNoteAsync(CloudLibrary library, CloudServiceItem item, bool allowReload = true)
     {
+        if (Page is not { } page) return;
         using var request = CancellationTokenSource.CreateLinkedTokenSource(ViewToken);
         _noteRequest = request;
         try
         {
             Note = new NoteDetail(item);
-            var text = await Task.Run(() => library.ReadNoteAsync(item, request.Token), request.Token);
-            if (!request.IsCancellationRequested) Note = new NoteDetail(item, Text: text);
+            var document = await Task.Run(() => library.ReadNoteWithImagesAsync(item, request.Token), request.Token);
+            if (!request.IsCancellationRequested && _noteRequest == request &&
+                CheckNoteVisibility(library, page, item, allowReload))
+                Note = new NoteDetail(item, Text: document.Text, Images: document.Images);
         }
         catch (Exception error)
         {
-            if (request.IsCancellationRequested) return;
-            if (error is CloudItemAccessException or CloudEncryptionException && Page is { } page)
-            {
-                // 详情复核时权限可能已改变，同时撤下旧标题和摘要。重试须重新获取列表授权。
-                Note = null;
-                IsError = true;
-                Message = FailureMessage(error);
-                RemoveRestrictedItem(page, item, error);
-            }
-            else Note = new NoteDetail(item, Error: FailureMessage(error),
-                RequiresVerification: error is CloudVerificationRequiredException);
+            if (_noteRequest != request || request.IsCancellationRequested && !InvalidatesNote(error)) return;
+            if (allowReload && !request.IsCancellationRequested &&
+                error is CloudEncryptionException { IsUnconfirmed: true, IsRoot: false } &&
+                TryReloadForReading(library, page, item)) return;
+            ReportNoteFailure(library, page, item, error);
         }
         finally
         {
@@ -343,22 +346,31 @@ internal sealed partial class CloudLibraryViewModel(
         catch (Exception) when (request.IsCancellationRequested)
         {
             if (_request == request && !ViewToken.IsCancellationRequested)
-                Message = IsSearchingMedia ? "已取消跨页查找，保留原列表。" :
-                    Page == null ? "已取消，可点击刷新重新加载。" : PageMessage(Page);
+                Message = IsSearchingPages ? "已取消跨页查找。" :
+                    Page == null || Service == CloudService.Notes && Page.Items.Count == 0
+                        ? "已取消，可点击刷新重新加载。" : PageMessage(Page);
         }
         catch (Exception error)
         {
             IsError = true;
-            Message = IsSearchingMedia && error is InvalidDataException
+            Message = IsSearchingPages && error is InvalidDataException
                 ? "跨页查找未完成。分页未继续或列表数据不完整，请稍后重试。"
-                : (IsSearchingMedia ? "跨页查找未完成。" : "") + FailureMessage(error, Service);
+                : (IsSearchingPages ? "跨页查找未完成。" : "") + FailureMessage(error, Service);
         }
         finally
         {
             if (_request == request)
             {
+                // 取消或失败也可能已经读到撤权信息，复核原列表再恢复交互。
+                if (Service == CloudService.Notes && Page is { } page &&
+                    Library is { } library && !ViewToken.IsCancellationRequested)
+                {
+                    var visible = library.ReviewNotes(page);
+                    if (Note is { } note && !visible.Items.Any(item => ReferenceEquals(item, note.Item))) CloseNote();
+                    Page = visible;
+                }
                 _request = null;
-                IsSearchingMedia = false;
+                IsSearchingPages = false;
                 IsBusy = false;
             }
         }
@@ -371,6 +383,8 @@ internal sealed partial class CloudLibraryViewModel(
         CloudItemAccessException => "当前账号无权查看此内容，请在小米云服务网页版查看。",
         CloudEncryptionException { IsRoot: true, IsUnconfirmed: true } => "暂时无法确认云盘访问权限，请稍后重试。",
         CloudEncryptionException { IsRoot: true } => "云盘根目录受保护，无法核对访问权限，请在小米云服务网页版查看。",
+        CloudEncryptionException { IsUnconfirmed: true } when service == CloudService.Notes =>
+            "无法确认笔记版本或访问权限，请刷新笔记后重试。",
         CloudEncryptionException { IsUnconfirmed: true } => "暂时无法确认此内容的保护状态，请稍后重试。",
         CloudEncryptionException => "此内容受保护，请在小米云服务网页版完成验证后查看。",
         CloudRecordingException or CloudLoginRequiredException or CloudFolderException => error.Message,
@@ -389,6 +403,7 @@ internal sealed partial class CloudLibraryViewModel(
             $"录音请求未完成（HTTP {(int)code}），请稍后重试或在网页版查看。",
         HttpRequestException => "无法连接小米云服务，请检查网络后重试。",
         InvalidDataException when service == CloudService.Recordings => "录音信息或文件校验未通过，请刷新录音列表后重试。",
+        InvalidDataException when service == CloudService.Notes => "笔记已变更或信息不完整，请刷新笔记后重试。",
         InvalidDataException => "云端内容已变更或数据不完整，请刷新后重试。",
         UnauthorizedAccessException or IOException => "无法写入文件，请检查文件夹权限和可用空间。",
         _ => "无法打开此内容，请刷新后重试。"

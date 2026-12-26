@@ -3,7 +3,7 @@ using System.Runtime.CompilerServices;
 namespace OhMyHyperConnect.Core.Cloud;
 
 /// <summary>一次云服务登录下的只读内容。退出或切换账号时先停止所有读取，再释放授权。</summary>
-public sealed class CloudLibrary
+public sealed partial class CloudLibrary
 {
     private sealed record Origin(CloudService Service);
 
@@ -60,6 +60,7 @@ public sealed class CloudLibrary
             CloudService.Albums => _services.ListGalleryAsync(true, null, page, token),
             CloudService.Recordings => _services.ListRecordingsAsync(page, token),
             CloudService.Notes => _services.ListNotesAsync(page, token),
+            CloudService.Todos when page == null && _services is ICloudTodos todos => todos.ListTodosAsync(token),
             _ => throw new ArgumentOutOfRangeException(nameof(service))
         }).ConfigureAwait(false);
 
@@ -71,7 +72,7 @@ public sealed class CloudLibrary
             // 依据原对象而非可跨服务、跨账号重复的 ID 识别来源，翻页后允许回收旧条目。
             if (_items.GetValue(item, _ => origin).Service != service) throw new InvalidDataException();
         }
-        return result;
+        return service == CloudService.Notes ? ReviewNotes(result) : result;
     }, cancellationToken);
 
     public Task<byte[]?> GetThumbnailAsync(CloudServiceItem item, bool large, CancellationToken cancellationToken) =>
@@ -88,6 +89,11 @@ public sealed class CloudLibrary
     public Task<string> ReadNoteAsync(CloudServiceItem item, CancellationToken cancellationToken) =>
         RunAsync(token => ServiceOf(item) == CloudService.Notes
             ? _services.ReadNoteAsync(item, token)
+            : throw new CloudItemAccessException(), cancellationToken);
+
+    public Task<string> ReadNoteMarkdownAsync(CloudServiceItem item, CancellationToken cancellationToken) =>
+        RunAsync(token => ServiceOf(item) == CloudService.Notes && _services is ICloudNoteExport export
+            ? export.ReadNoteMarkdownAsync(item, token)
             : throw new CloudItemAccessException(), cancellationToken);
 
     public Task DownloadAsync(CloudServiceItem item, Stream destination, CancellationToken cancellationToken) =>

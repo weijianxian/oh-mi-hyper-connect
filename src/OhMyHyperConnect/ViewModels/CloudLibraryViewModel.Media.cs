@@ -142,7 +142,7 @@ internal sealed partial class CloudLibraryViewModel
     private async Task<string> SaveOriginalAsync(CloudLibrary library, string folder, CloudServiceItem item,
         CancellationToken token)
     {
-        if (MediaSearch != null) await WaitForMediaRequestAsync(token);
+        if (PageSearch != null) await WaitForLibraryRequestAsync(token);
         var progress = new Progress<long>(bytes =>
         {
             if (!token.IsCancellationRequested && _request?.Token == token &&

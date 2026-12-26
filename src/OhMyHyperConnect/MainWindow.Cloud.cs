@@ -18,7 +18,16 @@ public sealed partial class MainWindow
         return new CloudPage(new CloudViewModel(bridge, _lifetime.Token, action => dispatcher.TryEnqueue(() => action()),
             ShowCloudSignInAsync, ChooseCloudFolderAsync, ConfirmCloudSignOutAsync),
             new CloudLibraryViewModel(OpenCloudItemAsync, VerifyCloudDeviceAsync,
-                token => PickCloudFolderAsync("选择原件的保存位置", "保存到此文件夹", token), CloudMediaFiles.SaveAsync));
+                token => PickCloudFolderAsync("选择原件的保存位置", "保存到此文件夹", token), CloudMediaFiles.SaveAsync)
+            {
+                PickNoteExportFolder = (count, token) => PickCloudFolderAsync(
+                    $"导出 {count} 篇笔记为 Markdown", "导出到此文件夹", token),
+                SaveNoteMarkdown = CloudNoteFiles.SaveAsync,
+                SaveNoteArchive = CloudNoteFiles.SaveArchiveAsync,
+                CreateNoteFolderExport = CloudNoteFiles.CreateFolderExport,
+                ShowNoteImage = (library, item, image, token) =>
+                    CloudNoteImagePreview.ShowAsync(library, item, image, ShowDialogAsync, token)
+            });
     }
 
     private Task RestoreCloudAsync() => _cloudPage.Model.RestoreAsync();
