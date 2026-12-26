@@ -276,6 +276,9 @@ public sealed partial class XiaomiCloudDrive
     private static readonly string[] StorageDomains =
         ["mi.com", "xiaomi.net", "mi-img.com", "miui.com", "xiaomi.com", "ksyun.com", "kssws.ks-cdn.com"];
 
+    private static bool IsDownloadNode(Uri uri) =>
+        StorageDomains.Any(domain => InDomain(uri, domain)) && !InDomain(uri, AccountHost);
+
     private async Task<long> DownloadContentAsync(
         Uri uri, long size, string? detailHash, Stream destination, CancellationToken token, string? meta = null,
         bool isRecording = false)
@@ -283,8 +286,8 @@ public sealed partial class XiaomiCloudDrive
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
         for (var redirects = 0; redirects <= 5; redirects++)
         {
-            if (!StorageDomains.Any(domain => InDomain(uri, domain)) || InDomain(uri, AccountHost))
-                throw new InvalidDataException("小米云盘下载节点不受信任。");
+            if (!IsDownloadNode(uri))
+                throw DataError(CloudRecordingDataError.DownloadAddress, "小米云盘下载节点不受信任。");
 
             // 云盘和录音的签名链接使用 GET。相册原件的表单仅提交给指定节点，禁止跨站转发。
             idle.CancelAfter(TimeSpan.FromSeconds(45));
@@ -292,26 +295,37 @@ public sealed partial class XiaomiCloudDrive
             if (response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or
                 HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
             {
-                if (meta != null || response.Headers.Location is not { } location ||
-                    !Uri.TryCreate(uri, location, out var next))
-                    throw InvalidResponse();
-                uri = Https(next.AbsoluteUri);
+                try
+                {
+                    if (meta != null || response.Headers.Location is not { } location ||
+                        !Uri.TryCreate(uri, location, out var next))
+                        throw InvalidResponse();
+                    uri = Https(next.AbsoluteUri);
+                }
+                catch (InvalidDataException) when (isRecording)
+                {
+                    throw new CloudRecordingException(CloudRecordingDataError.Redirect);
+                }
                 continue;
             }
             if (response.StatusCode != HttpStatusCode.OK)
                 throw new HttpRequestException("云盘下载链接不可用，请重试。", null, response.StatusCode);
             var headers = response.Content.Headers;
             var mediaType = headers.ContentType?.MediaType;
-            if (isRecording && IsRecordingErrorType(mediaType)) throw RecordingContentError();
-            var validRange = isRecording && detailHash != null
-                ? IsValidRecordingRange(headers, size)
-                : !headers.NonValidated.Contains("Content-Range");
-            // 未标类型的录音错误页也可能带有长度，先识别正文前缀，再于首次写入前拒绝长度不符。
             var wrongLength = headers.ContentLength is { } length && length != size;
-            if (meta != null && string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
-                !isRecording && wrongLength ||
-                !validRange ||
-                headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            var encoded = headers.ContentEncoding.Any(value =>
+                !value.Equals("identity", StringComparison.OrdinalIgnoreCase));
+            if (isRecording)
+            {
+                // 未标类型的错误页也可能带有长度，先识别正文前缀，再于首次写入前拒绝长度不符。
+                if (IsRecordingErrorType(mediaType)) throw RecordingContentError();
+                if (detailHash == null) throw new CloudRecordingException(CloudRecordingDataError.InvalidMetadata);
+                if (!IsValidRecordingRange(headers, size))
+                    throw new CloudRecordingException(CloudRecordingDataError.ContentRange);
+                if (encoded) throw new CloudRecordingException(CloudRecordingDataError.ContentEncoding);
+            }
+            else if (meta != null && string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
+                wrongLength || headers.NonValidated.Contains("Content-Range") || encoded)
                 throw new InvalidDataException("云盘下载响应的长度或编码不符。");
 
             using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
@@ -336,20 +350,25 @@ public sealed partial class XiaomiCloudDrive
                     throw new HttpRequestException("小米云盘下载中断，请重试。");
                 }
                 idle.CancelAfter(Timeout.InfiniteTimeSpan);
-                if (wrongLength) throw new InvalidDataException("录音存储节点返回的文件长度不符。");
+                if (wrongLength) throw new CloudRecordingException(CloudRecordingDataError.ContentLength);
                 if (count == 0)
                     break;
                 if (count > size - written)
-                    throw new InvalidDataException("云盘文件超出预期长度。");
+                    throw DataError(CloudRecordingDataError.ExcessLength, "云盘文件超出预期长度。");
                 sha1?.AppendData(buffer, 0, count);
                 await destination.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
                 written += count;
             }
-            if (written != size || sha1 is not null &&
+            if (written != size)
+                throw DataError(CloudRecordingDataError.Truncated, "云盘文件长度或 SHA-1 校验失败。");
+            if (sha1 is not null &&
                 !Convert.ToHexString(sha1.GetHashAndReset()).Equals(detailHash, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("云盘文件长度或 SHA-1 校验失败。");
+                throw DataError(CloudRecordingDataError.Checksum, "云盘文件长度或 SHA-1 校验失败。");
             return written;
         }
-        throw new InvalidDataException("小米云盘下载跳转次数过多。");
+        throw DataError(CloudRecordingDataError.Redirect, "小米云盘下载跳转次数过多。");
+
+        Exception DataError(CloudRecordingDataError reason, string message) =>
+            isRecording ? new CloudRecordingException(reason) : new InvalidDataException(message);
     }
 }

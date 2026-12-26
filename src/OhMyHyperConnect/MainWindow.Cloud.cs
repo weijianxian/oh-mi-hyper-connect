@@ -17,7 +17,8 @@ public sealed partial class MainWindow
         var dispatcher = DispatcherQueue;
         return new CloudPage(new CloudViewModel(bridge, _lifetime.Token, action => dispatcher.TryEnqueue(() => action()),
             ShowCloudSignInAsync, ChooseCloudFolderAsync, ConfirmCloudSignOutAsync),
-            new CloudLibraryViewModel(OpenCloudItemAsync, VerifyCloudDeviceAsync));
+            new CloudLibraryViewModel(OpenCloudItemAsync, VerifyCloudDeviceAsync,
+                token => PickCloudFolderAsync("选择原件的保存位置", "保存到此文件夹", token), CloudMediaFiles.SaveAsync));
     }
 
     private Task RestoreCloudAsync() => _cloudPage.Model.RestoreAsync();
@@ -25,12 +26,13 @@ public sealed partial class MainWindow
     private Task CloseCloudAsync() => _cloudPage.CloseAsync();
 
     private async Task<string?> OpenCloudItemAsync(CloudLibrary library, CloudService service,
-        CloudServiceItem item, CancellationToken token)
+        CloudServiceItem item, CloudLibraryViewModel.GalleryPosition? gallery, CancellationToken token)
     {
         CloudItemDialog.PreviewAction? resume = null;
         do
         {
-            await using var dialog = new CloudItemDialog(library, service, item, token) { Resume = resume };
+            token.ThrowIfCancellationRequested();
+            await using var dialog = new CloudItemDialog(library, service, item, token, gallery) { Resume = resume };
             var result = await ShowDialogAsync(dialog, token);
             if (dialog.AccessFailure is { } denied) throw denied;
             if (result == ContentDialogResult.Primary)

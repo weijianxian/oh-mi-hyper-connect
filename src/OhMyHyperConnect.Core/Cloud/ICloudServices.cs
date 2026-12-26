@@ -7,6 +7,7 @@ public sealed record CloudServiceItem(string Id, string Name, DateTimeOffset? Mo
 {
     // 受保护的列表项在读取详情时须再次确认，避免误用普通下载地址。
     public bool IsProtected { get; init; }
+    public CloudRecordingInfo? Recording { get; init; }
 }
 
 public sealed record CloudServicePage(IReadOnlyList<CloudServiceItem> Items, string? NextPage = null,
@@ -15,6 +16,7 @@ public sealed record CloudServicePage(IReadOnlyList<CloudServiceItem> Items, str
     // 私密条目只计数。仅在设备验证可以解锁本页内容时提供操作。
     public bool RequiresVerification { get; init; }
     public bool HasIntegrityFailure { get; init; }
+    public int InvalidCount { get; init; }
 }
 
 public sealed class CloudContentIntegrityException()
@@ -36,8 +38,40 @@ public interface ICloudDeviceVerification
     Task VerifyDeviceAsync(CloudService service, ReadOnlyMemory<char> code, CancellationToken cancellationToken);
 }
 
+public enum CloudRecordingDataError
+{
+    InvalidMetadata,
+    MetadataChanged,
+    DownloadAddress,
+    Redirect,
+    ContentRange,
+    ContentEncoding,
+    ContentLength,
+    Truncated,
+    ExcessLength,
+    Checksum
+}
+
 /// <summary>仅传递录音服务的本地提示，不附带服务器响应或临时地址。</summary>
-public sealed class CloudRecordingException(string message) : Exception(message);
+public sealed class CloudRecordingException(string message) : Exception(message)
+{
+    public CloudRecordingDataError? DataError { get; }
+
+    public CloudRecordingException(CloudRecordingDataError error) : this(error switch
+    {
+        CloudRecordingDataError.InvalidMetadata => "录音信息格式无效，请刷新录音列表后重试。",
+        CloudRecordingDataError.MetadataChanged => "录音存储信息与列表不一致，请刷新录音列表后重试。",
+        CloudRecordingDataError.DownloadAddress => "录音下载地址无效，请刷新录音列表后重试。",
+        CloudRecordingDataError.Redirect => "录音下载地址跳转异常，请稍后重试。",
+        CloudRecordingDataError.ContentRange => "录音下载响应的文件范围无效，请重新下载。",
+        CloudRecordingDataError.ContentEncoding => "录音下载响应使用了不支持的内容编码，请稍后重试。",
+        CloudRecordingDataError.ContentLength => "录音下载响应声明的文件长度与列表不一致，请刷新录音列表后重试。",
+        CloudRecordingDataError.Truncated => "录音下载提前结束，文件未收全，请重新下载。",
+        CloudRecordingDataError.ExcessLength => "收到的录音超过列表中的文件大小，请刷新录音列表后重试。",
+        CloudRecordingDataError.Checksum => "录音文件的 SHA-1 校验失败，请刷新录音列表后重新下载。",
+        _ => throw new ArgumentOutOfRangeException(nameof(error))
+    }) => DataError = error;
+}
 
 /// <summary>复用云盘授权。列表逐页读取，缩略图和预览只保留在当前会话。</summary>
 public interface ICloudServices

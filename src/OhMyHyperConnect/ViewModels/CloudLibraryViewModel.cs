@@ -4,13 +4,13 @@ using OhMyHyperConnect.Core.Cloud;
 
 namespace OhMyHyperConnect.ViewModels;
 
-/// <summary>只在选中云服务时读取一页内容。切换账号、分区或离开页面时取消旧请求。</summary>
+/// <summary>选中云服务时默认读取一页，跨页查找由用户发起。切换账号、分区或离开页面时取消旧请求。</summary>
 [WinRT.GeneratedBindableCustomProperty([
     nameof(IsBusy), nameof(IsIdle), nameof(CanGoBack), nameof(CanGoForward), nameof(ShowPages),
     nameof(PageNumber), nameof(Message), nameof(ShowMessage), nameof(IsError), nameof(ShowWebLink),
     nameof(ProtectionSummary), nameof(ShowProtectionSummary), nameof(ShowVerification)
 ], [])]
-public sealed partial class CloudLibraryViewModel(
+internal sealed partial class CloudLibraryViewModel(
     Func<CloudLibrary, CloudService, CloudServiceItem, CancellationToken, Task<string?>> openItem)
     : ObservableObject
 {
@@ -68,17 +68,19 @@ public sealed partial class CloudLibraryViewModel(
 
     public bool IsIdle => !IsBusy;
     public bool ShowMessage => !IsError && !string.IsNullOrEmpty(Message);
-    public bool CanGoBack => IsIdle && _index > 0;
-    public bool CanGoForward => IsIdle && Page?.NextPage != null;
-    public bool ShowPages => _index > 0 || Page?.NextPage != null;
-    public bool ShowProtectionSummary => Page is { ProtectedCount: > 0 } or { RequiresVerification: true };
+    public bool CanGoBack => IsIdle && MediaSearch == null && _index > 0;
+    public bool CanGoForward => IsIdle && MediaSearch == null && Page?.NextPage != null;
+    public bool ShowPages => MediaSearch == null && (_index > 0 || Page?.NextPage != null);
+    public bool ShowProtectionSummary => ProtectionSummary != null;
     public string? ProtectionSummary
     {
         get
         {
             if (Page is not { ProtectedCount: > 0 } page)
-                return Page?.RequiresVerification == true ? "本页有内容需要验证设备。" : null;
-            var counts = $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。";
+                return Page?.RequiresVerification == true && MediaSearch == null ? "本页有内容需要验证设备。" : null;
+            var counts = MediaSearch == null
+                ? $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。"
+                : $"已查页面中有 {page.ProtectedCount} 项受保护，已跳过。";
             return page.HasIntegrityFailure ? counts + "部分内容未通过解密校验。" : counts;
         }
     }
@@ -86,7 +88,8 @@ public sealed partial class CloudLibraryViewModel(
     private bool CanVerify => _verifyDevice != null && Library?.SupportsVerification(Service) == true;
     internal bool VerifyInNote => Note?.RequiresVerification == true && CanVerify;
     public bool ShowVerification => PageNeedsVerification && CanVerify && !VerifyInNote;
-    public bool ShowWebLink => IsError || ShowProtectionSummary || PageNeedsVerification || Note?.RequiresVerification == true;
+    public bool ShowWebLink => IsError || ShowProtectionSummary || PageNeedsVerification ||
+        Note?.RequiresVerification == true || MediaResult?.NeedsWebLink == true;
     public string PageNumber => $"第 {_index + 1} 页";
 
     internal void Select(CloudLibrary? library, CloudService service, string? albumId = null)
@@ -97,6 +100,7 @@ public sealed partial class CloudLibraryViewModel(
         _view?.Dispose();
         _view = null;
         _request = null;
+        IsSearchingMedia = false;
         IsBusy = false;
         Library = library;
         Service = service;
@@ -111,6 +115,9 @@ public sealed partial class CloudLibraryViewModel(
 
     private void ClearPages()
     {
+        MediaSearch = null;
+        SavingMedia = null;
+        MediaResult = null;
         FailedPage = null;
         _index = 0;
         _pages.Clear();
@@ -118,7 +125,11 @@ public sealed partial class CloudLibraryViewModel(
         Page = null;
     }
 
-    internal void Refresh() => Load(_index, _pages[_index]);
+    internal void Refresh()
+    {
+        if (MediaSearch is { } search) SearchMedia(search.Query);
+        else Load(_index, _pages[_index]);
+    }
 
     internal void RetryNotes()
     {
@@ -149,6 +160,8 @@ public sealed partial class CloudLibraryViewModel(
             token.ThrowIfCancellationRequested();
             if (FailedPage is { RequiresVerification: true } failed)
                 await LoadAsync(library, failed.Index, failed.Cursor, token);
+            else if (MediaSearch is { } search && Page?.RequiresVerification == true)
+                await SearchMediaAsync(library, search.Query, token);
             else if (Page?.RequiresVerification == true)
             {
                 await LoadAsync(library, _index, _pages[_index], token);
@@ -175,6 +188,10 @@ public sealed partial class CloudLibraryViewModel(
         CloudServicePage page;
         try
         {
+            if (MediaSearch != null)
+                await WaitForMediaRequestAsync(token);
+            else if (MediaSearchScope != null)
+                _nextMediaRequest = Environment.TickCount64 + MediaRequestIntervalMs;
             page = await Task.Run(() => library.ListAsync(service, albumId, cursor, token), token);
         }
         catch (Exception error) when (error is CloudItemAccessException or CloudEncryptionException)
@@ -195,12 +212,16 @@ public sealed partial class CloudLibraryViewModel(
         if (index == _pages.Count) _pages.Add(cursor);
         else if (index < _pages.Count - 1) _pages.RemoveRange(index + 1, _pages.Count - index - 1);
         _index = index;
+        MediaSearch = null;
+        MediaResult = null;
         Page = page;
         Message = PageMessage(page);
     }
 
     private string? PageMessage(CloudServicePage page)
     {
+        if (MediaSearch != null)
+            return page.InvalidCount > 0 ? $"已跳过 {page.InvalidCount} 项格式异常或信息有冲突的内容。" : null;
         if (page.RequiresVerification || page.ProtectedCount > 0 || page.Items.Count != 0) return null;
         if (page.NextPage != null || _index > 0) return "本页没有可显示的内容。";
         return Service switch
@@ -237,28 +258,30 @@ public sealed partial class CloudLibraryViewModel(
         {
             string? path;
             try { path = await openItem(library, service, item, token); }
-            catch (Exception error) when (service == CloudService.Recordings && IsRestricted(error))
+            catch (Exception error) when ((service is CloudService.Recordings or CloudService.Gallery) && IsRestricted(error))
             {
                 token.ThrowIfCancellationRequested();
+                MediaResult = null;
                 RemoveRestrictedItem(page, item, error);
                 throw;
             }
             token.ThrowIfCancellationRequested();
+            if (path != null) MediaResult = null;
             Message = path == null ? PageMessage(page) : $"已保存到 {path}";
         });
     }
 
     internal static bool IsRestricted(Exception error) =>
-        error is CloudItemAccessException or CloudEncryptionException { IsUnconfirmed: false };
+        error is CloudItemAccessException or CloudEncryptionException { IsRoot: false, IsUnconfirmed: false };
 
     private void RemoveRestrictedItem(CloudServicePage page, CloudServiceItem item, Exception error)
     {
         // 服务拒绝后复核根目录时发现的保护状态，只能确定云盘权限。
-        var itemRestricted = IsRestricted(error) && error is not CloudEncryptionException { IsRoot: true };
+        if (error is CloudEncryptionException { IsRoot: true }) return;
         Page = page with
         {
             Items = page.Items.Where(entry => !ReferenceEquals(entry, item)).ToArray(),
-            ProtectedCount = page.ProtectedCount + (itemRestricted ? 1 : 0)
+            ProtectedCount = page.ProtectedCount + (IsRestricted(error) ? 1 : 0)
         };
     }
 
@@ -320,18 +343,22 @@ public sealed partial class CloudLibraryViewModel(
         catch (Exception) when (request.IsCancellationRequested)
         {
             if (_request == request && !ViewToken.IsCancellationRequested)
-                Message = Page == null ? "已取消，可点击刷新重新加载。" : PageMessage(Page);
+                Message = IsSearchingMedia ? "已取消跨页查找，保留原列表。" :
+                    Page == null ? "已取消，可点击刷新重新加载。" : PageMessage(Page);
         }
         catch (Exception error)
         {
             IsError = true;
-            Message = FailureMessage(error, Service);
+            Message = IsSearchingMedia && error is InvalidDataException
+                ? "跨页查找未完成。分页未继续或列表数据不完整，请稍后重试。"
+                : (IsSearchingMedia ? "跨页查找未完成。" : "") + FailureMessage(error, Service);
         }
         finally
         {
             if (_request == request)
             {
                 _request = null;
+                IsSearchingMedia = false;
                 IsBusy = false;
             }
         }

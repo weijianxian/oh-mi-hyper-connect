@@ -94,7 +94,8 @@ public sealed partial class XiaomiCloudDrive
         return jar;
     }
 
-    private static async Task<byte[]> ReadLimitedAsync(HttpContent content, int limit, CancellationToken token)
+    private static async Task<byte[]> ReadLimitedAsync(HttpContent content, int limit, CancellationToken token,
+        bool isRecording = false)
     {
         if (content.Headers.ContentLength > limit)
             throw new InvalidDataException("小米云盘响应过大。");
@@ -106,14 +107,27 @@ public sealed partial class XiaomiCloudDrive
         catch (Exception error) when (error is HttpRequestException or IOException)
         {
             token.ThrowIfCancellationRequested();
+            if (isRecording)
+            {
+                // 录音列表与分块共用有界读取。超限和格式错误仍按无效响应处理，断流单独上报。
+                var reason = error switch
+                {
+                    HttpRequestException request => request.HttpRequestError,
+                    HttpIOException transport => transport.HttpRequestError,
+                    _ => HttpRequestError.Unknown
+                };
+                if (reason is not (HttpRequestError.ConfigurationLimitExceeded or HttpRequestError.InvalidResponse))
+                    throw new HttpRequestException("录音数据读取中断，请重试。");
+            }
             throw new InvalidDataException("无法读取小米云盘响应。");
         }
     }
 
-    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response, CancellationToken token)
+    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response, CancellationToken token,
+        bool isRecording = false)
     {
         RequireOk(response);
-        var bytes = await ReadLimitedAsync(response.Content, 4 * 1024 * 1024, token).ConfigureAwait(false);
+        var bytes = await ReadLimitedAsync(response.Content, 4 * 1024 * 1024, token, isRecording).ConfigureAwait(false);
         var offset = bytes.AsSpan().StartsWith("&&&START&&&"u8) ? "&&&START&&&"u8.Length : 0;
         try
         {
@@ -171,7 +185,8 @@ public sealed partial class XiaomiCloudDrive
             throw new CloudLoginRequiredException();
         if (isItem && response.StatusCode == HttpStatusCode.Forbidden)
             throw new CloudItemAccessException();
-        var json = await ReadJsonAsync(response, timeout.Token).ConfigureAwait(false);
+        var recording = path.StartsWith(RecorderPath + "/", StringComparison.Ordinal);
+        var json = await ReadJsonAsync(response, timeout.Token, recording).ConfigureAwait(false);
         var result = Field(json, "R");
         var code = Field(json, "code");
         if (result == "401" || code is "401" or "70016" or "3")
@@ -181,7 +196,6 @@ public sealed partial class XiaomiCloudDrive
             if (isItem) throw new CloudItemAccessException();
             throw new CloudLoginRequiredException();
         }
-        var recording = path.StartsWith(RecorderPath + "/", StringComparison.Ordinal);
         if (recording && code == "308")
             throw new CloudRecordingException("当前账号的录音存储在其他区域，请在小米云服务网页版查看。");
         if (recording && code == "50202")

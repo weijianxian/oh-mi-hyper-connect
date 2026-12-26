@@ -19,6 +19,7 @@ internal sealed class CloudLibraryView
     private readonly TextBlock _album = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly Grid _albumHeader;
     private readonly Grid _results = new();
+    private readonly CloudMediaBar _media;
     private CloudNoteReader? _notes;
     private CloudService _section;
     private bool _updating;
@@ -29,6 +30,7 @@ internal sealed class CloudLibraryView
     internal CloudLibraryView(CloudLibraryViewModel model)
     {
         _model = model;
+        _media = new CloudMediaBar(model);
         _albumHeader = Columns(8, [Auto, Star], IconButton("\uE72B", "返回相册列表", (_, _) => ApplyFilter()),
             _album.Centered());
         _albumHeader.Visibility = Visibility.Collapsed;
@@ -47,10 +49,14 @@ internal sealed class CloudLibraryView
             IconButton("\uE76C", "下一页", (_, _) => model.Next())
                 .Bind(Control.IsEnabledProperty, model, nameof(model.CanGoForward)))
             .VisibleWhen(model, nameof(model.ShowPages));
+        var returnToPage = new Button { Visibility = Visibility.Collapsed }
+            .OnClick((_, _) => model.ReturnToMediaPage())
+            .Bind(Control.IsEnabledProperty, model, nameof(model.IsIdle));
         Actions = Inline(6, new ProgressRing { Width = 18, Height = 18 }
             .Bind(ProgressRing.IsActiveProperty, model, nameof(model.IsBusy))
             .VisibleWhen(model, nameof(model.IsBusy)), refresh, cancel);
-        var tools = Columns(8, [Star, Auto], new Grid { Children = { _filter, _albumHeader } }, pages);
+        var tools = Columns(8, [Star, Auto], new Grid { Children = { _filter, _albumHeader } },
+            new Grid { Children = { pages, returnToPage } });
         _filter.HorizontalAlignment = HorizontalAlignment.Left;
         var message = Detail().Live().Bind(TextBlock.TextProperty, model, nameof(model.Message))
             .VisibleWhen(model, nameof(model.ShowMessage));
@@ -67,20 +73,41 @@ internal sealed class CloudLibraryView
         var access = Inline(8, verify, web).VisibleWhen(model, nameof(model.ShowWebLink));
         var summary = Detail().Live().Bind(TextBlock.TextProperty, model, nameof(model.ProtectionSummary))
             .VisibleWhen(model, nameof(model.ShowProtectionSummary));
-        var status = Stack(4, message, error, summary, access);
+        var status = Page(Stack(4, message, error, summary, access, _media.View));
+        status.Padding = new Thickness(0);
         _results.Bind(UIElement.IsHitTestVisibleProperty, model, nameof(model.IsIdle));
         View = Rows([Auto, Auto, Star], tools, status, _results);
         View.RowSpacing = 8;
         View.Padding = new Thickness(0, 0, 0, 16);
+        // 小窗口同时显示保护提示、查找范围和保存结果时，仍给下方媒体列表留出滚动空间。
+        View.SizeChanged += (_, _) => SizeStatus();
         model.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(model.Service)) web.NavigateUri = CloudPage.WebAddress(model.Service);
-            if (args.PropertyName == nameof(model.Page)) ShowItems();
+            if (args.PropertyName == nameof(model.Page))
+            {
+                var results = model.MediaSearch != null;
+                returnToPage.Visibility = results ? Visibility.Visible : Visibility.Collapsed;
+                returnToPage.Content = $"返回{model.PageNumber}";
+                var label = results ? "重新跨页查找" : "刷新";
+                refresh.Tip(label).Named(label);
+                SizeStatus();
+                ShowItems();
+            }
             if (args.PropertyName == nameof(model.Note)) _notes?.ShowNote();
+            if (args.PropertyName == nameof(model.IsSearchingMedia) ||
+                args.PropertyName == nameof(model.SavingMedia) && model.SavingMedia is null or { Bytes: 0 })
+            {
+                var label = model.IsSearchingMedia ? "取消跨页查找" : model.SavingMedia == null ? "取消" : "取消保存原件";
+                cancel.Tip(label).Named(label);
+            }
             if (args.PropertyName == nameof(model.IsError))
                 error.ActionButton = model.IsError && model.Service == CloudService.Notes
                     ? new Button { Content = "重试" }.OnClick((_, _) => model.RetryNotes()) : null;
         };
+
+        void SizeStatus() => status.MaxHeight = model.MediaSearchScope == null
+            ? double.PositiveInfinity : Math.Max(80, View.ActualHeight - 160);
     }
 
     internal void Select(CloudLibrary? library, CloudService section)
@@ -120,8 +147,10 @@ internal sealed class CloudLibraryView
     private void ShowItems()
     {
         _notes = null;
+        _media.SetList(null);
         _results.Children.Clear();
-        if (_model.Page is not { Items.Count: > 0 } page || _model.Library is not { } library) return;
+        if (_model.Page is not { } page || _model.Library is not { } library) return;
+        if (page.Items.Count == 0 && _model.MediaSearchScope == null) return;
         var service = _model.Service;
         if (service == CloudService.Notes)
         {
@@ -137,8 +166,8 @@ internal sealed class CloudLibraryView
             grid.Named(service == CloudService.Albums ? "相册" : "照片和视频");
             grid.Loaded += (_, _) => SizeGallery(grid);
             grid.SizeChanged += (_, _) => SizeGallery(grid);
-            // 网格重排或回收时复用当前页已解码的图片。翻页后随旧网格释放。
-            var thumbnails = new Dictionary<CloudServiceItem, BitmapImage>(ReferenceEqualityComparer.Instance);
+            // 跨页结果只为近期显示的网格项保留已解码的小图。
+            var thumbnails = new ThumbnailCache();
             ItemList.Populate(grid, page.Items, item => Tile(library, item, service, thumbnails, token));
             list = grid;
         }
@@ -147,17 +176,21 @@ internal sealed class CloudLibraryView
             list = ItemList.Create(page.Items, "录音", RecordingRow);
         }
         list.IsItemClickEnabled = true;
-        list.ItemClick += (_, args) =>
+        list.ItemClick += (sender, args) =>
         {
-            if (token.IsCancellationRequested || _model.Page != page || _model.IsBusy ||
+            if (token.IsCancellationRequested || !ReferenceEquals(_model.Page, page) || _model.IsBusy ||
+                sender is not ListViewBase { SelectionMode: ListViewSelectionMode.None } ||
                 args.ClickedItem is not CloudServiceItem item) return;
             if (service == CloudService.Albums)
             {
                 ShowAlbum(item);
                 _model.Select(library, CloudService.Gallery, item.Id);
             }
+            else if (service == CloudService.Gallery)
+                _model.Open(item, list.Items.OfType<CloudServiceItem>().ToArray());
             else _model.Open(item);
         };
+        _media.SetList(list);
         _results.Children.Add(list);
     }
 
@@ -173,25 +206,52 @@ internal sealed class CloudLibraryView
     private static FrameworkElement RecordingRow(CloudServiceItem item)
     {
         var name = new TextBlock { Text = item.Name, TextTrimming = TextTrimming.CharacterEllipsis }.Tip(item.Name);
-        var description = Detail(item.Description ?? "");
+        var description = Detail(RecordingDescription(item));
         description.MaxLines = 1;
         description.TextTrimming = TextTrimming.CharacterEllipsis;
-        description.Visibility = string.IsNullOrEmpty(item.Description) ? Visibility.Collapsed : Visibility.Visible;
+        description.Visibility = description.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         var info = Stack(3, name, description, Detail(Metadata(item)));
         var row = Columns(14, [Auto, Star, Auto], Glyph("\uE720", 20), info, Glyph("\uE76C", 12));
         row.Padding = new Thickness(10, 6, 10, 6);
         return row.Named(item.Name);
     }
 
-    internal static string Metadata(CloudServiceItem item)
+    internal static string RecordingDescription(CloudServiceItem item)
+    {
+        var label = item.Description ?? item.Recording?.KindName ?? "";
+        return item.Recording?.Source is { } source ? $"{source} · {label}" : label;
+    }
+
+    internal static string Metadata(CloudServiceItem item, bool detailed = false)
     {
         var time = item.Modified?.ToLocalTime().ToString("yyyy/M/d HH:mm");
+        if (item.Recording?.RecordedAt is { } start)
+        {
+            var recorded = $"录制于 {start.ToLocalTime():yyyy/M/d HH:mm}";
+            time = detailed && time != null ? $"{recorded} · 云端修改于 {time}" : recorded;
+        }
+        else if (item.Recording != null && time != null) time = $"云端修改于 {time}";
         var size = item.Size is long bytes ? FileItem.FormatSize(bytes) : null;
         return string.Join(" · ", new[] { time, size }.Where(value => value != null));
     }
 
+    private sealed class ThumbnailCache
+    {
+        private readonly Dictionary<CloudServiceItem, BitmapImage> _images = new(ReferenceEqualityComparer.Instance);
+        private readonly Queue<CloudServiceItem> _order = new();
+
+        internal BitmapImage? Get(CloudServiceItem item) => _images.GetValueOrDefault(item);
+
+        internal void Add(CloudServiceItem item, BitmapImage image)
+        {
+            if (!_images.TryAdd(item, image)) return;
+            _order.Enqueue(item);
+            if (_order.Count > 48) _images.Remove(_order.Dequeue());
+        }
+    }
+
     private static FrameworkElement Tile(CloudLibrary library, CloudServiceItem item, CloudService service,
-        Dictionary<CloudServiceItem, BitmapImage> thumbnails, CancellationToken token)
+        ThumbnailCache thumbnails, CancellationToken token)
     {
         var image = new Image { Stretch = Stretch.UniformToFill };
         var icon = Glyph(service == CloudService.Albums ? "\uE8B7" : "\uEB9F", 24);
@@ -211,7 +271,7 @@ internal sealed class CloudLibraryView
         image.Loaded += async (_, _) =>
         {
             if (token.IsCancellationRequested || image.Source != null || loading != null) return;
-            if (thumbnails.TryGetValue(item, out var cached))
+            if (thumbnails.Get(item) is { } cached)
             {
                 image.Source = cached;
                 icon.Visibility = Visibility.Collapsed;
@@ -226,7 +286,7 @@ internal sealed class CloudLibraryView
                 var source = await DecodeAsync(bytes, 400, request.Token);
                 if (!request.IsCancellationRequested)
                 {
-                    thumbnails[item] = source;
+                    thumbnails.Add(item, source);
                     image.Source = source;
                     icon.Visibility = Visibility.Collapsed;
                 }
@@ -247,7 +307,9 @@ internal sealed class CloudLibraryView
         };
         var name = new TextBlock { Text = item.Name, TextTrimming = TextTrimming.CharacterEllipsis };
         var line = Columns(6, [Star, Auto], name, Detail(item.Description ?? "").Centered());
-        var tile = Stack(6, preview, line).Named(item.Name).Tip(item.Name);
+        var metadata = Metadata(item);
+        var label = metadata.Length == 0 ? item.Name : $"{item.Name} · {metadata}";
+        var tile = Stack(6, preview, line).Named(label).Tip(label);
         tile.Margin = new Thickness(4, 0, 4, 0);
         return tile;
     }

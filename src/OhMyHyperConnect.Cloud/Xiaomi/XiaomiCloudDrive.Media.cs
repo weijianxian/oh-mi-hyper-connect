@@ -19,8 +19,9 @@ public sealed partial class XiaomiCloudDrive
 
     // 缩略图、存储回调和媒体块都由地址自身授权。每次重定向都重新核对目标，不带登录票据。
     private async Task<byte[]> ReadMediaStorageAsync(string address, int limit, CancellationToken token,
-        bool isBlock = false)
+        CloudService? blockService = null)
     {
+        var isBlock = blockService.HasValue;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         for (var redirects = 0; redirects <= 5; redirects++)
@@ -46,7 +47,8 @@ public sealed partial class XiaomiCloudDrive
                 headers.NonValidated.Contains("Content-Range") || IsRecordingErrorType(headers.ContentType?.MediaType) ||
                 headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase))))
                 throw InvalidResponse();
-            return await ReadLimitedAsync(response.Content, limit, timeout.Token).ConfigureAwait(false);
+            return await ReadLimitedAsync(response.Content, limit, timeout.Token,
+                isRecording: blockService == CloudService.Recordings).ConfigureAwait(false);
         }
         throw new InvalidDataException("小米云服务存储节点跳转次数过多。");
     }
@@ -83,7 +85,7 @@ public sealed partial class XiaomiCloudDrive
                     throw InvalidResponse();
                 var blockHash = Sha1(block) ?? throw InvalidResponse();
                 var address = MediaBlockAddress(block);
-                var bytes = await ReadMediaStorageAsync(address, (int)blockSize, token, isBlock: true)
+                var bytes = await ReadMediaStorageAsync(address, (int)blockSize, token, blockService: service)
                     .ConfigureAwait(false);
                 try
                 {
@@ -121,9 +123,15 @@ public sealed partial class XiaomiCloudDrive
 
     private static string MediaBlockAddress(JsonElement block)
     {
-        var urls = Property(block, "urls", JsonValueKind.Array);
-        if (urls.GetArrayLength() == 0 || urls[0].ValueKind != JsonValueKind.String ||
-            urls[0].GetString() is not { Length: > 0 } address)
+        // 部分 KSS 清单直接返回单个 url。两种结构都要通过下一步的存储域名和摘要校验。
+        JsonElement value;
+        if (block.TryGetProperty("urls", out var urls) && urls.ValueKind != JsonValueKind.Null)
+        {
+            if (urls.ValueKind != JsonValueKind.Array || urls.GetArrayLength() == 0) throw InvalidResponse();
+            value = urls[0];
+        }
+        else value = Property(block, "url", JsonValueKind.String);
+        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 } address)
             throw InvalidResponse();
         // KSS 清单可能使用旧式 http 地址。仅将初始地址升级为 HTTPS，重定向不允许降级。
         if (address.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) return "https:" + address[5..];
