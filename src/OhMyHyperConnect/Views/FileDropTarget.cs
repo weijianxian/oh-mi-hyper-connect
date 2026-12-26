@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -11,8 +12,10 @@ namespace OhMyHyperConnect.Views;
 internal static class FileDropTarget
 {
     internal static Grid Create(FrameworkElement content, Func<DeviceViewModel?> current,
-        Action<DeviceViewModel, DragEventArgs> drop)
+        Action<DeviceViewModel, DragEventArgs> drop, FileSendViewModel? rowSender = null)
     {
+        var status = new StackPanel();
+        if (rowSender != null) status.Children.Add(ReadingStatus(rowSender));
         var outline = new Border
         {
             IsHitTestVisible = false,
@@ -41,7 +44,7 @@ internal static class FileDropTarget
             highlighted = device;
             outline.Opacity = device == null ? 0 : 1;
             if (device != null && args.DragUIOverride is { } preview)
-                preview.Caption = $"发送到 {device.DeviceName}";
+                preview.Caption = $"发送到 {device.DeviceName}（文件夹先预览）";
         };
         area.DragLeave += (_, _) => Clear();
         area.Unloaded += (_, _) => Clear();
@@ -51,11 +54,15 @@ internal static class FileDropTarget
             Clear();
             args.Handled = true;
             if (device is { Sender.CanEditFiles: true } && current() == device)
+            {
+                args.AcceptedOperation = DataPackageOperation.Copy;
                 drop(device, args);
+                if (rowSender == null && device.Sender.IsReadingFiles) TrackDrop(status, device);
+            }
             else
                 args.AcceptedOperation = DataPackageOperation.None;
         };
-        return area;
+        return Rows([Auto, Star], status, area);
 
         void Clear()
         {
@@ -63,5 +70,36 @@ internal static class FileDropTarget
             highlighted = null;
             outline.Opacity = 0;
         }
+    }
+
+    // 设备页共用一个拖放区域，读取时的取消按钮只控制放下文件时的设备。
+    private static void TrackDrop(StackPanel status, DeviceViewModel device)
+    {
+        var sender = device.Sender;
+        var panel = Stack(2, Detail($"正在读取发往 {device.DeviceName} 的文件…"), ReadingStatus(sender));
+        status.Children.Add(panel);
+        sender.PropertyChanged += Changed;
+        panel.Unloaded += (_, _) => sender.PropertyChanged -= Changed;
+
+        void Changed(object? source, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName != nameof(sender.IsReadingFiles) || sender.IsReadingFiles) return;
+            panel.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (sender.IsReadingFiles) return;
+                sender.PropertyChanged -= Changed;
+                status.Children.Remove(panel);
+            });
+        }
+    }
+
+    private static Grid ReadingStatus(FileSendViewModel sender)
+    {
+        var progress = new ProgressBar().Named("正在读取文件信息")
+            .Bind(ProgressBar.IsIndeterminateProperty, sender, nameof(sender.IsReadingFiles));
+        var cancel = new Button { Content = "取消读取", Command = sender.CancelReadingCommand };
+        var panel = Columns(12, [Star, Auto], progress.Centered(), cancel);
+        panel.Margin = new Thickness(0, 0, 0, 8);
+        return panel.VisibleWhen(sender, nameof(sender.IsReadingFiles));
     }
 }

@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
@@ -10,6 +9,7 @@ using OhMyHyperConnect.Cloud;
 using OhMyHyperConnect.Core.Cloud;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Devices;
+using OhMyHyperConnect.Shell;
 using OhMyHyperConnect.Transfer;
 
 namespace OhMyHyperConnect;
@@ -71,18 +71,12 @@ public sealed partial class App : Application, IXamlMetadataProvider
             clipboard.Dispose();
             _window = null;
         };
-        _window.Activate();
+        await _window.StartAsync(DesktopLaunch.Parse(Environment.GetCommandLineArgs()[1..]));
 
         void OnActivated(object? sender, AppActivationArguments activation)
         {
-            dispatcher.TryEnqueue(() =>
-            {
-                if (_window?.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
-                {
-                    presenter.Restore();
-                }
-                _window?.Activate();
-            });
+            var launch = DesktopLaunch.FromRedirect(activation);
+            if (!launch.Startup) dispatcher.TryEnqueue(() => _window?.ShowLaunch(launch));
         }
     }
 }

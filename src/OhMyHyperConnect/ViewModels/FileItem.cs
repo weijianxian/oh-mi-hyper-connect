@@ -10,6 +10,7 @@ public sealed class FileItem
     public FileItem(TransferFile file, string? path = null, Action<FileItem>? remove = null)
     {
         Path = path ?? file.Name;
+        FileName = file.Name;
         Size = file.Size;
         SizeText = FormatSize(file.Size);
         // 将扩展名单独排版，窄窗口只截断文件名主体。
@@ -23,6 +24,9 @@ public sealed class FileItem
         }
     }
 
+    internal FileSourceStamp? Source { get; init; }
+    internal bool FromFolder { get; init; }
+    internal string FileName { get; }
     public string Path { get; }
     public string Name { get; }
     public string Extension { get; }
@@ -30,7 +34,7 @@ public sealed class FileItem
     public string SizeText { get; }
     public IRelayCommand? RemoveCommand { get; }
     public bool CanRemove => RemoveCommand is not null;
-    public string RemoveLabel => $"移除 {Name}{Extension}";
+    public string RemoveLabel => $"移除 {FileName}";
 
     public static string Summary(IReadOnlyCollection<FileItem> files) =>
         $"{files.Count} 个文件 · {FormatSize(files.Sum(file => (decimal)file.Size))}";

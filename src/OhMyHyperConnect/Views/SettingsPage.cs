@@ -12,6 +12,9 @@ internal sealed class SettingsPage
     internal ScrollViewer View { get; }
     internal Button SignInButton { get; }
     internal Button SignOutButton { get; }
+    internal ToggleSwitch CloseToTray { get; } = new() { MinWidth = 0, OnContent = "", OffContent = "" };
+    internal ToggleSwitch StartAtLogin { get; } = ShortcutToggle();
+    internal ToggleSwitch SendTo { get; } = ShortcutToggle();
 
     internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder,
         RoutedEventHandler changeFolder)
@@ -61,8 +64,21 @@ internal sealed class SettingsPage
         View = Page(Stack(24,
             Stack(8, Heading("账号和设备"), Stack(4, identity, computer)),
             Stack(8, Heading("文件互传"), Stack(4, folder, autoReceive)),
+            Stack(8, Heading("系统"), Stack(4,
+                ToggleSetting("\uE950", "关闭主窗口后在托盘运行", CloseToTray),
+                ToggleSetting("\uE768", "登录 Windows 时启动", StartAtLogin),
+                ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo))),
             Stack(8, Heading("关于"), about)));
     }
+
+    private static ToggleSwitch ShortcutToggle() => new()
+    {
+        MinWidth = 0, OnContent = "", OffContent = "", IsEnabled = false
+    };
+
+    private static Border ToggleSetting(string glyph, string title, ToggleSwitch toggle) =>
+        Card(Columns(16, [Auto, Star, Auto], Glyph(glyph, 22),
+            new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap }.Centered(), toggle.Named(title)));
 
     private static StackPanel Setting(string name, TextBlock detail)
     {

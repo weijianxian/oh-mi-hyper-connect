@@ -125,7 +125,9 @@ public sealed partial class MainWindow
             .VisibleWhen(ViewModel, nameof(ViewModel.HasError));
         error.CloseButtonClick += Error_CloseButtonClick;
         _history.Visibility = _settings.View.Visibility = Visibility.Collapsed;
-        var pages = new Grid { Children = { _devices.View, _transfer.View, _cloudPage.View, _history, _settings.View } };
+        var transfers = Rows([Auto, Star], ExplorerSelection(), _transfer.View)
+            .Bind(UIElement.VisibilityProperty, _transfer.View, nameof(UIElement.Visibility));
+        var pages = new Grid { Children = { _devices.View, transfers, _cloudPage.View, _history, _settings.View } };
         var layout = Rows([Auto, Auto, Star], header, error, pages);
         layout.MaxWidth = 1060;
         layout.Padding = new Thickness(32, 16, 32, 0);

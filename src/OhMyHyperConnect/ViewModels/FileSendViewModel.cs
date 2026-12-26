@@ -7,161 +7,227 @@ namespace OhMyHyperConnect.ViewModels;
 
 /// <summary>本次登录内同一台设备的发送清单和任务状态。连接变化时重新绑定目标。</summary>
 [WinRT.GeneratedBindableCustomProperty([
-    nameof(HasFiles), nameof(FileSummary), nameof(CanEditFiles), nameof(IsReadingFiles)
+    nameof(HasFiles), nameof(FileSummary), nameof(CanEditFiles), nameof(IsReadingFiles),
+    nameof(CanSend), nameof(Notice), nameof(HasNotice)
 ], [])]
 public sealed partial class FileSendViewModel(TransferSession transfers, Action<string?> reportFileError)
     : ObservableObject
 {
-    private const int MaxFileCount = 1000;
+    private readonly TransferSession _session = transfers;
     private CancellationTokenSource? _reading;
+    private long _connectionVersion;
 
     internal ObservableCollection<FileItem> Files { get; } = [];
     public bool HasFiles => Files.Count != 0;
     public string FileSummary => FileItem.Summary(Files);
     public bool CanEditFiles => Target != null && !IsReadingFiles && !IsSending;
-    private bool CanSend => CanEditFiles && HasFiles;
+    public bool CanSend => CanEditFiles && HasFiles;
+    public bool HasNotice => Notice.Length != 0;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
+    [NotifyPropertyChangedFor(nameof(HasNotice))]
+    public partial string Notice { get; private set; } = "";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanEditFiles), nameof(CanSend))]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(ClearFilesCommand))]
     internal partial TransferDevice? Target { get; set; }
 
     partial void OnTargetChanging(TransferDevice? oldValue, TransferDevice? newValue)
     {
         // 选取和拖放只对当时的连接有效，已经提交的任务由 TransferSession 管理。
-        if (oldValue?.Id != newValue?.Id) _reading?.Cancel();
+        if (oldValue?.Id == newValue?.Id && oldValue?.StableId == newValue?.StableId) return;
+        _connectionVersion++;
+        _reading?.Cancel();
     }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
+    [NotifyPropertyChangedFor(nameof(CanEditFiles), nameof(CanSend))]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(ClearFilesCommand), nameof(CancelReadingCommand))]
     public partial bool IsReadingFiles { get; private set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanEditFiles))]
-    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
+    [NotifyPropertyChangedFor(nameof(CanEditFiles), nameof(CanSend))]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand), nameof(ClearFilesCommand))]
     public partial bool IsSending { get; private set; }
 
-    internal async Task SelectFilesAsync(IEnumerable<string> paths, bool sendImmediately, CancellationToken token)
-    {
-        if (!CanEditFiles) return;
+    [RelayCommand(CanExecute = nameof(IsReadingFiles))]
+    private void CancelReading() => _reading?.Cancel();
 
-        // 拖放和设备页快速发送只处理本次文件，互传页中已选的文件仍由用户单独确认。
-        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (!sendImmediately) known.UnionWith(Files.Select(item => item.Path));
-        var selected = paths.Where(known.Add).ToArray();
-        var additions = selected.Where(Path.IsPathFullyQualified).ToArray();
-        if (additions.Length + (sendImmediately ? 0 : Files.Count) > MaxFileCount)
+    internal Task SelectFilesAsync(IEnumerable<string> paths, bool sendImmediately, CancellationToken token) =>
+        SelectFilesAsync(_ => Task.FromResult(paths.Take(FileSelection.MaxEntries + 1).ToArray()),
+            sendImmediately, null, token);
+
+    internal async Task SelectFilesAsync(Func<CancellationToken, Task<string[]>> readPaths, bool sendImmediately,
+        Func<FileSelection, CancellationToken, Task<bool>>? preview, CancellationToken token)
+    {
+        // 拖放和设备页快速发送只处理本次文件，待发列表由用户单独确认。
+        FileSelection? selection = null;
+        var ready = await ReadAsync(async ct =>
         {
-            reportFileError($"每次最多发送 {MaxFileCount} 个文件，请分批选择。");
+            var paths = await readPaths(ct);
+            ct.ThrowIfCancellationRequested();
+            if (paths.Length == 0) return;
+            if (paths.Length > FileSelection.MaxEntries) throw FileSelection.TooManyEntries();
+            FileItem[] queued = sendImmediately ? [] : [.. Files];
+            var batch = await Task.Run(() =>
+                FileSelection.Read(paths, queued, sendImmediately ? null : RemoveFile, ct), ct);
+            ct.ThrowIfCancellationRequested();
+            if (sendImmediately && batch.NeedsPreview)
+            {
+                if (preview == null)
+                    throw new FileSelectionException("请先添加到待发列表，核对文件后再发送。");
+                if (!await preview(batch, ct)) return;
+            }
+            selection = batch;
+        }, token);
+        if (!ready || selection == null) return;
+        if (sendImmediately)
+        {
+            await SendBatchAsync(selection.Files, [this], fromQueue: false, token);
             return;
         }
+        foreach (var file in selection.Files) Files.Add(file);
+        FilesChanged(selection.Skipped);
+    }
 
+    private async Task<bool> ReadAsync(Func<CancellationToken, Task> read, CancellationToken token)
+    {
+        if (!CanEditFiles || token.IsCancellationRequested) return false;
+        var version = _connectionVersion;
         using var reading = CancellationTokenSource.CreateLinkedTokenSource(token);
         _reading = reading;
         IsReadingFiles = true;
-        List<FileItem> files;
+        reportFileError(null);
         try
         {
-            files = await Task.Run(() => ReadFiles(additions, reading.Token), reading.Token);
+            await read(reading.Token);
             reading.Token.ThrowIfCancellationRequested();
+            if (Connected(version)) return true;
+            reportFileError("目标设备已断开，请重新选择。");
         }
-        catch (OperationCanceledException) when (reading.IsCancellationRequested && !token.IsCancellationRequested)
+        catch (OperationCanceledException) when (reading.IsCancellationRequested)
         {
-            reportFileError("目标设备已断开，请重新选择文件。");
-            return;
+            if (!token.IsCancellationRequested && version != _connectionVersion)
+                reportFileError("目标设备已断开，请重新选择文件。");
+        }
+        catch (FileSelectionException error)
+        {
+            reportFileError(error.Message);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            reportFileError("文件已不可用，请检查文件权限和路径后重新选择。");
         }
         finally
         {
             _reading = null;
             IsReadingFiles = false;
         }
-
-        reportFileError(files.Count != selected.Length
-            ? "已跳过文件夹或无法读取的项目，请选择可访问的文件。"
-            : null);
-        if (files.Count == 0) return;
-        if (sendImmediately)
-        {
-            await SendFilesAsync(files, token);
-            return;
-        }
-        foreach (var file in files) Files.Add(file);
-        FilesChanged();
+        return false;
     }
 
-    private List<FileItem> ReadFiles(string[] paths, CancellationToken token)
-    {
-        var files = new List<FileItem>();
-        foreach (var path in paths)
-        {
-            token.ThrowIfCancellationRequested();
-            try
-            {
-                var info = new FileInfo(path);
-                files.Add(new FileItem(new TransferFile(info.Name, info.Length), info.FullName, RemoveFile));
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException
-                or ArgumentException or NotSupportedException)
-            {
-                // 跳过文件夹、失效快捷方式和无法访问的文件。
-            }
-        }
-        return files;
-    }
+    private bool Connected(long version) =>
+        version == _connectionVersion && Target is { } target &&
+        _session.Devices.Any(item => item.Id == target.Id && item.StableId == target.StableId);
 
     private void RemoveFile(FileItem file)
     {
         if (CanEditFiles && Files.Remove(file)) FilesChanged();
     }
 
-    private void FilesChanged()
+    [RelayCommand(CanExecute = nameof(CanSend))]
+    private void ClearFiles()
     {
+        if (!CanSend) return;
+        Files.Clear();
+        FilesChanged();
+    }
+
+    private void FilesChanged(string skipped = "")
+    {
+        Notice = FileSelection.Describe(Files) + skipped;
         OnPropertyChanged(nameof(HasFiles));
         OnPropertyChanged(nameof(FileSummary));
+        OnPropertyChanged(nameof(CanSend));
         SendCommand.NotifyCanExecuteChanged();
+        ClearFilesCommand.NotifyCanExecuteChanged();
     }
 
     [RelayCommand(CanExecute = nameof(CanSend))]
-    private async Task SendAsync(CancellationToken token)
-    {
-        if (!CanSend) return;
-        reportFileError(null);
-        if (await SendFilesAsync(Files, token))
-        {
-            Files.Clear();
-            FilesChanged();
-        }
-    }
+    private Task SendAsync(CancellationToken token) =>
+        SendBatchAsync(Files.ToArray(), [this], fromQueue: true, token);
 
-    private async Task<bool> SendFilesAsync(IReadOnlyList<FileItem> files, CancellationToken token)
+    internal async Task<bool> SendBatchAsync(IReadOnlyList<FileItem> files,
+        IReadOnlyList<FileSendViewModel> recipients, bool fromQueue, CancellationToken token)
     {
-        if (!CanEditFiles || Target is not { } target) return false;
-        if (!transfers.Devices.Any(item => item.Id == target.Id))
+        if (!CanEditFiles || files.Count == 0 || recipients.Count == 0 || token.IsCancellationRequested)
+            return false;
+        if (fromQueue && !Files.SequenceEqual(files))
         {
-            reportFileError("目标设备已离线，请重新连接后发送。");
+            reportFileError("待发送列表已变化，请重新选择设备。");
             return false;
         }
 
-        IsSending = true;
+        var targets = recipients.Distinct()
+            .Select(sender => (Sender: sender, Version: sender._connectionVersion, Device: sender.Target))
+            .ToArray();
+        await using var sources = new FileSendSources();
+        if (!await ReadAsync(ct => Task.Run(() => sources.Verify(files, ct), ct), token)) return false;
+        if (token.IsCancellationRequested) return false;
+        if (targets.Any(item => item.Device == null || item.Sender._session != _session || !item.Sender.CanEditFiles ||
+            !item.Sender.Connected(item.Version)))
+        {
+            reportFileError("所选设备已断开或正在处理其他文件，请重新选择设备。");
+            return false;
+        }
+
+        // 所有目标均通过检查后再提交。每台设备都有独立的任务 ID、取消入口和结果。
+        var paths = files.Select(file => file.Path).ToArray();
+        foreach (var item in targets) item.Sender.IsSending = true;
         try
         {
-            var paths = files.Select(file => file.Path).ToArray();
-            var result = await transfers.SendAsync(target, paths, token);
-            return result.Progress.Phase == TransferPhase.Completed;
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            return false;
-        }
-        catch (Exception)
-        {
-            reportFileError("无法发送，请检查文件和设备连接后重试。");
-            return false;
+            var results = await Task.WhenAll(targets.Select(item => SendOneAsync(item.Sender, item.Device!)));
+            var completed = results.Count(success => success);
+            if (completed < targets.Length)
+            {
+                if (targets.Length > 1 && !token.IsCancellationRequested)
+                    reportFileError($"已送达 {completed}/{targets.Length} 台设备。请查看传输记录，按需重选未完成的设备。");
+                return false;
+            }
+            if (fromQueue && recipients.Contains(this))
+            {
+                Files.Clear();
+                FilesChanged();
+            }
+            return true;
         }
         finally
         {
-            IsSending = false;
+            if (recipients.Contains(this)) IsSending = false;
+        }
+
+        async Task<bool> SendOneAsync(FileSendViewModel sender, TransferDevice target)
+        {
+            try
+            {
+                var result = await _session.SendAsync(target, paths, token);
+                return result.Progress.Phase == TransferPhase.Completed;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (Exception)
+            {
+                reportFileError("无法发送，请检查文件和设备连接后重试。");
+                return false;
+            }
+            finally
+            {
+                if (sender != this) sender.IsSending = false;
+            }
         }
     }
 }

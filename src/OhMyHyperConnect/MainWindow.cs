@@ -8,9 +8,9 @@ using OhMyHyperConnect.Core.Cloud;
 using OhMyHyperConnect.Core.Devices;
 using OhMyHyperConnect.Core.Transfers;
 using OhMyHyperConnect.Dialogs;
+using OhMyHyperConnect.Shell;
 using OhMyHyperConnect.ViewModels;
 using OhMyHyperConnect.Views;
-using Windows.Graphics;
 using Windows.Storage;
 using Launcher = Windows.System.Launcher;
 
@@ -22,6 +22,7 @@ public sealed partial class MainWindow : Window
     private readonly SemaphoreSlim _dialogGate = new(1, 1);
     private readonly TaskScheduler _ui = TaskScheduler.FromCurrentSynchronizationContext();
     private Task _accountWork = Task.CompletedTask;
+    private readonly WindowPlacement _placement;
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, IReceiveSettingsStore receiveSettings,
@@ -42,30 +43,23 @@ public sealed partial class MainWindow : Window
         _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click);
         _navigation = CreateNavigation();
         _root = BuildShell();
-        _root.Loaded += Root_Loaded;
+        _placement = new WindowPlacement(this);
         Content = _root;
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         _navigation.SelectedItem = _transferItem;
         AppWindow.Closing += AppWindow_Closing;
+        InitializeTray();
     }
 
     public MainViewModel ViewModel { get; }
 
-    private async void Root_Loaded(object sender, RoutedEventArgs args)
+    internal async Task StartAsync(DesktopLaunch launch)
     {
-        _root.Loaded -= Root_Loaded;
-        var scale = _root.XamlRoot.RasterizationScale;
-        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-        if (AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.PreferredMinimumWidth = (int)(360 * scale);
-            presenter.PreferredMinimumHeight = (int)(340 * scale);
-        }
-        int width = Math.Min((int)(1120 * scale), area.Width);
-        int height = Math.Min((int)(760 * scale), area.Height);
-        AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - width) / 2,
-            area.Y + (area.Height - height) / 2, width, height));
+        await _placement.LoadAsync(_lifetime.Token);
+        if (_closing) return;
+        if (!launch.Startup || _tray == null) ShowLaunch(launch);
+        var shortcuts = InitializeShortcutsAsync();
         // 本地恢复期间用户可能已经点过导航项，不能再把他带回设备页。
         var navigated = false;
         void OnInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args) => navigated = true;
@@ -76,9 +70,10 @@ public sealed partial class MainWindow : Window
             var cloudRestore = RestoreCloudAsync();
             _accountWork = ViewModel.RestoreAsync(_lifetime.Token);
             await _accountWork;
-            if (!_closing && !navigated && _transfer.View.Visibility == Visibility.Visible && ViewModel.HasDeviceTitle)
+            if (!_closing && !navigated && _pendingPaths.Count == 0 &&
+                _transfer.View.Visibility == Visibility.Visible && ViewModel.HasDeviceTitle)
                 _navigation.SelectedItem = _devicesItem;
-            await cloudRestore;
+            await Task.WhenAll(cloudRestore, shortcuts);
         }
         finally
         {
@@ -157,6 +152,7 @@ public sealed partial class MainWindow : Window
         using var request = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
         try
         {
+            if (!AppWindow.IsVisible) BringToFront();
             var dialog = new ReceiveDialog(offer);
             var result = await ShowDialogAsync(dialog, request.Token);
             return !_closing && result == ContentDialogResult.Primary && !request.IsCancellationRequested;
@@ -194,25 +190,32 @@ public sealed partial class MainWindow : Window
 
     private async void ChooseFiles_Click(object sender, RoutedEventArgs args)
     {
-        if (_closing || sender is not Button { Tag: DeviceViewModel device } || !device.Sender.CanEditFiles) return;
-        var sendImmediately = _devicesItem.IsSelected;
+        if (_closing || sender is not FrameworkElement control) return;
+        var request = control.Tag as FileSendRequest;
+        var device = request?.Device ?? control.Tag as DeviceViewModel;
+        if (device == null || !CanUseTarget(device)) return;
         try
         {
-            var picker = new FileOpenPicker(AppWindow.Id)
+            if (request?.Action == FileSendAction.ChooseRecipients)
             {
-                Title = $"发送到 {device.DeviceName}",
-                CommitButtonText = sendImmediately ? "发送" : "添加"
-            };
-            var files = await picker.PickMultipleFilesAsync().AsTask(_lifetime.Token);
-            if (files is { Count: > 0 } && CanUseTarget(device))
-                await device.Sender.SelectFilesAsync(files.Select(file => file.Path), sendImmediately, _lifetime.Token);
+                await ChooseRecipientsAsync(device, null, _lifetime.Token);
+                return;
+            }
+            var sendImmediately = _devicesItem.IsSelected && request?.Action != FileSendAction.Paste;
+            await device.Sender.SelectFilesAsync(
+                ct => request?.Action == FileSendAction.Paste
+                    ? PasteFilePathsAsync(ct)
+                    : PickSendPathsAsync(device, request?.Action == FileSendAction.Folder, sendImmediately, ct),
+                sendImmediately, (batch, ct) => PreviewSendAsync(device, batch, ct), _lifetime.Token);
         }
         catch (OperationCanceledException)
         {
         }
         catch (Exception)
         {
-            ViewModel.Error = "无法添加文件，请重新选择或拖放文件。";
+            ViewModel.Error = request?.Action == FileSendAction.Paste
+                ? "无法读取剪贴板中的文件，请重新复制或使用文件选择器。"
+                : "无法选择文件或设备，请重试。";
         }
     }
 
@@ -234,14 +237,8 @@ public sealed partial class MainWindow : Window
         if (!CanUseTarget(device)) return;
         try
         {
-            var paths = await ReadDropPathsAsync(args, _lifetime.Token);
-            if (!CanUseTarget(device)) return;
-            if (paths.Length == 0)
-            {
-                ViewModel.Error = "没有读到拖入的文件，请使用文件选择器重试。";
-                return;
-            }
-            await device.Sender.SelectFilesAsync(paths, sendImmediately: true, _lifetime.Token);
+            await device.Sender.SelectFilesAsync(ct => ReadDropPathsAsync(args, ct), sendImmediately: true,
+                (batch, ct) => PreviewSendAsync(device, batch, ct), _lifetime.Token);
         }
         catch (OperationCanceledException)
         {
@@ -262,8 +259,10 @@ public sealed partial class MainWindow : Window
         var deferral = args.GetDeferral();
         try
         {
-            var items = await args.DataView.GetStorageItemsAsync().AsTask(token);
-            return items.Select(item => item.IsOfType(StorageItemTypes.File) ? item.Path : string.Empty).ToArray();
+            var paths = await StoragePathsAsync(args.DataView, token);
+            if (paths.Length == 0)
+                throw new FileSelectionException("没有读到拖入的文件，请使用文件选择器重试。");
+            return paths;
         }
         finally
         {
@@ -298,10 +297,12 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OpenFolder_Click(object sender, RoutedEventArgs args)
+    private async void OpenFolder_Click(object sender, RoutedEventArgs args) =>
+        await OpenDestinationAsync(sender is Button { Tag: string path } ? path : ViewModel.Destination);
+
+    private async Task OpenDestinationAsync(string destination)
     {
         if (_closing) return;
-        var destination = sender is Button { Tag: string path } ? path : ViewModel.Destination;
         try
         {
             var token = _lifetime.Token;
@@ -317,6 +318,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception)
         {
+            if (!_closing && !AppWindow.IsVisible) BringToFront();
             ViewModel.Error = "无法打开接收目录，请检查文件夹位置和访问权限。";
         }
     }
@@ -326,19 +328,28 @@ public sealed partial class MainWindow : Window
     private async void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         args.Cancel = true;
-        if (_closing)
+        if (_closing) return;
+        if (_tray != null)
         {
+            if (_dialogGate.CurrentCount != 0) _placement.Hide();
             return;
         }
+        await ExitAsync();
+    }
 
+    private async Task ExitAsync()
+    {
+        if (_closing) return;
         _closing = true;
+        _tray?.Dispose();
+        _tray = null;
         _navigation.IsEnabled = false;
-        var cancellation = _lifetime.CancelAsync();
+        var cancellation = Task.WhenAll(_lifetime.CancelAsync(), _placement.CloseAsync());
         await Task.Yield();
         try
         {
             await cancellation;
-            await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync());
+            await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync(), _saveTray, _saveShortcut);
             await _dialogGate.WaitAsync();
             _dialogGate.Release();
         }
