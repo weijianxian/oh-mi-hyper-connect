@@ -55,8 +55,9 @@ public sealed partial class XiaomiTransferTransport(XiaomiAccountService account
         {
             var endpoint = GetEndpoint(device.Id);
             using var identity = await account.OpenAsync(receive: true, cancellationToken);
+            var localName = await account.LoadDeviceNameAsync(cancellationToken);
             await using var client = await XiaomiLyraClient.ConnectAsync(
-                identity, endpoint, Environment.MachineName, cancellationToken, publishReceive: true);
+                identity, endpoint, localName.DisplayName, cancellationToken, publishReceive: true);
             var name = string.IsNullOrWhiteSpace(client.PeerName) ? device.Name : client.PeerName;
             if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl)) name = "小米设备";
             TrackDeviceStatus(client);

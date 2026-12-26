@@ -104,9 +104,12 @@ OhMyHyperConnect.Tests ──► Core、Transfer、Cloud
 
 ## 本地数据
 
+- 诊断导出只在用户点击时生成内存快照。JSON 逐字段写入版本、架构、枚举状态和计数，禁止序列化业务对象、账号和设备标识、文件名与路径、内容及异常原文。用户指定位置后原子提交。
+
 - 当前 Windows 用户的托盘偏好由 `%LOCALAPPDATA%\OhMyHyperConnect\Tray.enabled` 空标记记录，默认关闭。
 - 主窗口隐藏或退出时，串行原子保存普通窗口坐标、尺寸、DPI 和最大化状态到同一目录的 `WindowPlacement.json`。恢复时适配当前显示器工作区，最小化期间保留上次正常布局。
-- 应用私有数据放在当前用户的 `%LOCALAPPDATA%\OhMyHyperConnect` 下。会话和设备私钥用当前用户范围的 Windows DPAPI 保护，完整校验后原子替换。二维码只在内存中展示。日志与错误提示须排除登录票据、私钥、二维码和文件内容。
+- 本机名称覆盖值按 Windows 用户保存到 `Account/device-name.dpapi`，恢复默认时移除，切换小米账号时保留。校验上限为 64 个 UTF-8 字节，拒绝斜杠、非法 Unicode、控制及格式字符。主动和接收连接都在建立时取用同一份已提交的名称。
+- 应用私有数据放在当前用户的 `%LOCALAPPDATA%\OhMyHyperConnect` 下。会话和设备私钥用当前用户范围的 Windows DPAPI 保护，完整校验后原子替换。二维码只在内存中展示。日志与错误提示须排除登录票据、私钥、二维码和文件内容。Debug 默认启用本地诊断，Release 仅在 OMHC_DIAGNOSTIC_LOG 为 1 或 true 时启用。日志默认写入应用私有目录的 Logs，OMHC_LOG_PATH 可指定绝对路径。使用 512 条有界后台队列，退出时最多等待 1 秒。仅记录固定操作、枚举、错误类型与代码、尺寸、时间和计数，排除设备身份、网络地址、应用包名、文件路径、异常原文、通知正文和媒体数据。
 - 互传登录恢复只读取本地会话。互传启动后通过 `ITransferAccount.GetProfileAsync` 独立查询当前账号的昵称和头像。资料查询和图片请求使用无登录 Cookie 的客户端，头像仅从小米域名通过 HTTPS 获取。资料只保留在内存中，退出时取消加载并清除。
 - 云盘会话保存在 `Cloud/session.dpapi`，账号对应的父目录保存在 `Cloud/root-*.dpapi`，注销后重连使用的文件归属记录保存在 `Cloud/receipt-*.dpapi`。三者使用独立的 DPAPI 用途，写入后原子替换。云盘下载临时文件在关闭时自动删除，最终用户文件位于选定的同步根。
 - 第一次通过同账号认证后，按账号将最多 20 台设备的稳定身份、名称、剪贴板及通知开关、所选包名和上次选择保存至 `Account/devices.dpapi`。缓存使用当前用户的 DPAPI，原子替换，退出账号时清理。缺失的开关默认关闭。通知开启时须有 1 至 64 个不同的有效包名，每个最多 128 个字符。离线可关闭通知并保留应用选择。设备地址变更时按稳定身份恢复选择，发送、剪贴板、通知和投屏必须绑定当前会话已认证的连接。
@@ -136,6 +139,7 @@ dotnet run --project src/OhMyHyperConnect -c Release --no-build
 - `.github/workflows/build.yaml` 在 Windows x64 上先编译解决方案、运行离线测试，再对 `main`、版本标签和手动构建执行 `.github/scripts/package.ps1`。打包使用 PowerShell 7.4+，WiX SDK 由 `installer/windows/OhMyHyperConnect.wixproj` 通过 NuGet 还原，输出到 `artifacts/`。在 GitHub 托管的临时 Windows 环境中验证 MSI 安装、与便携版的文件一致性及卸载。
 - MSI 和便携 ZIP 共用宿主项目 `dotnet publish -c Release -r win-x64 --self-contained true` 的完整输出。维护 WinUI 页面时同步核对 `PublishWinUIResources` 和 `.github/scripts/check-package.ps1`，确保应用 PRI、运行时、图标和许可齐全。升级沿用 MSI 的 `UpgradeCode`，产品版本采用三段式 `VersionPrefix`。
 - 仅新推送且与项目版本一致的 `vX.Y.Z` 标签自动创建 GitHub Release。发布作业复用同一次工作流的产物，只有该作业需要仓库写权限。手动运行用于预览。
+- 手动检查更新匿名读取本项目 GitHub 最新正式 Release，禁用自动重定向，超时 10 秒、上限 1 MiB。按 `vX.Y.Z` 与应用三段版本比较，只使用本项目固定域名和仓库路径生成发布页地址。
 
 ## Git
 

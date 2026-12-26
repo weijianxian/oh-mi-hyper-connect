@@ -70,7 +70,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
         var cloud = new CloudBridge(new XiaomiCloudDrive(), new WindowsCloudFiles(), new CloudLocationStore());
         _window = new MainWindow(account, deviceCache: account, receiveSettings: account, transport,
             device => new DeviceSession(device, transport, clipboard, () => notifications.Open(device.Name)), cloud,
-            notifications.ShowTest);
+            deviceNameStore: account, showTestNotification: notifications.ShowTest);
         _window.AddNotificationPrivacy(new Views.NotificationPrivacySetting(notifications));
         _window.Closed += (_, _) =>
         {

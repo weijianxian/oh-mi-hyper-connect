@@ -18,7 +18,7 @@ internal sealed class SettingsPage
     internal StackPanel SystemSettings { get; }
 
     internal SettingsPage(MainViewModel model, RoutedEventHandler account, RoutedEventHandler openFolder,
-        RoutedEventHandler changeFolder)
+        RoutedEventHandler changeFolder, UpdateSetting updates, DeviceNameSetting deviceName)
     {
         SignInButton = AccountView.SignIn(account).VisibleWhen(model, nameof(model.IsSignedOut));
         SignOutButton = new Button { Content = "退出登录" }.OnClick(account)
@@ -27,9 +27,6 @@ internal sealed class SettingsPage
             AccountView.Avatar(model, 40),
             AccountView.Identity(model),
             new Grid { Children = { SignInButton, SignOutButton } }.Centered()));
-        var computer = Card(Columns(16, [Auto, Star],
-            Glyph("\uE7F4", 22),
-            Setting("本机名称", Detail(Environment.MachineName))));
         var path = Detail()
             .Bind(TextBlock.TextProperty, model, nameof(model.Destination))
             .Bind(ToolTipService.ToolTipProperty, model, nameof(model.Destination));
@@ -67,10 +64,10 @@ internal sealed class SettingsPage
             ToggleSetting("\uE768", "登录 Windows 时启动", StartAtLogin),
             ToggleSetting("\uE8B7", "添加到资源管理器的“发送到”菜单", SendTo));
         View = Page(Stack(24,
-            Stack(8, Heading("账号和设备"), Stack(4, identity, computer)),
+            Stack(8, Heading("账号和设备"), Stack(4, identity, deviceName.View)),
             Stack(8, Heading("文件互传"), Stack(4, folder, autoReceive)),
             Stack(8, Heading("系统"), SystemSettings),
-            Stack(8, Heading("关于"), about)));
+            Stack(8, Heading("关于"), Stack(4, about, updates.View))));
     }
 
     private static ToggleSwitch ShortcutToggle() => new()

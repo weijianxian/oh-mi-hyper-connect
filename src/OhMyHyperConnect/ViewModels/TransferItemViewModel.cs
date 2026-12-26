@@ -16,7 +16,9 @@ public sealed partial class TransferItemViewModel : ObservableObject
     }
 
     private TransferProgress Progress => _snapshot.Progress;
-    private bool Sending => _snapshot.Direction == TransferDirection.Send;
+    private bool Sending => Direction == TransferDirection.Send;
+    internal TransferDirection Direction => _snapshot.Direction;
+    internal TransferPhase Phase => Progress.Phase;
     internal string DeviceId => _snapshot.Device.StableId;
     internal string? Destination => _snapshot.Destination;
     public Guid Id => _snapshot.Id;

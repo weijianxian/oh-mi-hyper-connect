@@ -62,7 +62,8 @@ public sealed partial class XiaomiTransferTransport
             if (separator <= 0) throw new TransferDeviceUnavailableException();
             var endpoint = GetEndpoint(id[..separator]);
             _identity = await account.OpenAsync(receive: false, token);
-            var client = await XiaomiLyraClient.ConnectAsync(_identity, endpoint, Environment.MachineName, token);
+            var localName = await account.LoadDeviceNameAsync(token);
+            var client = await XiaomiLyraClient.ConnectAsync(_identity, endpoint, localName.DisplayName, token);
             // 局域网地址可能已分配给其他设备。只接受首次认证时绑定的完整证书身份。
             if (client.PeerFullId == id[(separator + 1)..]) return client;
             await client.DisposeAsync();

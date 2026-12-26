@@ -23,12 +23,15 @@ public sealed partial class MainWindow : Window
     private readonly TaskScheduler _ui = TaskScheduler.FromCurrentSynchronizationContext();
     private Task _accountWork = Task.CompletedTask;
     private NotificationPrivacySetting? _notificationPrivacy;
+    private readonly DiagnosticsSetting _diagnostics;
+    private readonly UpdateSetting _updates;
+    private readonly DeviceNameSetting _deviceName;
     private readonly WindowPlacement _placement;
     private bool _closing;
 
     public MainWindow(ITransferAccount account, IDeviceCache deviceCache, IReceiveSettingsStore receiveSettings,
         ITransferTransport transport, Func<TransferDevice, DeviceSession> openDevice, CloudBridge cloud,
-        Action? showTestNotification = null)
+        IDeviceNameStore deviceNameStore, Action? showTestNotification = null)
     {
         var dispatcher = DispatcherQueue;
         var destination = UserDataPaths.GetDefault().Documents;
@@ -42,7 +45,12 @@ public sealed partial class MainWindow : Window
         _transfer = new TransferPage(ViewModel, history, Account_Click, ChooseFiles_Click, Device_Drop);
         _history = history.All();
         _cloudPage = CreateCloudPage(cloud);
-        _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click);
+        _updates = new UpdateSetting(_lifetime.Token);
+        _deviceName = new DeviceNameSetting(deviceNameStore, ShowDialogAsync, _lifetime.Token);
+        _settings = new SettingsPage(ViewModel, Account_Click, OpenFolder_Click, ChangeFolder_Click, _updates,
+            _deviceName);
+        _diagnostics = new DiagnosticsSetting(ViewModel, AppWindow.Id, _lifetime.Token, _cloudPage.Model, _dialogGate);
+        _settings.SystemSettings.Children.Add(_diagnostics.View);
         _navigation = CreateNavigation();
         _root = BuildShell();
         _placement = new WindowPlacement(this);
@@ -59,7 +67,7 @@ public sealed partial class MainWindow : Window
     internal void AddNotificationPrivacy(NotificationPrivacySetting setting)
     {
         _notificationPrivacy = setting;
-        _settings.SystemSettings.Children.Add(setting.View);
+        _settings.SystemSettings.Children.Insert(0, setting.View);
     }
 
     internal async Task StartAsync(DesktopLaunch launch)
@@ -341,7 +349,8 @@ public sealed partial class MainWindow : Window
         {
             await cancellation;
             await Task.WhenAll(CloseCloudAsync(), CloseTransfersAsync(), _saveTray, _saveShortcut,
-                _notificationPrivacy?.PendingSave ?? Task.CompletedTask);
+                _notificationPrivacy?.PendingSave ?? Task.CompletedTask, _diagnostics.PendingSave, _updates.PendingCheck,
+                _deviceName.Pending);
             await _dialogGate.WaitAsync();
             _dialogGate.Release();
         }

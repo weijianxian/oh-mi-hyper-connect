@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OhMyHyperConnect.Core.Cloud;
+using OhMyHyperConnect.Diagnostics;
 
 namespace OhMyHyperConnect.ViewModels;
 
@@ -173,6 +174,7 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
     private async Task RunAsync(CloudOperation operation, string? folder,
         (CloudFileListing Listing, CloudEntry Entry)? save = null)
     {
+        DiagnosticLog.Info("Cloud", $"开始云盘操作：{operation}。");
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime);
         var token = request.Token;
         _current = request;
@@ -217,9 +219,11 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
+            DiagnosticLog.Info("Cloud", $"云盘操作已取消：{operation}。");
         }
         catch (CloudLoginRequiredException)
         {
+            DiagnosticLog.Warning("Cloud", "云盘授权已失效，需要重新登录。");
             RequireSignIn();
         }
         catch (CloudEncryptionException error) when (error.IsRoot && !error.IsUnconfirmed)
@@ -228,6 +232,7 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            DiagnosticLog.Exception("Cloud", $"云盘操作失败：{operation}", ex);
             // 后台下载可能已经报告授权失效，避免用被中断的刷新结果覆盖重登提示。
             if (HasError) return;
             _retry = operation;
@@ -241,6 +246,8 @@ public sealed partial class CloudViewModel : ObservableObject, IAsyncDisposable
             _current = null;
             Operation = null;
             UpdateDrive(resume: HasFileSaveMessage ? save?.Listing : null);
+            DiagnosticLog.Info("Cloud", $"云盘操作结束：{operation}，登录={Status.IsSignedIn}，" +
+                $"连接={Status.IsConnected}，项目={Status.ItemCount}，受保护={Status.ProtectedCount}。");
         }
     }
 
