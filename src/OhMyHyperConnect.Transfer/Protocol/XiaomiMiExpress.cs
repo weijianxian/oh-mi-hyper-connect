@@ -81,34 +81,57 @@ internal static class XiaomiMiExpress
 
     internal static XiaomiExpressEvent Decode(ReadOnlySpan<byte> data)
     {
-        var root = ParseFields(data);
+        var root = ParseFields(data, out var duplicateRoot);
         if (!root.TryGetValue(Root, out var oneOf) || oneOf.Kind != OneOf ||
             oneOf.Value.Length < 2)
             throw new InvalidDataException("Invalid MiExpress root frame");
         var kind = BinaryPrimitives.ReadUInt16BigEndian(oneOf.Value);
-        var groups = ParseFields(oneOf.Value[2..]);
+        var groups = ParseFields(oneOf.Value[2..], out var duplicateGroup);
         if (!groups.TryGetValue(kind, out var group) || group.Kind != Struct)
             throw new InvalidDataException("Invalid MiExpress message group");
-        var values = ParseFields(group.Value);
+        var values = ParseFields(group.Value, out var duplicateField);
+        // 任一层重复都可能把模式 3 的许可覆盖为 1 或 2。
+        if (kind == StreamBeginKind && (duplicateRoot || duplicateGroup || duplicateField))
+            throw new InvalidDataException("文件传输通道许可包含重复字段。");
         return kind switch
         {
-            HandshakeKind => XiaomiExpressEvent.Handshake(
-                checked((ushort)Int(values, 3)),
-                checked((byte)Int(values, 5)),
-                Required(values, 4)),
+            HandshakeKind => DecodeHandshake(data, values),
             BytesKind => XiaomiExpressEvent.Bytes(
                 Int(values, 0), Required(values, 1), Int(values, 2) == 0),
             StreamSendKind => XiaomiExpressEvent.Send(
                 Int(values, 1), Int64(values, 2),
                 Encoding.UTF8.GetString(Required(values, 5))),
-            StreamBeginKind => XiaomiExpressEvent.Begin(
-                Int(values, 1), Int(values, 2)),
-            StreamEndKind => XiaomiExpressEvent.End(
-                Int(values, 1), Int(values, 2)),
+            StreamBeginKind or StreamEndKind => DecodeStreamReply(kind, data, values),
             StreamletKind => XiaomiExpressEvent.StreamletEvent(
                 Int(values, 1), Int64(values, 2), Int(values, 3)),
             _ => XiaomiExpressEvent.Other(kind),
         };
+    }
+
+    static XiaomiExpressEvent DecodeHandshake(ReadOnlySpan<byte> data, Dictionary<ushort, XiaomiTlvValue> values)
+    {
+        var port = checked((ushort)Int(values, 3));
+        var lanes = checked((byte)Int(values, 5));
+        var key = Required(values, 4);
+        // WLAN 模式 3 只复用现有的 0/1/0 握手、独立 TCP 端口和 16 字节密钥。
+        // 按完整帧核对字段类型、顺序及 use_primary=0，避免混用另一种 Express 通道。
+        var supportsMode3 = port >= 1024 && lanes is >= 1 and <= 8 && key.Length == 16 &&
+            data.SequenceEqual(Handshake(port, lanes, key));
+        return XiaomiExpressEvent.Handshake(port, lanes, key, supportsMode3);
+    }
+
+    static XiaomiExpressEvent DecodeStreamReply(
+        ushort kind, ReadOnlySpan<byte> data, Dictionary<ushort, XiaomiTlvValue> values)
+    {
+        var id = Int(values, 1);
+        var status = Int(values, 2);
+        var canonical = values.TryGetValue(0, out var serial) && serial.Value.Length == sizeof(int) &&
+            data.SequenceEqual(StreamReply(kind, Int(values, 0), id, status));
+        // 结束帧本身不带模式，由发送端按本流的许可决定是否要求规范编码。
+        if (kind == StreamEndKind) return XiaomiExpressEvent.End(id, status, canonical);
+        if (status == 3 && !canonical)
+            throw new InvalidDataException("文件传输通道许可格式无效。");
+        return XiaomiExpressEvent.Begin(id, status);
     }
 
     internal static byte[] TcpPacket(
@@ -229,8 +252,9 @@ internal static class XiaomiMiExpress
         return bytes;
     }
 
-    static Dictionary<ushort, XiaomiTlvValue> ParseFields(ReadOnlySpan<byte> data)
+    static Dictionary<ushort, XiaomiTlvValue> ParseFields(ReadOnlySpan<byte> data, out bool hasDuplicates)
     {
+        hasDuplicates = false;
         var result = new Dictionary<ushort, XiaomiTlvValue>();
         while (!data.IsEmpty)
         {
@@ -242,7 +266,12 @@ internal static class XiaomiMiExpress
             data = data[8..];
             if (length > int.MaxValue || data.Length < length)
                 throw new InvalidDataException("Incomplete MiExpress TLV body");
-            result[tag] = new XiaomiTlvValue(kind, data[..(int)length].ToArray());
+            var value = new XiaomiTlvValue(kind, data[..(int)length].ToArray());
+            if (!result.TryAdd(tag, value))
+            {
+                hasDuplicates = true;
+                result[tag] = value;
+            }
             data = data[(int)length..];
         }
         return result;
@@ -289,8 +318,11 @@ internal sealed record XiaomiExpressEvent(
     XiaomiExpressEventKind Kind, int Serial, int Id, int Value,
     long Length, byte[] Data, string Tag, ushort OtherKind)
 {
-    internal static XiaomiExpressEvent Handshake(int port, int lanes, byte[] key) =>
-        new(XiaomiExpressEventKind.Handshake, 0, 0, port, lanes, key, "", 0);
+    internal bool SupportsWlanMode3 { get; init; }
+    internal bool IsCanonicalStreamEnd { get; init; }
+
+    internal static XiaomiExpressEvent Handshake(int port, int lanes, byte[] key, bool supportsMode3) =>
+        new(XiaomiExpressEventKind.Handshake, 0, 0, port, lanes, key, "", 0) { SupportsWlanMode3 = supportsMode3 };
     internal static XiaomiExpressEvent Bytes(int serial, byte[] data, bool finished) =>
         new(XiaomiExpressEventKind.Bytes, serial, 0, finished ? 1 : 0,
             0, data, "", 0);
@@ -298,8 +330,8 @@ internal sealed record XiaomiExpressEvent(
         new(XiaomiExpressEventKind.Send, 0, id, 0, length, [], tag, 0);
     internal static XiaomiExpressEvent Begin(int id, int mode) =>
         new(XiaomiExpressEventKind.Begin, 0, id, mode, 0, [], "", 0);
-    internal static XiaomiExpressEvent End(int id, int result) =>
-        new(XiaomiExpressEventKind.End, 0, id, result, 0, [], "", 0);
+    internal static XiaomiExpressEvent End(int id, int result, bool canonical) =>
+        new(XiaomiExpressEventKind.End, 0, id, result, 0, [], "", 0) { IsCanonicalStreamEnd = canonical };
     internal static XiaomiExpressEvent StreamletEvent(int id, long offset, int size) =>
         new(XiaomiExpressEventKind.Streamlet, 0, id, size, offset, [], "", 0);
     internal static XiaomiExpressEvent Other(ushort kind) =>

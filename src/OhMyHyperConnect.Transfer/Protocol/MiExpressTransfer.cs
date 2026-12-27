@@ -32,9 +32,10 @@ internal static class MiExpressTransfer
 
             int requestId = RandomNumberGenerator.GetInt32(1, int.MaxValue);
             control.RequestId = requestId;
+            var jobId = Guid.NewGuid().ToString();
             var total = files.Sum(file => file.Size);
             var request = XiaomiLyraProtocol.EncodeFileRequest(
-                requestId, deviceName, Guid.NewGuid().ToString(),
+                requestId, deviceName, jobId,
                 files.Select(file => new XiaomiWireFile(file.Name, (ulong)file.Size, file.Id,
                     Convert.ToHexStringLower(file.Sha256), file.MimeType)));
             await control.SendBytesAsync(request, token);
@@ -46,13 +47,15 @@ internal static class MiExpressTransfer
                 await control.WaitEnvelopeAsync(2, OfferTimeout, token));
             CheckRequestId(requestId, response.RequestId);
             if (response.RejectReason != 0) throw new TransferDeclinedException();
+            var peerTaskId = response.TaskId;
 
             var progress = new ProgressReporter(total, report);
             var buffer = new byte[64 * 1024];
             for (int index = 0; index < files.Count; index++)
             {
                 token.ThrowIfCancellationRequested();
-                await SendFileAsync(control, lanes, files[index], index + 1, buffer, progress, token);
+                await SendFileAsync(control, lanes, files[index], index + 1, handshake.SupportsWlanMode3,
+                    buffer, progress, token);
             }
 
             progress.Verifying();
@@ -60,24 +63,35 @@ internal static class MiExpressTransfer
             var receipt = FileSendCompleteResponseBody.Parser.ParseFrom(
                 await control.WaitEnvelopeAsync(XiaomiLyraProtocol.CompleteResponseTag, IdleTimeout, token));
             CheckRequestId(requestId, receipt.RequestId);
+            // 对端可省略任务号、回显本机 job_id，或沿用同意接收时分配的 task_id。
+            if (peerTaskId.Length != 0 && receipt.TaskId.Length != 0 &&
+                receipt.TaskId != peerTaskId && receipt.TaskId != jobId)
+                throw new InvalidDataException("完成回执与本次传输任务不匹配。");
         }, cancellationToken);
     }
 
     private static async Task SendFileAsync(
         XiaomiExpressControl control, XiaomiExpressLanes lanes, XiaomiOutgoingFile file, int streamId,
-        byte[] buffer, ProgressReporter progress, CancellationToken cancellationToken)
+        bool supportsWlanMode3, byte[] buffer, ProgressReporter progress, CancellationToken cancellationToken)
     {
         await using var source = file.OpenSource();
         progress.Begin(file.Name);
         await control.SendRawAsync(XiaomiMiExpress.StreamSend(
             control.NextSerial(), streamId, file.Size, file.Name, file.Id), cancellationToken);
         var begin = await control.WaitAsync(XiaomiExpressEventKind.Begin, IdleTimeout, cancellationToken);
-        if (begin.Id != streamId || begin.Value is not (1 or 2))
-            throw new InvalidDataException("对端未正确确认文件传输通道。");
+        if (begin.Id != streamId)
+            throw new InvalidDataException("对端确认的文件流标识不匹配。");
+        var parallel = begin.Value switch
+        {
+            1 => false,
+            2 => true,
+            // WLAN 文件模式按绝对偏移顺序在首路发送，包括零长度 EOF。
+            3 when supportsWlanMode3 => false,
+            _ => throw new InvalidDataException("对端未正确确认文件传输通道。")
+        };
 
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var parallel = begin.Value == 2;
         long offset = 0;
         while (offset < file.Size)
         {
@@ -96,6 +110,8 @@ internal static class MiExpressTransfer
         idle.CancelAfter(IdleTimeout);
         await lanes.SendAsync(parallel, streamId, offset, ReadOnlyMemory<byte>.Empty, idle.Token);
         var end = await control.WaitAsync(XiaomiExpressEventKind.End, IdleTimeout, cancellationToken);
+        if (begin.Value == 3 && !end.IsCanonicalStreamEnd)
+            throw new InvalidDataException("文件传输结束回执格式无效。");
         if (end.Id != streamId || end.Value != 1)
             throw new InvalidDataException("对端未成功接收文件。");
     }
@@ -140,8 +156,7 @@ internal static class MiExpressTransfer
             var destination = await confirm(files).WaitAsync(token);
             if (destination is null)
             {
-                await control.SendBytesAsync(
-                    XiaomiLyraProtocol.EncodeFileRequestResponse(offer.RequestId, accept: false), token);
+                await control.RespondToOfferAsync(offer.RequestId, accept: false, token);
                 throw new TransferDeclinedException();
             }
 
@@ -151,8 +166,7 @@ internal static class MiExpressTransfer
                 ? Directory.CreateDirectory(destination.Directory).FullName : destination.Directory;
             using var space = await ReceiveSpaceReservation.AcquireAsync(directory, batch != null, total, token);
             token.ThrowIfCancellationRequested();
-            await control.SendBytesAsync(
-                XiaomiLyraProtocol.EncodeFileRequestResponse(offer.RequestId, accept: true), token);
+            await control.RespondToOfferAsync(offer.RequestId, accept: true, token);
             await lanes.WaitConnectedAsync(token);
 
             var progress = new ProgressReporter(total, report);
@@ -189,11 +203,14 @@ internal static class MiExpressTransfer
             // The sender initiates completion with tag 7. Only the receiver sends tag 8.
             var complete = FileSendCompleteRequestBody.Parser.ParseFrom(await control.WaitEnvelopeAsync(
                 XiaomiLyraProtocol.CompleteRequestTag, IdleTimeout, token));
-            CheckRequestId(offer.RequestId, complete.RequestId);
             if (complete.JobId.Length != 0 && complete.JobId != offer.JobId)
                 throw new InvalidDataException("完成请求与文件清单不符。");
+            // 同一任务的完成请求可以独立编号。只有明确匹配的 job_id 才能关联新编号。
+            if (string.IsNullOrWhiteSpace(complete.JobId))
+                CheckRequestId(offer.RequestId, complete.RequestId);
             lanes.CheckFinished();
-            await control.SendBytesAsync(XiaomiLyraProtocol.EncodeCompleteResponse(offer.RequestId), token);
+            var responseId = complete.RequestId == 0 ? offer.RequestId : complete.RequestId;
+            await control.SendBytesAsync(XiaomiLyraProtocol.EncodeCompleteResponse(responseId), token);
         }
     }
 
