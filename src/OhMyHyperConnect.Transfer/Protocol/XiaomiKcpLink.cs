@@ -64,13 +64,12 @@ internal sealed class XiaomiKcpLink : IAsyncDisposable
 
     internal async Task<byte[]> ReceiveAsync(CancellationToken cancellationToken)
     {
-        var result = await _conversation.WaitToReceiveAsync(cancellationToken)
-            .AsTask().WaitAsync(cancellationToken);
+        // KcpSharp 在 IValueTaskSource.GetResult 中释放接收槽，取消时也要等原操作结束。
+        var result = await _conversation.WaitToReceiveAsync(cancellationToken);
         if (result.TransportClosed)
             throw new IOException("KCP transport is closed");
         var packet = new byte[result.BytesReceived];
-        var received = await _conversation.ReceiveAsync(packet, cancellationToken)
-            .AsTask().WaitAsync(cancellationToken);
+        var received = await _conversation.ReceiveAsync(packet, cancellationToken);
         if (received.TransportClosed)
             throw new IOException("KCP transport is closed");
         if (received.BytesReceived == 0) throw new InvalidDataException("Empty KCP frame");
@@ -163,8 +162,7 @@ internal sealed class XiaomiKcpServerLink : IAsyncDisposable
 
     internal async Task<byte[]> ReceiveAsync(CancellationToken cancellationToken)
     {
-        var result = await _conversation.WaitToReceiveAsync(cancellationToken)
-            .AsTask().WaitAsync(cancellationToken);
+        var result = await _conversation.WaitToReceiveAsync(cancellationToken);
         if (result.TransportClosed)
             throw new IOException("Xiaomi media KCP transport is closed");
         var packet = new byte[result.BytesReceived];
