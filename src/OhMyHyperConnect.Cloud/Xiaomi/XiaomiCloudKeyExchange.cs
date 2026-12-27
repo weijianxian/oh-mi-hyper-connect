@@ -28,14 +28,20 @@ internal sealed class XiaomiCloudKeyExchange : IDisposable
     private readonly int _zone;
     private readonly JsonElement _nonce;
     private readonly JsonElement _signZone;
+    private readonly VerificationTrace _trace;
 
-    internal XiaomiCloudKeyExchange(JsonElement challenge, string userId, string scope)
+    internal XiaomiCloudKeyExchange(JsonElement challenge, string userId, string scope, VerificationTrace trace)
     {
+        _trace = trace;
         _userId = userId;
         _scope = scope;
+        _trace.Stage = VerificationStage.ChallengeStatus;
         _zone = ServerZone(challenge);
+        _trace.Stage = VerificationStage.Nonce;
         _nonce = ChallengeField(challenge, "nonce");
+        _trace.Stage = VerificationStage.SigningZone;
         _signZone = ChallengeField(challenge, "serverSignZone");
+        _trace.Stage = VerificationStage.CreateRequest;
         _client = RSA.Create(2048);
         // 小米 Web 使用 PKCS#1 PEM，末行之后保留 LF。签名摘要和实际提交的内容必须逐字节一致。
         _publicKey = _client.ExportRSAPublicKeyPem().ReplaceLineEndings("\n") + "\n";
@@ -58,12 +64,14 @@ internal sealed class XiaomiCloudKeyExchange : IDisposable
     {
         if (!challenge.TryGetProperty(field, out var value) ||
             value.ValueKind is not (JsonValueKind.Number or JsonValueKind.String) ||
-            value.ToString() is not { Length: > 0 and <= 1024 } text || text.Contains('~') || text.Any(char.IsControl))
+            value.ToString() is not { Length: > 0 and <= 1024 } text || text.Any(char.IsControl))
             throw InvalidTicket();
+        // getEncInfo 的 nonce 可由多段组成。Web 端将它整体回传，历史请求的摘要也使用原值。
+        if (field != "nonce" && text.Contains('~')) throw InvalidTicket();
         return value;
     }
 
-    internal string CreateRequest(ReadOnlySpan<char> secret, int? beforeVersion)
+    internal string CreateRequest(ReadOnlySpan<char> secret, long? beforeVersion)
     {
         var useCode = !beforeVersion.HasValue;
         if (!ulong.TryParse(_userId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ||
@@ -160,36 +168,50 @@ internal sealed class XiaomiCloudKeyExchange : IDisposable
         }
     }
 
-    internal char[]? ReadKeys(JsonElement data, Dictionary<int, byte[]> keys, int? beforeVersion)
+    internal char[]? ReadKeys(JsonElement data, Dictionary<long, byte[]> keys, long? beforeVersion, long? total)
     {
+        _trace.Stage = VerificationStage.Ticket;
         var ciphertext = Decode(data, beforeVersion.HasValue ? "appkeyTicket" : "tokenAppkeyTicket", MaxResponseBytes);
+        if (ciphertext.Length <= TagLength) throw InvalidTicket();
+        _trace.Stage = VerificationStage.WrappedKey;
         var wrapped = Decode(data, "tephemeralKey", 256);
+        if (wrapped.Length != 256) throw InvalidTicket();
+        _trace.Stage = VerificationStage.IV;
         var iv = Decode(data, "ephemeralKeyIv", 16);
+        if (iv.Length is not (12 or 16)) throw InvalidTicket();
+        _trace.Stage = VerificationStage.AdditionalData;
         var aad = Decode(data, "ephemeralKeyAad", 1024);
-        if (ciphertext.Length <= TagLength || iv.Length is not (12 or 16) || wrapped.Length != 256)
-            throw InvalidTicket();
+        _trace.Stage = VerificationStage.UnwrapKey;
         var clear = new byte[ciphertext.Length - TagLength];
         var key = _client.Decrypt(wrapped, RSAEncryptionPadding.OaepSHA1);
         try
         {
+            if (key.Length is not (16 or 24 or 32)) throw InvalidTicket();
+            _trace.Stage = VerificationStage.Authenticate;
             XiaomiCloudGcm.Decrypt(key, iv, ciphertext, clear, aad);
+            _trace.Stage = VerificationStage.Payload;
             using var payload = JsonDocument.Parse(clear, new JsonDocumentOptions
             {
                 AllowDuplicateProperties = false,
                 MaxDepth = 8
             });
             var root = payload.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                root.TryGetProperty("userId", out var owner) && owner.ToString() != _userId ||
-                root.TryGetProperty("nameSpace", out var scope) && scope.ToString() != _scope ||
-                root.TryGetProperty("appId", out var appId) && appId.ToString() != "micloud" ||
-                !root.TryGetProperty("appKey", out var list) || list.ValueKind != JsonValueKind.Array ||
+            if (root.ValueKind != JsonValueKind.Object) throw InvalidTicket();
+            _trace.Stage = VerificationStage.GrantAccount;
+            if (root.TryGetProperty("userId", out var owner) && owner.ToString() != _userId) throw InvalidTicket();
+            _trace.Stage = VerificationStage.GrantScope;
+            if (root.TryGetProperty("nameSpace", out var scope) && scope.ToString() != _scope ||
+                root.TryGetProperty("appId", out var appId) && appId.ToString() != "micloud") throw InvalidTicket();
+            _trace.Stage = VerificationStage.KeyList;
+            if (!root.TryGetProperty("appKey", out var list) || list.ValueKind != JsonValueKind.Array ||
                 list.GetArrayLength() is 0 or > 128)
                 throw InvalidTicket();
             foreach (var entry in list.EnumerateArray())
             {
+                _trace.Stage = VerificationStage.Version;
                 if (!TryVersion(entry, out var version) || version >= beforeVersion || keys.ContainsKey(version))
                     throw InvalidTicket();
+                _trace.Stage = VerificationStage.AppKey;
                 var appKey = Decode(entry, "appKey", 32);
                 if (appKey.Length is not (16 or 24 or 32))
                 {
@@ -198,7 +220,10 @@ internal sealed class XiaomiCloudKeyExchange : IDisposable
                 }
                 keys.Add(version, appKey);
             }
-            if (beforeVersion.HasValue || !root.TryGetProperty("encryptToken", out var token)) return null;
+            // 仅缺少历史版本时才取续页标识。单页授权无需保留额外的凭据。
+            if (beforeVersion.HasValue || total == null || keys.Count >= total ||
+                !root.TryGetProperty("encryptToken", out var token)) return null;
+            _trace.Stage = VerificationStage.Continuation;
             return ReadString(token, 8192);
         }
         finally
@@ -208,12 +233,12 @@ internal sealed class XiaomiCloudKeyExchange : IDisposable
         }
     }
 
-    internal static bool TryVersion(JsonElement info, out int version)
+    internal static bool TryVersion(JsonElement info, out long version)
     {
         version = -1;
         return info.ValueKind == JsonValueKind.Object && info.TryGetProperty("appKeyVersion", out var field) &&
             field.ValueKind is JsonValueKind.Number or JsonValueKind.String &&
-            int.TryParse(field.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out version);
+            long.TryParse(field.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out version);
     }
 
     private static char[] ReadString(JsonElement field, int limit)
@@ -236,22 +261,18 @@ internal sealed class XiaomiCloudKeyExchange : IDisposable
     private static byte[] Decode(JsonElement owner, string name, int limit)
     {
         if (!owner.TryGetProperty(name, out var field)) throw InvalidTicket();
-        var text = ReadString(field, (limit + 2) / 3 * 4);
+        // 预留单个 CRLF，实际限制按解码后的字节数执行。密钥不转换成托管字符串。
+        var text = ReadString(field, (limit + 2) / 3 * 4 + 2);
         try
         {
-            byte[] bytes;
-            if (Base64Url.IsValid(text)) bytes = Base64Url.DecodeFromChars(text);
-            else if (Base64.IsValid(text)) bytes = Convert.FromBase64CharArray(text, 0, text.Length);
-            else throw InvalidTicket();
-            if (bytes.Length <= limit) return bytes;
-            CryptographicOperations.ZeroMemory(bytes);
-            throw InvalidTicket();
+            var value = XiaomiCloudBase64.Normalize(text);
+            if (value.IsEmpty || !Base64Url.IsValid(value, out var size) || size > limit) throw InvalidTicket();
+            return Base64Url.DecodeFromChars(value);
         }
         finally { Array.Clear(text); }
     }
 
-    internal static CloudVerificationException InvalidTicket() =>
-        new("无法校验小米云服务返回的设备授权，请重新获取验证码。", true);
+    private static InvalidDataException InvalidTicket() => new("设备授权数据无效。");
 
     public void Dispose() => _client.Dispose();
 }

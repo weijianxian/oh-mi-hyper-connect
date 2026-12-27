@@ -45,6 +45,7 @@ internal sealed partial class CloudLibraryViewModel(
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowVerification), nameof(ShowWebLink))]
+    [NotifyPropertyChangedFor(nameof(ProtectionSummary), nameof(ShowProtectionSummary))]
     private partial PageFailure? FailedPage { get; set; }
 
     internal sealed record NoteDetail(CloudServiceItem Item, string? Text = null, string? Error = null,
@@ -56,6 +57,8 @@ internal sealed partial class CloudLibraryViewModel(
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsIdle), nameof(CanGoBack), nameof(CanGoForward))]
+    [NotifyPropertyChangedFor(nameof(ShowVerification), nameof(ShowWebLink))]
+    [NotifyPropertyChangedFor(nameof(ProtectionSummary), nameof(ShowProtectionSummary))]
     public partial bool IsBusy { get; private set; }
 
     [ObservableProperty]
@@ -76,18 +79,25 @@ internal sealed partial class CloudLibraryViewModel(
     {
         get
         {
-            if (Page is not { ProtectedCount: > 0 } page)
-                return Page?.RequiresVerification == true && PageSearch == null ? "本页有内容需要验证设备。" : null;
-            var counts = PageSearch == null
-                ? $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。"
-                : $"已查页面中有 {page.ProtectedCount} 项受保护，已跳过。";
-            return page.HasIntegrityFailure ? counts + "部分内容未通过解密校验。" : counts;
+            if (Page is not { } page) return null;
+            string? summary = null;
+            if (page.ProtectedCount > 0)
+            {
+                summary = PageSearch == null
+                    ? $"本页可查看 {page.Items.Count} 项，另有 {page.ProtectedCount} 项受保护。"
+                    : $"已查页面中有 {page.ProtectedCount} 项受保护，已跳过。";
+                if (page.HasIntegrityFailure) summary += "部分内容未通过解密校验。";
+            }
+            if (IsGallery) return GalleryProtectionSummary(summary);
+            return summary ?? (page.RequiresVerification && PageSearch == null ? "本页有内容需要验证设备。" : null);
         }
     }
-    private bool PageNeedsVerification => Page?.RequiresVerification == true || FailedPage?.RequiresVerification == true;
+    private bool PageNeedsVerification => Page?.RequiresVerification == true || FailedPage?.RequiresVerification == true ||
+        IsGallery && (ThumbnailNeedsVerification || GalleryNeedsPreflight);
     private bool CanVerify => _verifyDevice != null && Library?.SupportsVerification(Service) == true;
     internal bool VerifyInNote => Note?.RequiresVerification == true && CanVerify;
-    public bool ShowVerification => PageNeedsVerification && CanVerify && !VerifyInNote;
+    public bool ShowVerification => PageNeedsVerification && CanVerify && !VerifyInNote &&
+        (FailedPage?.RequiresVerification == true || !GalleryHasNewGrant);
     public bool ShowWebLink => IsError || ShowProtectionSummary || PageNeedsVerification ||
         Note?.RequiresVerification == true || MediaResult?.NeedsWebLink == true;
     public string PageNumber => $"第 {_index + 1} 页";
@@ -110,6 +120,7 @@ internal sealed partial class CloudLibraryViewModel(
         IsError = false;
         if (library == null) return;
         _view = CancellationTokenSource.CreateLinkedTokenSource(library.Lifetime);
+        WatchGalleryVerification(library);
         Refresh();
     }
 
@@ -127,7 +138,11 @@ internal sealed partial class CloudLibraryViewModel(
 
     internal void Refresh()
     {
-        if (PageSearch is { } search) SearchPages(search.Query);
+        if (IsGallery && FailedPage is { RequiresVerification: true } failed)
+            Load(failed.Index, failed.Cursor);
+        else if (GalleryHasNewGrant && Library is { } library && Page is { } page)
+            Start(token => RefreshVerifiedGalleryAsync(library, page, token));
+        else if (PageSearch is { } search) SearchPages(search.Query);
         else Load(_index, _pages[_index]);
     }
 
@@ -153,6 +168,11 @@ internal sealed partial class CloudLibraryViewModel(
     internal void VerifyDevice()
     {
         if ((!ShowVerification && !VerifyInNote) || Library is not { } library || _verifyDevice == null) return;
+        if (IsGallery && Page is { } gallery && FailedPage?.RequiresVerification != true)
+        {
+            Start(token => VerifyGalleryAsync(library, gallery, token));
+            return;
+        }
         var note = Note;
         Start(async token =>
         {
@@ -216,6 +236,8 @@ internal sealed partial class CloudLibraryViewModel(
         _index = index;
         PageSearch = null;
         MediaResult = null;
+        // 同值空页可能共用空数组。让重读也触发换页通知，更新授权代次并隔离旧缩略图回调。
+        if (IsGallery && page == Page) page = page with { Items = page.Items.ToList() };
         Page = page;
         Message = PageMessage(page);
     }
@@ -260,7 +282,7 @@ internal sealed partial class CloudLibraryViewModel(
             _work.Add(ReadNoteAsync(library, item));
             return;
         }
-        Start(async token =>
+        StartMediaOperation(async token =>
         {
             string? path;
             try { path = await openItem(library, service, item, token); }
@@ -284,11 +306,11 @@ internal sealed partial class CloudLibraryViewModel(
     {
         // 服务拒绝后复核根目录时发现的保护状态，只能确定云盘权限。
         if (error is CloudEncryptionException { IsRoot: true }) return;
-        Page = page with
+        SetPageAfterRemoval(page with
         {
             Items = page.Items.Where(entry => !ReferenceEquals(entry, item)).ToArray(),
             ProtectedCount = page.ProtectedCount + (IsRestricted(error) ? 1 : 0)
-        };
+        });
     }
 
     internal void CloseNote()

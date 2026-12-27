@@ -36,7 +36,7 @@ internal sealed partial class CloudLibraryViewModel
         var index = items.FindIndex(entry => ReferenceEquals(entry, item));
         if (index < 0 || !items.All(available.Remove)) return;
 
-        Start(async token =>
+        StartMediaOperation(async token =>
         {
             while (true)
             {

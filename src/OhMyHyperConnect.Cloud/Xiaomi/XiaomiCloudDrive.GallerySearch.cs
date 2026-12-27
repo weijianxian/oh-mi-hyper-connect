@@ -79,10 +79,9 @@ public sealed partial class XiaomiCloudDrive
         }
         token.ThrowIfCancellationRequested();
         var current = _session ?? throw new CloudLoginRequiredException();
-        if (current.UserId != session.UserId) throw new CloudItemAccessException();
-        // 本次只读请求可能触发同账号续期。仅将本次已核验的选择交给续期后的会话。
-        if (!ReferenceEquals(current, session))
-            _gallerySuggestionQueries.GetOrCreateValue(current).GetValue(suggestion, _ => selected);
+        if (current.UserId != session.UserId || !_gallerySuggestionQueries.TryGetValue(current, out var currentQueries) ||
+            !ReferenceEquals(queries, currentQueries))
+            throw new CloudItemAccessException();
         if (next is { } position)
             _galleryContinuations.Add(page, cursor with
             {

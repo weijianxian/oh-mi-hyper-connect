@@ -25,13 +25,28 @@ public sealed partial class CloudLibrary
         _expired = reportExpiration;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(expired);
         Lifetime = _lifetime.Token;
+        if (_services is ICloudDeviceVerification provider) provider.VerificationChanged += OnVerificationChanged;
     }
 
     public CancellationToken Lifetime { get; }
+    public event Action? VerificationChanged;
+
+    private void OnVerificationChanged()
+    {
+        if (!Lifetime.IsCancellationRequested) VerificationChanged?.Invoke();
+    }
 
     public bool SupportsVerification(CloudService service) =>
         !Lifetime.IsCancellationRequested && _services is ICloudDeviceVerification provider &&
         provider.SupportsVerification(service);
+
+    public long GetVerificationVersion(CloudService service) =>
+        SupportsVerification(service) ? Verification(service).GetVerificationVersion(service) : 0;
+
+    public bool RequiresGalleryPreviewVerification(CloudServiceItem item) =>
+        !Lifetime.IsCancellationRequested && _items.TryGetValue(item, out var origin) &&
+        origin.Service is CloudService.Gallery or CloudService.Albums &&
+        _services is ICloudDeviceVerification provider && provider.RequiresGalleryPreviewVerification(item);
 
     public Task RequestVerificationCodeAsync(CloudService service, CancellationToken cancellationToken) =>
         RunAsync(async token =>
@@ -151,6 +166,7 @@ public sealed partial class CloudLibrary
 
     internal async Task StopAsync()
     {
+        if (_services is ICloudDeviceVerification provider) provider.VerificationChanged -= OnVerificationChanged;
         lock (_gate)
         {
             _stopping = true;

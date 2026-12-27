@@ -36,7 +36,10 @@ internal sealed partial class CloudVerificationDialog : ContentDialog, IAsyncDis
         _service = service;
         _closed = CancellationTokenSource.CreateLinkedTokenSource(token);
         Style = Ui.Style("DefaultContentDialogStyle");
-        Title = "验证设备";
+        var gallery = service is CloudService.Gallery or CloudService.Albums;
+        Title = gallery ? "验证设备以查看云相册" : "验证设备";
+        if (gallery)
+            _status.Text = "云相册已启用高级数据保护。请向小米信任设备发送验证码。本次验证在当前登录期间最多有效 1 小时。";
         PrimaryButtonText = "验证并继续";
         IsPrimaryButtonEnabled = false;
         CloseButtonText = "取消";
@@ -72,22 +75,22 @@ internal sealed partial class CloudVerificationDialog : ContentDialog, IAsyncDis
         var allowInput = code != null;
         var allowSend = true;
         _status.Text = code == null ? "正在发送验证码…" : "正在验证设备…";
-        using var request = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
-        request.CancelAfter(TimeSpan.FromSeconds(30));
+        // 发送和验证的总时限由云服务适配器统一管理，验证可能还需要补取历史版本。
+        var token = _closed.Token;
         try
         {
             if (code == null)
             {
-                await _library.RequestVerificationCodeAsync(_service, request.Token);
-                request.Token.ThrowIfCancellationRequested();
+                await _library.RequestVerificationCodeAsync(_service, token);
+                token.ThrowIfCancellationRequested();
                 _status.Text = CodePrompt;
                 _send.Content = "重新发送";
                 allowInput = true;
             }
             else
             {
-                await _library.VerifyDeviceAsync(_service, code, request.Token);
-                request.Token.ThrowIfCancellationRequested();
+                await _library.VerifyDeviceAsync(_service, code, token);
+                token.ThrowIfCancellationRequested();
                 Verified = true;
                 Hide();
             }

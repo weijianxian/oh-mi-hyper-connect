@@ -10,6 +10,7 @@ namespace OhMyHyperConnect.Cloud;
 public sealed partial class XiaomiCloudDrive
 {
     private const int GalleryPageSize = 30;
+    private const int GalleryPreviewLimit = 8 * 1024 * 1024;
 
     // 仅列表返回的原对象能领取签名地址。续期允许沿用，退出再登录后即使账号相同也要重新列举。
     private readonly ConditionalWeakTable<CloudServiceItem, GallerySource> _gallerySources = new();
@@ -61,15 +62,41 @@ public sealed partial class XiaomiCloudDrive
         throw new CloudEncryptionException(isUnconfirmed: true);
     }
 
-    private bool IsRestrictedGalleryEntry(JsonElement entry, bool allowRecordEnvelope = false)
+    private enum GalleryAccess { Plain, MediaFlag, NeedsDetails, Record, Restricted, Unsupported }
+
+    private bool IsRestrictedGalleryEntry(JsonElement entry) => GalleryAccessOf(entry) != GalleryAccess.Plain;
+
+    private GalleryAccess GalleryAccessOf(JsonElement entry)
     {
-        if (!CheckServiceAccess(entry, skipRestricted: true, allowRecordEnvelope: allowRecordEnvelope) ||
-            InPrivateAlbum(entry) || IsEncryptedMedia(entry) && !allowRecordEnvelope)
-            return true;
-        if (!entry.TryGetProperty("storage", out var storage) || storage.ValueKind == JsonValueKind.Null)
-            return false;
-        return InPrivateAlbum(storage) || IsRemovedGalleryEntry(storage) || IsEncryptedMedia(storage);
+        if (!CheckServiceVisibility(entry, skipRestricted: true) || InPrivateAlbum(entry))
+            return GalleryAccess.Restricted;
+        if (entry.TryGetProperty("storage", out var storage) && storage.ValueKind == JsonValueKind.Object &&
+            (InPrivateAlbum(storage) || IsRemovedGalleryEntry(storage) || IsEncryptedMedia(storage)))
+            return GalleryAccess.Restricted;
+
+        var enabled = IsProtectionEnabled(entry, false);
+        var media = IsEncryptedMedia(entry);
+        var hasInfo = HasProtectionInfo(entry, false);
+        if (!enabled && !hasInfo) return media ? GalleryAccess.MediaFlag : GalleryAccess.Plain;
+        entry.TryGetProperty("encryptInfo", out var info);
+        if (info.ValueKind == JsonValueKind.Object)
+        {
+            if (SupportsGalleryRecord(info)) return GalleryAccess.Record;
+            // 空对象只有在同时明确标记了加密媒体时才表示详情待取。残缺的信封不能降级成标记。
+            if (!media || info.EnumerateObject().Any()) return GalleryAccess.Unsupported;
+        }
+        if (info.ValueKind == JsonValueKind.False || !media && entry.TryGetProperty("isEncryptMedia", out _) ||
+            !enabled && entry.TryGetProperty("e2eeStatus", out _))
+            return GalleryAccess.Unsupported;
+        // encryptInfo=true 或 e2eeStatus=open 仅能用于核对原件，不能授权读取预览或普通下载地址。
+        return GalleryAccess.NeedsDetails;
     }
+
+    private static bool SupportsGalleryRecord(JsonElement info) =>
+        XiaomiCloudRecord.SupportsMedia(info) &&
+        (!info.TryGetProperty("encryptedSha1", out var hash) || hash.ValueKind == JsonValueKind.Null ||
+            hash.ValueKind == JsonValueKind.String && (hash.ValueEquals("") ||
+                hash.GetString() is { Length: 40 } value && value.All(char.IsAsciiHexDigit)));
 
     private static bool IsRemovedGalleryEntry(JsonElement entry) =>
         IsRemoved(entry) || string.Equals(Field(entry, "status"), "temp", StringComparison.OrdinalIgnoreCase) ||
@@ -120,7 +147,10 @@ public sealed partial class XiaomiCloudDrive
         var items = new List<CloudServiceItem>(rows.GetArrayLength());
         var ids = new HashSet<string>(StringComparer.Ordinal);
         var protectedCount = 0;
-        var requiresVerification = false;
+        var unsupportedCount = 0;
+        var invalidCount = 0;
+        var lockedItems = false;
+        var lockedPreviews = false;
         var hasIntegrityFailure = false;
         var service = albums ? CloudService.Albums : CloudService.Gallery;
         foreach (var row in rows.EnumerateArray())
@@ -128,24 +158,49 @@ public sealed partial class XiaomiCloudDrive
             token.ThrowIfCancellationRequested();
             if (row.ValueKind != JsonValueKind.Object) throw InvalidResponse();
             if (IsRemovedGalleryEntry(row)) continue;
-            if (IsRestrictedGalleryEntry(row, allowRecordEnvelope: true) ||
-                albums && IsPrivateAlbum(Field(row, "id")))
+            var access = GalleryAccessOf(row);
+            if (access == GalleryAccess.Restricted || albums && IsPrivateAlbum(Field(row, "id")))
             {
                 protectedCount++;
                 continue;
             }
+            if (access == GalleryAccess.Unsupported || albums && access == GalleryAccess.NeedsDetails)
+            {
+                protectedCount++;
+                unsupportedCount++;
+                continue;
+            }
             var group = albums ? null : GalleryAlbumId(row, albumId == "videos" ? null : albumId);
+            var isProtected = access != GalleryAccess.Plain;
+            CloudServiceItem item;
             try
             {
-                using var record = HasRecordEnvelope(row) ? OpenRecord(service, row) : null;
-                // 有的媒体只在详情中提供信封。仍须走受保护原件的分块接口。
-                var isProtected = record != null || IsEncryptedMedia(row);
-                var item = ParseGalleryItem(row, albums) with { IsProtected = isProtected };
-                if (item.Id == "0" || !ids.Add(item.Id)) throw InvalidResponse();
+                item = ParseGalleryItem(row, albums) with { IsProtected = isProtected };
+                if (access == GalleryAccess.NeedsDetails && (item.Id == "0" || item.Size is null or <= 0 || item.Sha1 == null))
+                    throw InvalidResponse();
+            }
+            catch (InvalidDataException) when (access == GalleryAccess.NeedsDetails)
+            {
+                protectedCount++;
+                unsupportedCount++;
+                continue;
+            }
+            catch (InvalidDataException) when (isProtected)
+            {
+                // 损坏的受保护条目无法用于预览或下载，也不应为它单独请求验证码。
+                invalidCount++;
+                continue;
+            }
+            if (item.Id == "0" || !ids.Add(item.Id)) throw InvalidResponse();
+            try
+            {
+                using var record = access == GalleryAccess.Record ? OpenRecord(service, row) : null;
                 var thumbnail = albums ? AlbumCover(row, item.Id, isProtected) :
                     GalleryThumbnail(row, "thumbnailInfo", item.Id, group, isProtected);
                 var preview = albums ? null :
                     GalleryThumbnail(row, "bigThumbnailInfo", item.Id, group, isProtected);
+                // 原件元数据可读时，封面或大图仍可能需要单独的版本。保留条目，不重复计数。
+                lockedPreviews |= NeedsGalleryKey(thumbnail) || NeedsGalleryKey(preview);
                 _gallerySources.Add(item, new GallerySource(userId, _lifetime.Token, service, group,
                     thumbnail, preview));
                 items.Add(item);
@@ -153,7 +208,7 @@ public sealed partial class XiaomiCloudDrive
             catch (CloudVerificationRequiredException)
             {
                 protectedCount++;
-                requiresVerification = true;
+                lockedItems = true;
             }
             catch (CloudContentIntegrityException)
             {
@@ -163,7 +218,10 @@ public sealed partial class XiaomiCloudDrive
         }
         return new CloudServicePage(items, nextPage, protectedCount)
         {
-            RequiresVerification = requiresVerification,
+            InvalidCount = invalidCount,
+            UnsupportedGalleryCount = unsupportedCount,
+            HasLockedGalleryItems = lockedItems,
+            RequiresVerification = lockedItems || lockedPreviews,
             HasIntegrityFailure = hasIntegrityFailure
         };
     }
@@ -204,22 +262,49 @@ public sealed partial class XiaomiCloudDrive
     private GalleryImage? GalleryImageSource(JsonElement info, string addressField, string? mediaId,
         string? albumId, bool isProtected)
     {
-        if (IsRemovedGalleryEntry(info) || IsRestrictedGalleryEntry(info, allowRecordEnvelope: true) ||
-            GalleryFlag(info, "isUrl", whenMissing: true) != true ||
-            Field(info, addressField) is not { Length: > 0 } address)
-            return null;
-        if (mediaId != null && Field(info, "id") is { } id && id != mediaId) throw InvalidResponse();
-        GalleryAlbumId(info, albumId);
+        try
+        {
+            if (IsRemovedGalleryEntry(info)) return null;
+            var access = GalleryAccessOf(info);
+            if (access is not (GalleryAccess.Plain or GalleryAccess.Record) ||
+                GalleryFlag(info, "isUrl", whenMissing: true) != true ||
+                Field(info, addressField) is not { Length: > 0 } address ||
+                mediaId != null && Field(info, "id") is { } id && id != mediaId)
+                return null;
+            GalleryAlbumId(info, albumId);
 
-        // 封面、小图和大图各自授权。原件信封不能证明缩略图的来源或解密参数。
-        if (!HasRecordEnvelope(info))
-            return isProtected || IsEncryptedMedia(info) ? null : new GalleryImage(address, default);
-        var envelope = info.GetProperty("encryptInfo");
-        if (!XiaomiCloudRecord.SupportsMedia(envelope) ||
-            Sha1(info) == null && string.IsNullOrEmpty(Field(envelope, "encryptedSha1")))
+            // 封面、小图和大图各自授权。原件信封不能证明缩略图的来源或解密参数。
+            if (access == GalleryAccess.Plain)
+                return isProtected ? null : new GalleryImage(address, default);
+            _ = MediaStorageUri(address);
+            if (Field(info, "size") is { } size && Number(size) is 0 or > GalleryPreviewLimit ||
+                Sha1(info) == null && string.IsNullOrEmpty(Field(info.GetProperty("encryptInfo"), "encryptedSha1")))
+                return null;
+            // 缩略图仅在实际展示时领取密钥。缺少封面权限时仍能进入普通相册。
+            return new GalleryImage(address, info.Clone());
+        }
+        catch (Exception error) when (error is InvalidDataException or CloudEncryptionException)
+        {
+            // 单独拒绝归属、保护状态或元数据异常的预览，原件仍有独立的权限检查。
             return null;
-        // 缩略图仅在实际展示时领取密钥。缺少封面权限时仍能进入普通相册。
-        return new GalleryImage(address, info.Clone());
+        }
+    }
+
+    private bool NeedsGalleryKey(GalleryImage? image)
+    {
+        if (image?.ProtectedEntry.ValueKind != JsonValueKind.Object ||
+            !XiaomiCloudKeyExchange.TryVersion(image.ProtectedEntry.GetProperty("encryptInfo"), out var version))
+            return false;
+        lock (_state) return CurrentGrant(CloudService.Gallery)?.Keys.ContainsKey(version) != true;
+    }
+
+    public bool RequiresGalleryPreviewVerification(CloudServiceItem item)
+    {
+        lock (_state)
+        {
+            return !_disposed && _session != null && CurrentGallerySource(item) is { } source &&
+                (NeedsGalleryKey(source.Thumbnail) || NeedsGalleryKey(source.Preview));
+        }
     }
 
     public Task<byte[]?> GetThumbnailAsync(CloudServiceItem item, bool large, CancellationToken cancellationToken) =>
@@ -231,7 +316,7 @@ public sealed partial class XiaomiCloudDrive
             if (image == null) return null;
             var entry = image.ProtectedEntry;
             using var record = entry.ValueKind == JsonValueKind.Object ? OpenRecord(source.Service, entry) : null;
-            var limit = large ? 8 * 1024 * 1024 : 2 * 1024 * 1024;
+            var limit = large ? GalleryPreviewLimit : 2 * 1024 * 1024;
             var bytes = await ReadMediaStorageAsync(image.Address, limit, token).ConfigureAwait(false);
             if (record == null) return bytes;
 
@@ -261,12 +346,15 @@ public sealed partial class XiaomiCloudDrive
         return ExecuteAsync(token => ReadGalleryOriginalAsync(item, destination, token), cancellationToken);
     }
 
-    private void VerifyGalleryStorage(JsonElement data, CloudServiceItem item, GallerySource source,
+    private GalleryAccess VerifyGalleryStorage(JsonElement data, CloudServiceItem item, GallerySource source,
         bool allowRecordEnvelope = false)
     {
         var code = Field(data, "code");
-        if (IsRestrictedGalleryEntry(data, allowRecordEnvelope) || code is "401" or "403")
+        var access = GalleryAccessOf(data);
+        if (access == GalleryAccess.Restricted || !allowRecordEnvelope && access != GalleryAccess.Plain ||
+            code is "401" or "403")
             throw new CloudItemAccessException();
+        if (access == GalleryAccess.Unsupported) throw new CloudEncryptionException();
         if (IsRemovedGalleryEntry(data) || code is not (null or "0") ||
             Field(data, "id") is { } id && id != item.Id ||
             Field(data, "type") is { } type && type != (item.IsVideo ? "video" : "image") ||
@@ -274,13 +362,13 @@ public sealed partial class XiaomiCloudDrive
             Sha1(data) is { } hash && !hash.Equals(item.Sha1, StringComparison.OrdinalIgnoreCase))
             throw InvalidResponse();
         GalleryAlbumId(data, source.AlbumId);
-        if (data.TryGetProperty("kss", out var kss))
-        {
-            if (kss.ValueKind != JsonValueKind.Object) throw InvalidResponse();
-            if (IsRemovedGalleryEntry(kss) || IsRestrictedGalleryEntry(kss))
-                throw new CloudItemAccessException();
-            GalleryAlbumId(kss, source.AlbumId);
-        }
+        if (!data.TryGetProperty("kss", out var kss)) return access;
+        if (kss.ValueKind == JsonValueKind.Null && access != GalleryAccess.Plain) return access;
+        if (kss.ValueKind != JsonValueKind.Object) throw InvalidResponse();
+        if (IsRemovedGalleryEntry(kss) || IsRestrictedGalleryEntry(kss))
+            throw new CloudItemAccessException();
+        GalleryAlbumId(kss, source.AlbumId);
+        return access;
     }
 
     private static JsonElement ParseGalleryCallback(ReadOnlySpan<byte> bytes)

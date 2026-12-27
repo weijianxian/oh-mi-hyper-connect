@@ -16,6 +16,14 @@ public sealed partial class XiaomiCloudDrive : ICloudGallerySearch
     private readonly ConditionalWeakTable<XiaomiDriveSession, ConditionalWeakTable<CloudGallerySuggestion,
         GalleryParameters>> _gallerySuggestionQueries = new();
 
+    private void LinkGallerySearchRenewal(XiaomiDriveSession expired, XiaomiDriveSession renewed)
+    {
+        // 恢复授权也可能触发续期，只有当前登录的原会话可以延续搜索。
+        if (!ReferenceEquals(_session, expired) || expired.UserId != renewed.UserId) return;
+        // 发布前关联同一张弱引用表，覆盖并发返回的首批候选。
+        _gallerySuggestionQueries.Add(renewed, _gallerySuggestionQueries.GetOrCreateValue(expired));
+    }
+
     private sealed record GalleryParameters(string Arguments, string? Tag, string? TagId, string? Accuracy)
     {
         public override string ToString() => nameof(GalleryParameters);

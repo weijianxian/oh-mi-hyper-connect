@@ -5,15 +5,22 @@ namespace OhMyHyperConnect.Cloud;
 
 public sealed partial class XiaomiCloudDrive
 {
-    // 各云服务可独立拒绝访问。只有复核云盘根目录后发生了续期，才重试一次当前只读请求。
     private async Task<JsonElement> ReadServiceDataAsync(string path, CancellationToken token,
         bool allowRecordEnvelope = false)
     {
+        var data = await ReadServiceResponseAsync(path, token).ConfigureAwait(false);
+        CheckServiceAccess(data, allowRecordEnvelope: allowRecordEnvelope);
+        return data;
+    }
+
+    // 各云服务可独立拒绝访问。只有复核云盘根目录后发生了续期，才重试一次当前只读请求。
+    // 返回后须按服务核对条目权限。相册的普通存储响应可以只指示原件需要分块读取。
+    private async Task<JsonElement> ReadServiceResponseAsync(string path, CancellationToken token)
+    {
         var session = _session ?? throw new CloudLoginRequiredException();
-        JsonElement data;
         try
         {
-            data = await CloudDataAsync(path, session, token, isItem: true).ConfigureAwait(false);
+            return await CloudDataAsync(path, session, token, isItem: true).ConfigureAwait(false);
         }
         catch (Exception error) when (error is CloudLoginRequiredException or CloudItemAccessException)
         {
@@ -23,25 +30,32 @@ public sealed partial class XiaomiCloudDrive
             if (ReferenceEquals(session, renewed)) throw new CloudItemAccessException();
             try
             {
-                data = await CloudDataAsync(path, renewed, token, isItem: true).ConfigureAwait(false);
+                return await CloudDataAsync(path, renewed, token, isItem: true).ConfigureAwait(false);
             }
             catch (CloudLoginRequiredException)
             {
                 throw new CloudItemAccessException();
             }
         }
-        CheckServiceAccess(data, allowRecordEnvelope: allowRecordEnvelope);
-        return data;
     }
 
     private bool CheckServiceAccess(JsonElement data, bool skipRestricted = false, bool allowRecordEnvelope = false)
+    {
+        if (!CheckServiceVisibility(data, skipRestricted)) return false;
+        if ((IsProtectionEnabled(data, false) || HasProtectionInfo(data, false)) &&
+            !(allowRecordEnvelope && HasRecordEnvelope(data)))
+            return skipRestricted ? false : throw new CloudEncryptionException();
+        return true;
+    }
+
+    private bool CheckServiceVisibility(JsonElement data, bool skipRestricted)
     {
         if (data.ValueKind != JsonValueKind.Object) throw InvalidResponse();
         if (IsRemoved(data)) throw new InvalidDataException("云端条目已删除，请刷新后重试。");
         if (IsPrivateServiceEntry(data))
             return skipRestricted ? false : throw new CloudItemAccessException();
         VerifyServiceOwner(data);
-        // 只放行当前服务支持的完整顶层信封。内层 storage 的访问限制独立生效。
+        // 内层 storage 的访问限制独立生效，顶层的加密标记和信封不能覆盖它。
         if (data.TryGetProperty("storage", out var storage) && storage.ValueKind != JsonValueKind.Null)
         {
             if (storage.ValueKind != JsonValueKind.Object) throw InvalidResponse();
@@ -51,9 +65,6 @@ public sealed partial class XiaomiCloudDrive
             if (IsProtected(storage))
                 return skipRestricted ? false : throw new CloudEncryptionException();
         }
-        if ((IsProtectionEnabled(data, false) || HasProtectionInfo(data, false)) &&
-            !(allowRecordEnvelope && HasRecordEnvelope(data)))
-            return skipRestricted ? false : throw new CloudEncryptionException();
         return true;
     }
 

@@ -99,6 +99,8 @@ internal sealed class CloudLibraryView
             SizeStatus();
             noteSearch.Content = args.NewSize.Width < 390 ? searchIcon : "跨页查找";
         };
+        // 换掉已绑定的封面、小图和本页解码缓存，保留同一原始列表的选择。
+        model.GalleryPreviewsExpired += () => ShowItems(preserveSelection: true);
         model.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(model.Service)) web.NavigateUri = CloudPage.WebAddress(model.Service);
@@ -202,8 +204,9 @@ internal sealed class CloudLibraryView
         new Button { Content = Glyph(icon, 16), Style = Style("SubtleButtonStyle") }
             .Tip(label).Named(label).OnClick(handler);
 
-    private void ShowItems()
+    private void ShowItems(bool preserveSelection = false)
     {
+        var selection = preserveSelection || _model.RefreshingGalleryAccess ? _media.CaptureGallerySelection() : null;
         _notes = null;
         _media.SetList(null);
         _results.Children.Clear();
@@ -232,7 +235,7 @@ internal sealed class CloudLibraryView
             grid.SizeChanged += (_, _) => SizeGallery(grid);
             // 跨页结果只为近期显示的网格项保留已解码的小图。
             var thumbnails = new ThumbnailCache();
-            ItemList.Populate(grid, page.Items, item => Tile(library, item, service, thumbnails, token));
+            ItemList.Populate(grid, page.Items, item => Tile(library, page, item, service, thumbnails, token));
             list = grid;
         }
         else
@@ -255,6 +258,7 @@ internal sealed class CloudLibraryView
             else _model.Open(item);
         };
         _media.SetList(list);
+        _media.RestoreGallerySelection(selection);
         _results.Children.Add(service == CloudService.Gallery && list is GridView gallery
             ? new CloudGalleryTimeline(gallery, _model).View
             : list);
@@ -316,8 +320,8 @@ internal sealed class CloudLibraryView
         }
     }
 
-    private static FrameworkElement Tile(CloudLibrary library, CloudServiceItem item, CloudService service,
-        ThumbnailCache thumbnails, CancellationToken token)
+    private FrameworkElement Tile(CloudLibrary library, CloudServicePage page, CloudServiceItem item,
+        CloudService service, ThumbnailCache thumbnails, CancellationToken token)
     {
         var image = new Image { Stretch = Stretch.UniformToFill };
         var icon = Glyph(service == CloudService.Albums ? "\uE8B7" : "\uEB9F", 24);
@@ -345,17 +349,25 @@ internal sealed class CloudLibraryView
             }
             using var request = CancellationTokenSource.CreateLinkedTokenSource(token);
             loading = request;
+            var version = library.GetVerificationVersion(service);
             try
             {
                 var bytes = await library.GetThumbnailAsync(item, false, request.Token);
                 if (bytes == null) return;
                 var source = await DecodeAsync(bytes, 400, request.Token);
-                if (!request.IsCancellationRequested)
+                if (!request.IsCancellationRequested && ReferenceEquals(_model.Page, page) &&
+                    version == library.GetVerificationVersion(service))
                 {
                     thumbnails.Add(item, source);
                     image.Source = source;
                     icon.Visibility = Visibility.Collapsed;
                 }
+            }
+            catch (Exception error) when (error is CloudVerificationRequiredException or CloudContentIntegrityException)
+            {
+                if (request.IsCancellationRequested) return;
+                icon.Glyph = "\uE72E";
+                _model.ReportProtectedThumbnail(page, version, error);
             }
             catch (Exception)
             {

@@ -43,6 +43,9 @@ internal sealed partial class CloudMediaBar
     private CloudMediaFilter _resultFilter = new();
 
     private CloudMediaFilter Filter => _model.PageSearch == null ? _pageFilter : _resultFilter;
+    private CloudMediaBackupOptions SaveOptions => new(_incremental.IsChecked == true, _preserveTime.IsChecked == true);
+    private CloudMediaLayout SaveLayout => _layout.SelectedIndex >= 0
+        ? (CloudMediaLayout)_layout.SelectedIndex : CloudMediaLayout.Flat;
 
     internal StackPanel View { get; }
     internal CloudServiceItem? Album { get; set; }
@@ -79,11 +82,9 @@ internal sealed partial class CloudMediaBar
         _save.Click += (_, _) =>
         {
             if (_list is not { SelectionMode: ListViewSelectionMode.Multiple } list) return;
-            var selected = new HashSet<CloudServiceItem>(list.SelectedItems.OfType<CloudServiceItem>(),
-                ReferenceEqualityComparer.Instance);
-            var options = new CloudMediaBackupOptions(_incremental.IsChecked == true, _preserveTime.IsChecked == true);
-            var layout = _layout.SelectedIndex >= 0 ? (CloudMediaLayout)_layout.SelectedIndex : CloudMediaLayout.Flat;
-            model.SaveMedia(list.Items.OfType<CloudServiceItem>().Where(selected.Contains).ToArray(), options, layout, Album);
+            var selected = SelectedItems(list);
+            var items = list.Items.OfType<CloudServiceItem>().Where(selected.Contains).ToArray();
+            model.SaveMedia(items, SaveOptions, SaveLayout, Album);
         };
         _selection = Stack(2, Columns(6, [Star, Auto, Auto], _all, _save, exit));
         if (model.CanPreviewMedia)
@@ -113,6 +114,39 @@ internal sealed partial class CloudMediaBar
         label.TextWrapping = TextWrapping.NoWrap;
         label.TextTrimming = TextTrimming.CharacterEllipsis;
         return label;
+    }
+
+    private static HashSet<CloudServiceItem> SelectedItems(ListViewBase list) =>
+        new(list.SelectedItems.OfType<CloudServiceItem>(), ReferenceEqualityComparer.Instance);
+
+    internal sealed record GallerySelection(CancellationToken ViewToken, IReadOnlySet<CloudServiceItem> Items,
+        CloudMediaBackupOptions Options, CloudMediaLayout Layout);
+
+    internal GallerySelection? CaptureGallerySelection()
+    {
+        if (_model.Service != CloudService.Gallery ||
+            _list is not { SelectionMode: ListViewSelectionMode.Multiple } list) return null;
+
+        // 旧网格按引用确认勾选，验证后按 CloudServiceItem 的完整记录值匹配。空集合也保留多选模式。
+        var selected = SelectedItems(list);
+        var items = CloudLibraryViewModel.UniqueGalleryItems(list.Items.OfType<CloudServiceItem>())
+            .Where(selected.Contains).ToHashSet();
+        return new GallerySelection(_model.ViewToken, items, SaveOptions, SaveLayout);
+    }
+
+    internal void RestoreGallerySelection(GallerySelection? selection)
+    {
+        if (selection == null || selection.ViewToken.IsCancellationRequested || selection.ViewToken != _model.ViewToken ||
+            _model.Service != CloudService.Gallery || _list is not { } list) return;
+
+        SetSelecting(true);
+        _incremental.IsChecked = selection.Options.Incremental;
+        _preserveTime.IsChecked = selection.Options.PreserveTime;
+        if (_model.CanPreviewMedia) _layout.SelectedIndex = (int)selection.Layout;
+        list.SelectedItems.Clear();
+        foreach (var item in CloudLibraryViewModel.UniqueGalleryItems(list.Items.OfType<CloudServiceItem>()))
+            if (selection.Items.Contains(item)) list.SelectedItems.Add(item);
+        UpdateControls();
     }
 
     internal void SetList(ListViewBase? list)
@@ -274,7 +308,7 @@ internal sealed partial class CloudMediaBar
         _list.IsEnabled = !selecting || _model.IsIdle;
         if (!selecting) return;
         int count = _list.SelectedItems.Count;
-        _all.IsEnabled = _model.IsIdle;
+        _all.IsEnabled = _model.IsIdle && _list.Items.Count > 0;
         _incremental.IsEnabled = _preserveTime.IsEnabled = _layout.IsEnabled = _model.IsIdle;
         _all.IsChecked = count == 0 ? false : count == _list.Items.Count ? true : null;
         _save.Content = _model.CanPreviewMedia ? $"预览并保存 ({count})" : $"保存原件 ({count})";
@@ -331,6 +365,12 @@ internal sealed partial class CloudMediaBar
         _path.Text = successful == 1 ? result.Paths.FirstOrDefault() ?? result.Skipped[0] : result.Folder;
         _path.Tip(_path.Text);
         _path.Visibility = successful == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (_model.RefreshingGalleryAccess)
+        {
+            // 设备验证重绑网格时，沿用用户最后的选择，避免用旧批次失败项覆盖它。
+            UpdateControls();
+            return;
+        }
         // 已提交的文件不参与手动重试。详情复核后被撤下的条目也不会重新勾选。
         SetSelecting(result.Remaining.Count > 0);
         if (_list != null && result.Remaining.Count > 0)

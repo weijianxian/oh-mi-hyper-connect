@@ -4,17 +4,18 @@ using System.Threading.Channels;
 
 namespace OhMyHyperConnect.Diagnostics;
 
-internal sealed class MediaTraceListener : EventListener
+internal sealed class ProtocolTraceListener : EventListener
 {
     protected override void OnEventSourceCreated(EventSource source)
     {
-        if (source.Name == "OhMyHyperConnect-Media") EnableEvents(source, EventLevel.Informational);
+        if (source.Name is "OhMyHyperConnect-Media" or "OhMyHyperConnect-CloudVerification")
+            EnableEvents(source, EventLevel.Informational);
     }
 
     protected override void OnEventWritten(EventWrittenEventArgs data)
     {
-        if (data.EventId == 1 && data.Payload is [string message])
-            DiagnosticLog.Info("Wire", message);
+        if (data.EventId != 1 || data.Payload is not [string message]) return;
+        DiagnosticLog.Info(data.EventSource.Name == "OhMyHyperConnect-Media" ? "Wire" : "CloudVerification", message);
     }
 }
 

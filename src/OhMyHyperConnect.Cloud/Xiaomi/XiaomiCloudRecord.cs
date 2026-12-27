@@ -16,15 +16,14 @@ namespace OhMyHyperConnect.Cloud;
 
 internal sealed class XiaomiCloudRecord : IDisposable
 {
-    private const int KeySize = 32;
     private const int TagSize = XiaomiCloudGcm.TagSize;
     private const int BlockSize = 16;
-    private const int WrappedSize = KeySize + TagSize + sizeof(uint);
+    private const int EnvelopeOverhead = TagSize + sizeof(uint);
     private static ReadOnlySpan<byte> TextMarker => [1, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 126];
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     private readonly byte[] _iv = [];
-    private readonly byte[] _key = new byte[KeySize];
+    private readonly byte[] _key = [];
     private readonly IncrementalHash? _encryptedHash;
     private BufferedBlockCipher? _blocks;
     private bool _blocksEnded;
@@ -35,19 +34,29 @@ internal sealed class XiaomiCloudRecord : IDisposable
     internal static bool Supports(JsonElement info) =>
         XiaomiCloudKeyExchange.TryVersion(info, out _) &&
         DecodedLength(info, "recordIV") is 12 or BlockSize &&
-        DecodedLength(info, "encryptedRecordKey") == WrappedSize;
+        DecodedLength(info, "encryptedRecordKey") == 32 + EnvelopeOverhead;
 
-    // 文本可使用 12 字节的 IV，原件与缩略图只支持完整的媒体计数器。
-    internal static bool SupportsMedia(JsonElement info) => Supports(info) &&
-        DecodedLength(info, "recordIV") == BlockSize;
+    // 媒体使用完整的 CTR 计数器。密钥长度由信封唯一确定，标签和 CRC 必须齐全。
+    internal static bool SupportsMedia(JsonElement info) =>
+        XiaomiCloudKeyExchange.TryVersion(info, out _) && DecodedLength(info, "recordIV") == BlockSize &&
+        IsMediaKeySize(DecodedLength(info, "encryptedRecordKey") - EnvelopeOverhead);
+
+    private static bool IsMediaKeySize(int bytes) => bytes is 16 or 24 or 32;
+
+    // 32 字节记录密钥、认证标签和 CRC 的 Base64 最长 72 个字符，另允许一个行尾。
+    private static ReadOnlySpan<char> EncodedField(JsonElement info, string name, Span<char> buffer)
+    {
+        if (!info.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String ||
+            JsonMarshal.GetRawUtf8Value(value).Length > buffer.Length * 6 + 2 ||
+            value.GetString() is not { } text || !text.AsSpan().TryCopyTo(buffer))
+            return [];
+        return XiaomiCloudBase64.Normalize(buffer[..text.Length]);
+    }
 
     private static int DecodedLength(JsonElement info, string name)
     {
-        if (!info.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String ||
-            JsonMarshal.GetRawUtf8Value(value).Length > 72 * 6 + 2 ||
-            value.GetString() is not { Length: > 0 and <= 72 } text || text.AsSpan().ContainsAny(" \r\n\t%"))
-            return 0;
-        return Base64Url.IsValid(text, out var length) || Base64.IsValid(text, out length) ? length : 0;
+        var text = EncodedField(info, name, stackalloc char[74]);
+        return Base64Url.IsValid(text, out var length) ? length : 0;
     }
 
     internal XiaomiCloudRecord(JsonElement encryptInfo, ReadOnlySpan<byte> appKey)
@@ -57,13 +66,17 @@ internal sealed class XiaomiCloudRecord : IDisposable
         {
             if (encryptInfo.ValueKind != JsonValueKind.Object || appKey.Length is not (16 or 24 or 32))
                 throw InvalidRecord();
-            _iv = Decode(Field(encryptInfo, "recordIV"), 24);
-            wrapped = Decode(Field(encryptInfo, "encryptedRecordKey"), 72);
-            if (_iv.Length is not (12 or BlockSize) || wrapped.Length != WrappedSize) throw InvalidRecord();
+            Span<char> buffer = stackalloc char[74];
+            _iv = Base64Url.DecodeFromChars(EncodedField(encryptInfo, "recordIV", buffer));
+            wrapped = Base64Url.DecodeFromChars(EncodedField(encryptInfo, "encryptedRecordKey", buffer));
+            var keySize = wrapped.Length - EnvelopeOverhead;
+            if (_iv.Length is not (12 or BlockSize) || !IsMediaKeySize(keySize) ||
+                _iv.Length != BlockSize && keySize != 32) throw InvalidRecord();
 
             // 末尾四字节是记录密钥的 CRC，只有前面的 GCM 标签验证成功后才检查。
-            XiaomiCloudGcm.Decrypt(appKey, _iv, wrapped.AsSpan(0, KeySize + TagSize), _key);
-            if (Crc32.HashToUInt32(_key) != BinaryPrimitives.ReadUInt32BigEndian(wrapped.AsSpan(KeySize + TagSize)))
+            _key = new byte[keySize];
+            XiaomiCloudGcm.Decrypt(appKey, _iv, wrapped.AsSpan(..^sizeof(uint)), _key);
+            if (Crc32.HashToUInt32(_key) != BinaryPrimitives.ReadUInt32BigEndian(wrapped.AsSpan(^sizeof(uint)..)))
                 throw InvalidRecord();
 
             if (Field(encryptInfo, "encryptedSha1") is { Length: > 0 } hash)

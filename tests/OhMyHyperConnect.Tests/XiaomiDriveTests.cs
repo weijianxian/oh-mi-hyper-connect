@@ -14,6 +14,9 @@ public sealed partial class XiaomiDriveTests : IDisposable
     private const string Qr = "/longPolling/loginUrl";
     private const string Poll = "/lp/s";
     private const string AccountProtection = "/mic/keybag/v1/getEncInfo";
+    private const string KeybagPush = "/mic/keybag/v1/keybagCaptchaPush";
+    private const string KeybagVerify = "/mic/keybag/v1/getAppkeyTokenByCaptcha";
+    private const string KeybagHistory = "/mic/keybag/v1/getAppkeyByToken";
     private const string Children = "/drive/v2/user/folders/children";
     private const string Detail = "/drive/v2/user/files/9001";
     private const string OtherDetail = "/drive/v2/user/files/9002";
@@ -860,9 +863,11 @@ public sealed partial class XiaomiDriveTests : IDisposable
         Interlocked.Increment(ref _requests);
         var uri = request.RequestUri!;
         var query = HttpUtility.ParseQueryString(uri.Query);
+        var keybagPost = uri.AbsolutePath is KeybagPush or KeybagVerify or KeybagHistory;
+        if (keybagPost) Assert.AreEqual(HttpMethod.Post, request.Method);
         if (request.Method == HttpMethod.Post)
         {
-            Assert.AreNotEqual("i.mi.com", uri.Host);
+            if (!keybagPost) Assert.AreNotEqual("i.mi.com", uri.Host);
             Assert.AreNotEqual("account.xiaomi.com", uri.Host);
             Assert.AreEqual("application/x-www-form-urlencoded", request.Content?.Headers.ContentType?.MediaType);
         }
@@ -890,7 +895,7 @@ public sealed partial class XiaomiDriveTests : IDisposable
             case Children:
             case Detail:
             case OtherDetail:
-            case string path when path.StartsWith("/note/", StringComparison.Ordinal) ||
+            case string path when keybagPost || path.StartsWith("/note/", StringComparison.Ordinal) ||
                 path.StartsWith("/sfs/", StringComparison.Ordinal) || path.StartsWith("/gallery/", StringComparison.Ordinal):
                 Assert.AreEqual("i.mi.com", uri.Host);
                 Assert.IsTrue(cookie.StartsWith($"userId={Account}; serviceToken=offline-service", StringComparison.Ordinal));

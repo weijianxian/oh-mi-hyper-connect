@@ -24,8 +24,12 @@ public sealed record CloudServicePage(IReadOnlyList<CloudServiceItem> Items, str
 {
     // 私密条目只计数。仅在设备验证可以解锁本页内容时提供操作。
     public bool RequiresVerification { get; init; }
+    // 仅原件因缺少授权被排除时需要重新查找，预览被锁和私密项目不触发重查。
+    public bool HasLockedGalleryItems { get; init; }
     public bool HasIntegrityFailure { get; init; }
     public int InvalidCount { get; init; }
+    // 已包含在 ProtectedCount 中。仅统计缺少可核对的相册加密信息的项目。
+    public int UnsupportedGalleryCount { get; init; }
 
     // 仅携带本页排除的录音 ID，计数已包含其中的受限项和无效项。跨页查找自行合并。
     [JsonIgnore]
@@ -47,7 +51,11 @@ public sealed class CloudVerificationException(string message, bool requiresNewC
 /// <summary>已登录云服务中的设备验证。只在用户主动操作时发送或提交验证码。</summary>
 public interface ICloudDeviceVerification
 {
+    event Action? VerificationChanged;
     bool SupportsVerification(CloudService service);
+    // 同一次设备验证可用于同一授权范围的多个视图。0 表示没有有效授权。
+    long GetVerificationVersion(CloudService service) => 0;
+    bool RequiresGalleryPreviewVerification(CloudServiceItem item) => false;
     Task RequestVerificationCodeAsync(CloudService service, CancellationToken cancellationToken);
     Task VerifyDeviceAsync(CloudService service, ReadOnlyMemory<char> code, CancellationToken cancellationToken);
 }

@@ -53,15 +53,16 @@ public sealed partial class XiaomiCloudDrive : ICloudMediaAccess
         var path = item.IsProtected
             ? blocksPath
             : FormattableString.Invariant($"/gallery/storage?ts={now}&id={id}&callBack=download");
-        var data = await ReadServiceDataAsync(path, token, allowRecordEnvelope: true).ConfigureAwait(false);
-        VerifyGalleryStorage(data, item, source, allowRecordEnvelope: true);
-        var needsBlocks = item.IsProtected || HasRecordEnvelope(data) || IsEncryptedMedia(data);
-        if (needsBlocks && !item.IsProtected && !data.TryGetProperty("kss", out _))
+        var data = await ReadServiceResponseAsync(path, token).ConfigureAwait(false);
+        var access = VerifyGalleryStorage(data, item, source, allowRecordEnvelope: true);
+        var needsBlocks = item.IsProtected || access != GalleryAccess.Plain;
+        // 普通存储接口可能只返回加密标记或部分存储信息，需从对应原件接口取得完整信封和清单。
+        if (!item.IsProtected && needsBlocks && (access != GalleryAccess.Record || !HasGalleryBlockList(data)))
         {
-            data = await ReadServiceDataAsync(blocksPath, token, allowRecordEnvelope: true).ConfigureAwait(false);
-            VerifyGalleryStorage(data, item, source, allowRecordEnvelope: true);
+            data = await ReadServiceResponseAsync(blocksPath, token).ConfigureAwait(false);
+            access = VerifyGalleryStorage(data, item, source, allowRecordEnvelope: true);
         }
-        if (HasRecordEnvelope(data))
+        if (access == GalleryAccess.Record)
             return await DownloadProtectedMediaAsync(CloudService.Gallery, data, item, destination, token)
                 .ConfigureAwait(false);
         if (needsBlocks) throw new CloudEncryptionException(isUnconfirmed: true);
@@ -74,4 +75,8 @@ public sealed partial class XiaomiCloudDrive : ICloudMediaAccess
         return destination == null ? 0 :
             await DownloadContentAsync(uri, size, hash, destination, token, meta).ConfigureAwait(false);
     }
+
+    private static bool HasGalleryBlockList(JsonElement data) =>
+        data.TryGetProperty("kss", out var kss) && kss.ValueKind == JsonValueKind.Object &&
+        kss.TryGetProperty("blocks", out var blocks) && blocks.ValueKind != JsonValueKind.Null;
 }

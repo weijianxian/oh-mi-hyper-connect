@@ -80,7 +80,7 @@ internal sealed partial class CloudLibraryViewModel
         var items = selection.ToArray();
         if (!items.All(available.Remove)) return;
         var settings = new CloudMediaBackupSettings(options, layout, layout == CloudMediaLayout.Category ? album : null);
-        Start(token => SaveMediaAsync(library, Service, page, items, settings, token));
+        StartMediaOperation(token => SaveMediaAsync(library, Service, page, items, settings, token));
     }
 
     private async Task SaveMediaAsync(CloudLibrary library, CloudService service, CloudServicePage page,
@@ -185,11 +185,11 @@ internal sealed partial class CloudLibraryViewModel
         if (view.IsCancellationRequested || !ReferenceEquals(Page, page)) return;
         if (restricted.Count > 0)
         {
-            Page = page with
+            SetPageAfterRemoval(page with
             {
                 Items = page.Items.Where(item => !restricted.Contains(item)).ToArray(),
                 ProtectedCount = page.ProtectedCount + restricted.Count
-            };
+            });
         }
         SavingMedia = null;
         MediaResult = new MediaSaveResult(folder, items.Length, paths, failures, items.Where(remaining.Contains).ToArray(),

@@ -100,6 +100,7 @@ internal sealed partial class CloudLibraryViewModel
         CloudGalleryDateRange? range = null;
         string? reason;
         var pages = 0;
+        var requiresVerifiedSearch = false;
         FailedPage = null;
         IsSearchingPages = true;
         while (true)
@@ -128,6 +129,7 @@ internal sealed partial class CloudLibraryViewModel
             catch (CloudVerificationRequiredException)
             {
                 matches.RequiresVerification = true;
+                requiresVerifiedSearch = true;
                 reason = $"第 {pages + 1} 页需要验证设备，查找未完成。";
                 break;
             }
@@ -140,6 +142,8 @@ internal sealed partial class CloudLibraryViewModel
 
             token.ThrowIfCancellationRequested();
             pages++;
+            // 仅预览需要验证时结果本身完整，验证后不必再次遍历所有页面。
+            requiresVerifiedSearch |= page.HasLockedGalleryItems;
             reason = matches.Add(page, token);
             if (reason != null || page.NextPage == null) break;
             if (!cursors.Add(page.NextPage))
@@ -157,6 +161,12 @@ internal sealed partial class CloudLibraryViewModel
 
         token.ThrowIfCancellationRequested();
         var result = matches.CreatePage();
+        if (service == CloudService.Gallery)
+            result = result with
+            {
+                HasLockedGalleryItems = requiresVerifiedSearch,
+                RequiresVerification = requiresVerifiedSearch || result.Items.Any(library.RequiresGalleryPreviewVerification)
+            };
         if (notes)
         {
             result = library.ReviewNotes(result);
@@ -177,6 +187,7 @@ internal sealed partial class CloudLibraryViewModel
         private readonly Dictionary<string, CloudRecordingExclusion> _excludedRecordings = new(StringComparer.Ordinal);
         private long _remainingCharacters = 1024 * 1024;
         private int _protected;
+        private int _unsupportedGallery;
         private int _invalid;
         private bool _integrityFailure;
 
@@ -193,6 +204,7 @@ internal sealed partial class CloudLibraryViewModel
             else
             {
                 _protected = checked(_protected + page.ProtectedCount);
+                _unsupportedGallery = checked(_unsupportedGallery + page.UnsupportedGalleryCount);
                 _invalid = checked(_invalid + page.InvalidCount);
             }
             _integrityFailure |= page.HasIntegrityFailure;
@@ -274,6 +286,7 @@ internal sealed partial class CloudLibraryViewModel
             return new CloudServicePage(_matches.Values.ToList(), ProtectedCount: checked(_protected + restricted))
             {
                 RequiresVerification = this.RequiresVerification,
+                UnsupportedGalleryCount = _unsupportedGallery,
                 HasIntegrityFailure = _integrityFailure,
                 InvalidCount = checked(_invalid + invalid)
             };

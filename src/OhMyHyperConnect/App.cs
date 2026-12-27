@@ -26,7 +26,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
         try
         {
             DiagnosticLog.Info("App", "进程启动。");
-            using var mediaTrace = DiagnosticLog.Enabled ? new MediaTraceListener() : null;
+            using var protocolTrace = DiagnosticLog.Enabled ? new ProtocolTraceListener() : null;
             AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             {
                 if (args.ExceptionObject is Exception error)

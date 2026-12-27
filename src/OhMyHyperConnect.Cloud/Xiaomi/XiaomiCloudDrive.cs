@@ -77,10 +77,12 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices, IClo
         }, cancellationToken, authorizing: true);
     }
 
-    private async Task CommitAsync(XiaomiDriveSession candidate, CancellationToken token)
+    private async Task CommitAsync(XiaomiDriveSession candidate, CancellationToken token,
+        XiaomiDriveSession? renewalOf = null)
     {
         await VerifyAsync(candidate, token).ConfigureAwait(false);
         await _store.SaveAsync(candidate, token).ConfigureAwait(false);
+        if (renewalOf != null) LinkGallerySearchRenewal(renewalOf, candidate);
         SetSession(candidate);
     }
 
@@ -114,7 +116,7 @@ public sealed partial class XiaomiCloudDrive : ICloudDrive, ICloudServices, IClo
             if (expired.PassToken is null || expired.PassExpires <= DateTimeOffset.UtcNow)
                 throw new CloudLoginRequiredException();
             var renewed = await ExchangeAsync(expired, token).ConfigureAwait(false);
-            await CommitAsync(renewed, token).ConfigureAwait(false);
+            await CommitAsync(renewed, token, renewalOf: expired).ConfigureAwait(false);
         }
         // 恢复时清理不可用的缓存。已登录时保留原授权供重新检查，续期候选仍须通过根目录验证。
         catch (Exception error) when (error is CloudLoginRequiredException ||
